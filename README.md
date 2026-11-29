@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="doc/soqucoin-label-logo.png" alt="Soqucoin" width="280"/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="doc/soqucoin-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="doc/soqucoin-wordmark-light.svg">
+    <img src="doc/soqucoin-label-logo.png" alt="Soqucoin" width="380"/>
+  </picture>
 </p>
 
 <h1 align="center">Soqucoin™ Core</h1>
@@ -12,7 +16,7 @@
   <a href="https://github.com/soqucoin/soqucoin/actions/workflows/ci.yml"><img src="https://github.com/soqucoin/soqucoin/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/soqucoin/soqucoin/releases/latest"><img src="https://img.shields.io/github/v/release/soqucoin/soqucoin?include_prereleases&label=release" alt="Release"></a>
   <a href="https://github.com/soqucoin/soqucoin/blob/main/COPYING"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License"></a>
-  <a href="https://soqu.org"><img src="https://img.shields.io/badge/website-soqu.org-purple" alt="Website"></a>
+  <a href="https://soqu.org"><img src="https://img.shields.io/badge/website-soqu.org-D47E4A" alt="Website"></a>
 </p>
 
 <p align="center">
