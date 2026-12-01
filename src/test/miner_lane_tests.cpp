@@ -230,7 +230,7 @@ struct LaneSetup : public DilithiumChainSetup {
     }
 
     //! The lane's rate, as the fee RPCs read it.
-    static CFeeRate LaneEstimate() { return EstimateLaneFeeRate(mempool); }
+    static CFeeRate LaneEstimate() { return EstimateLaneFeeRate(); }
 
     //! The answer of a fee RPC for a target of nBlocks.
     static UniValue CallRpc(const std::string& method, int nBlocks)
@@ -686,6 +686,7 @@ BOOST_AUTO_TEST_CASE(the_estimate_is_the_rate_that_enters_the_lane)
 // so is a payment of two inputs; a claim one step below the 41st is out.
 BOOST_AUTO_TEST_CASE(the_estimate_answers_for_a_claim)
 {
+    BOOST_CHECK_EQUAL(LANE_ESTIMATE_WEIGHT, CLAIM_WEIGHT);
     const CAmount f = DEFAULT_BLOCK_MIN_TX_FEE;
     const uint64_t nEach = LaneWeight(SpendFan(0, floorRate));
     const uint64_t nLane = 40 * nEach + CLAIM_WEIGHT;

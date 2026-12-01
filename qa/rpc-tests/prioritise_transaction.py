@@ -25,8 +25,12 @@ class PrioritiseTransactionTest(BitcoinTestFramework):
         self.nodes = []
         self.is_network_split = False
 
-        self.nodes.append(start_node(0, self.options.tmpdir, ["-debug", "-printpriority=1"]))
-        self.nodes.append(start_node(1, self.options.tmpdir, ["-debug", "-printpriority=1"]))
+        # The test is about prioritisation by fee, and its transactions are
+        # heavier than the default standard lane and pay less than the bulk
+        # rate, so both nodes open the whole block to them.
+        args = ["-debug", "-printpriority=1", "-blocklaneweight=3000000"]
+        self.nodes.append(start_node(0, self.options.tmpdir, args))
+        self.nodes.append(start_node(1, self.options.tmpdir, args))
         connect_nodes(self.nodes[0], 1)
         self.relayfee = self.nodes[0].getnetworkinfo()['relayfee']
 

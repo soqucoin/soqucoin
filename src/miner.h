@@ -24,6 +24,11 @@ class CWallet;
 namespace Consensus { struct Params; };
 
 static const bool DEFAULT_PRINTPRIORITY = false;
+//! The highest -blockmintxfee and -blockbulktxfee, per kB, the node starts with.
+static const CAmount MAX_BLOCK_TX_FEE_RATE = 10000 * COIN;
+//! The weight the lane estimate answers for: a swap claim of 2,619 virtual
+//! bytes. The answer for a weight covers every lighter transaction.
+static const uint64_t LANE_ESTIMATE_WEIGHT = 10476;
 
 struct CBlockTemplate
 {
@@ -123,7 +128,7 @@ struct update_for_parent_inclusion
 
     void operator() (CTxMemPoolModifiedEntry &e)
     {
-        e.nModFeesWithAncestors -= iter->GetFee();
+        e.nModFeesWithAncestors -= iter->GetModifiedFee();
         e.nSizeWithAncestors -= iter->GetTxSize();
         e.nSigOpCostWithAncestors -= iter->GetSigOpCost();
     }
@@ -168,10 +173,26 @@ private:
     int lastFewTxs;
     bool blockFinished;
 
+    // The dry run of LaneFeeRate: CreateNewBlock stops after the selection,
+    // which records each package step it reaches past the floor.
+    struct LaneStep {
+        CFeeRate rate;        // the package's rate
+        uint64_t nLaneBefore; // the lane's weight before the step
+    };
+    bool fDryRun = false;
+    std::vector<LaneStep> vLaneSteps;
+
 public:
     BlockAssembler(const CChainParams& chainparams);
     /** Construct a new block template with coinbase to scriptPubKeyIn */
     std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, bool fMineWitnessTx);
+    /** The feerate a transaction of nWeight with no unconfirmed parent needs to enter the standard lane of
+     *  the template this assembler would build now. It runs the template's own selection, without the
+     *  coinbase and the validity check. Zero while the lane has room for the transaction after the
+     *  selection; the bulk rate when the lane has none after the space for priority; otherwise one step
+     *  above the lowest package rate the lane takes while it still has room for the transaction, and never
+     *  above the bulk rate. */
+    CFeeRate LaneFeeRate(uint64_t nWeight);
 
 private:
     // utility functions
@@ -217,13 +238,9 @@ private:
     int UpdatePackagesForAdded(const CTxMemPool::setEntries& alreadyAdded, indexed_modified_transaction_set &mapModifiedTx, const CTxMemPool::setEntries& failedTx);
 };
 
-/** An estimate of the feerate a transaction needs to enter the standard lane of the next block this node
- *  would build: above the lowest rate the lane would hold, and never above the bulk rate. Zero when the
- *  mempool does not fill the lane. It reads the mempool in the order of block assembly and counts each
- *  transaction that pays less than the bulk rate for itself; it does not run the selection, and it does
- *  not count what the space for priority takes. It cannot answer for a transaction heavier than the room
- *  the lane has left, which is admitted at the bulk rate only. */
-CFeeRate EstimateLaneFeeRate(const CTxMemPool& pool);
+/** The lane's answer to the fee estimate RPCs: LaneFeeRate(LANE_ESTIMATE_WEIGHT) of a template built
+ *  with this node's options from its mempool. */
+CFeeRate EstimateLaneFeeRate();
 
 /** Modify the extranonce in a block */
 void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned int& nExtraNonce);

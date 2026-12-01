@@ -1092,15 +1092,31 @@ bool AppInitParameterInteraction()
 
     // Sanity check argument for min fee for including tx in block
     // TODO: Harmonize which arguments need sanity checking and where that happens
+    // Either rate above MAX_BLOCK_TX_FEE_RATE is refused: the fee for a size is
+    // the rate times the size, which overflows for a high enough rate.
     if (IsArgSet("-blockmintxfee")) {
+        const std::string strMin = GetArg("-blockmintxfee", "");
         CAmount n = 0;
-        if (!ParseMoney(GetArg("-blockmintxfee", ""), n))
-            return InitError(AmountErrMsg("blockmintxfee", GetArg("-blockmintxfee", "")));
+        if (!ParseMoney(strMin, n))
+            return InitError(AmountErrMsg("blockmintxfee", strMin));
+        if (n > MAX_BLOCK_TX_FEE_RATE)
+            return InitError(strprintf(_("Invalid amount for -blockmintxfee=<amount>: '%s' (must be at most %s %s/kB)"), strMin, FormatMoney(MAX_BLOCK_TX_FEE_RATE), CURRENCY_UNIT));
     }
     if (IsArgSet("-blockbulktxfee")) {
+        const std::string strBulk = GetArg("-blockbulktxfee", "");
         CAmount n = 0;
-        if (!ParseMoney(GetArg("-blockbulktxfee", ""), n))
-            return InitError(AmountErrMsg("blockbulktxfee", GetArg("-blockbulktxfee", "")));
+        // An empty value parses as zero, which would open the whole block.
+        if (strBulk.empty() || !ParseMoney(strBulk, n))
+            return InitError(AmountErrMsg("blockbulktxfee", strBulk));
+        if (n > MAX_BLOCK_TX_FEE_RATE)
+            return InitError(strprintf(_("Invalid amount for -blockbulktxfee=<amount>: '%s' (must be at most %s %s/kB)"), strBulk, FormatMoney(MAX_BLOCK_TX_FEE_RATE), CURRENCY_UNIT));
+    }
+    if (IsArgSet("-blocklaneweight")) {
+        const std::string strLane = GetArg("-blocklaneweight", "");
+        // Anything but a whole decimal number would read as a lane of 0 or of
+        // its leading digits.
+        if (strLane.empty() || strLane.find_first_not_of("0123456789") != std::string::npos)
+            return InitError(strprintf(_("Invalid weight for -blocklaneweight=<n>: '%s' (must be a whole number)"), strLane));
     }
 
     fRequireStandard = !GetBoolArg("-acceptnonstdtxn", !chainparams.RequireStandard());

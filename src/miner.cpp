@@ -144,6 +144,7 @@ void BlockAssembler::resetBlock()
     nBlockSize = 1000;
     nBlockWeight = 4000;
     nLaneWeight = 0;
+    vLaneSteps.clear();
     nBlockSigOpsCost = 400;
     fIncludeWitness = false;
 
@@ -209,13 +210,19 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // TODO: replace this with a call to main to assess validity of a mempool
     // transaction (which in most cases can be a no-op).
     fIncludeWitness = (IsWitnessEnabled(pindexPrev, consensus) || GetBoolArg("-prematurewitness", false)) && fMineWitnessTx;
-    LogPrintf("CreateNewBlock: fIncludeWitness=%d (IsWitnessEnabled=%d, -prematurewitness=%d, fMineWitnessTx=%d)\n",
-        fIncludeWitness, IsWitnessEnabled(pindexPrev, consensus), GetBoolArg("-prematurewitness", false), fMineWitnessTx);
+    if (!fDryRun)
+        LogPrintf("CreateNewBlock: fIncludeWitness=%d (IsWitnessEnabled=%d, -prematurewitness=%d, fMineWitnessTx=%d)\n",
+            fIncludeWitness, IsWitnessEnabled(pindexPrev, consensus), GetBoolArg("-prematurewitness", false), fMineWitnessTx);
 
     addPriorityTxs();
     int nPackagesSelected = 0;
     int nDescendantsUpdated = 0;
     addPackageTxs(nPackagesSelected, nDescendantsUpdated);
+
+    // The dry run of LaneFeeRate ends with the selection: no coinbase, no
+    // validity check, and no change to the counters getmininginfo reads.
+    if (fDryRun)
+        return nullptr;
 
     int64_t nTime1 = GetTimeMicros();
 
@@ -302,11 +309,13 @@ bool BlockAssembler::TestPackage(uint64_t packageSize, int64_t packageSigOpsCost
 {
     // TODO: switch to weight-based accounting for packages instead of vsize-based accounting.
     if (nBlockWeight + WITNESS_SCALE_FACTOR * packageSize >= nBlockMaxWeight) {
-        LogPrintf("TestPackage failed: weight %lu + %lu >= %lu\n", nBlockWeight, WITNESS_SCALE_FACTOR * packageSize, nBlockMaxWeight);
+        if (!fDryRun)
+            LogPrintf("TestPackage failed: weight %lu + %lu >= %lu\n", nBlockWeight, WITNESS_SCALE_FACTOR * packageSize, nBlockMaxWeight);
         return false;
     }
     if (nBlockSigOpsCost + packageSigOpsCost >= MAX_BLOCK_SIGOPS_COST) {
-        LogPrintf("TestPackage failed: sigops %ld + %ld >= %d\n", nBlockSigOpsCost, packageSigOpsCost, MAX_BLOCK_SIGOPS_COST);
+        if (!fDryRun)
+            LogPrintf("TestPackage failed: sigops %ld + %ld >= %d\n", nBlockSigOpsCost, packageSigOpsCost, MAX_BLOCK_SIGOPS_COST);
         return false;
     }
     return true;
@@ -334,17 +343,20 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
     uint64_t nPotentialBlockSize = nBlockSize; // only used with fNeedSizeAccounting
     BOOST_FOREACH (const CTxMemPool::txiter it, package) {
         if (!IsFinalTx(it->GetTx(), nHeight, nLockTimeCutoff)) {
-            LogPrintf("TestPackageTransactions: tx %s not final\n", it->GetTx().GetHash().ToString());
+            if (!fDryRun)
+                LogPrintf("TestPackageTransactions: tx %s not final\n", it->GetTx().GetHash().ToString());
             return false;
         }
         if (!fIncludeWitness && it->GetTx().HasWitness()) {
-            LogPrintf("TestPackageTransactions: tx %s has witness but fIncludeWitness is false\n", it->GetTx().GetHash().ToString());
+            if (!fDryRun)
+                LogPrintf("TestPackageTransactions: tx %s has witness but fIncludeWitness is false\n", it->GetTx().GetHash().ToString());
             return false;
         }
         if (fNeedSizeAccounting) {
             uint64_t nTxSize = ::GetSerializeSize(it->GetTx(), SER_NETWORK, PROTOCOL_VERSION);
             if (nPotentialBlockSize + nTxSize >= nBlockMaxSize) {
-                LogPrintf("TestPackageTransactions: tx %s exceeds block max size\n", it->GetTx().GetHash().ToString());
+                if (!fDryRun)
+                    LogPrintf("TestPackageTransactions: tx %s exceeds block max size\n", it->GetTx().GetHash().ToString());
                 return false;
             }
             nPotentialBlockSize += nTxSize;
@@ -419,7 +431,7 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     nFees += iter->GetFee();
     inBlock.insert(iter);
 
-    bool fPrintPriority = GetBoolArg("-printpriority", DEFAULT_PRINTPRIORITY);
+    bool fPrintPriority = !fDryRun && GetBoolArg("-printpriority", DEFAULT_PRINTPRIORITY);
     if (fPrintPriority) {
         double dPriority = iter->GetPriority(nHeight);
         CAmount dummy;
@@ -572,7 +584,8 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
 
         if (packageFees < blockMinFeeRate.GetFee(packageSize)) {
             // Everything else we might consider has a lower fee rate
-            LogPrintf("addPackageTxs: package fees too low: %ld < %ld\n", packageFees, blockMinFeeRate.GetFee(packageSize));
+            if (!fDryRun)
+                LogPrintf("addPackageTxs: package fees too low: %ld < %ld\n", packageFees, blockMinFeeRate.GetFee(packageSize));
             return;
         }
 
@@ -581,6 +594,10 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
         // may be small enough for the room left, and a limit would let packages
         // that never fit keep every other one out.
         const bool fLanePackage = packageFees < blockBulkFeeRate.GetFee(packageSize);
+        // The dry run records each package that gets here, refused or failed
+        // included: its rate and the lane's weight before it.
+        if (fDryRun)
+            vLaneSteps.push_back({CFeeRate(packageFees, packageSize), nLaneWeight});
         if (LaneRefuses(packageSize, packageFees)) {
             if (fUsingModified) {
                 mapModifiedTx.get<ancestor_score>().erase(modit);
@@ -736,42 +753,38 @@ void BlockAssembler::addPriorityTxs()
     fNeedSizeAccounting = fSizeAccounting;
 }
 
-CFeeRate EstimateLaneFeeRate(const CTxMemPool& pool)
+CFeeRate BlockAssembler::LaneFeeRate(uint64_t nWeight)
 {
-    const CFeeRate minRate = BlockMinFeeRateFromArgs();
-    const CFeeRate bulkRate = BlockBulkFeeRateFromArgs();
-    const uint64_t nLane = BlockLaneWeightFromArgs();
+    fDryRun = true;
+    CreateNewBlock(CScript(), true);
+    fDryRun = false;
 
-    LOCK(pool.cs);
-    uint64_t nUsed = 0;
-    CFeeRate lowest(0);
-    for (CTxMemPool::indexed_transaction_set::index<ancestor_score>::type::iterator mi = pool.mapTx.get<ancestor_score>().begin();
-         mi != pool.mapTx.get<ancestor_score>().end(); ++mi) {
-        const uint64_t nSize = mi->GetSizeWithAncestors();
-        const CAmount nFees = mi->GetModFeesWithAncestors();
-        if (nFees < minRate.GetFee(nSize))
-            break; // below the floor, as is everything after it
-        // Each transaction for itself: a child that pays little is counted
-        // though its parent pays the bulk rate for the two.
-        if (mi->GetModifiedFee() >= bulkRate.GetFee(mi->GetTxSize()))
-            continue; // outside the lane
-        const uint64_t nWeight = WITNESS_SCALE_FACTOR * mi->GetTxSize();
-        if (nWeight > nLane)
-            continue; // never enters the lane
-        if (nUsed + nWeight > nLane) {
-            // The lane is full at this rate. One step above the lowest rate it
-            // holds is ahead of that transaction in the next template. The
-            // step is never below the default, whatever -incrementalrelayfee is.
-            const CAmount nStep = std::max<CAmount>(incrementalRelayFee.GetFeePerK(), DEFAULT_INCREMENTAL_RELAY_FEE);
-            const CFeeRate above(lowest.GetFeePerK() + nStep);
-            return above < bulkRate ? above : bulkRate;
-        }
-        nUsed += nWeight;
-        const CFeeRate rate(nFees, nSize);
-        if (nUsed == nWeight || rate < lowest)
-            lowest = rate;
+    // The lane's weight after the space for priority: its weight before the
+    // first package step, or at the end when the package pass reached none.
+    const uint64_t nPriority = vLaneSteps.empty() ? nLaneWeight : vLaneSteps.front().nLaneBefore;
+    if (nPriority + nWeight > nBlockLaneWeight)
+        return blockBulkFeeRate;
+    if (nLaneWeight + nWeight <= nBlockLaneWeight)
+        return CFeeRate(0);
+    // The lowest rate taken while the lane still had room for the weight. The
+    // steps with room come first, since the lane's weight never falls.
+    CFeeRate lowest = blockBulkFeeRate;
+    for (const LaneStep& step : vLaneSteps) {
+        if (step.nLaneBefore + nWeight > nBlockLaneWeight)
+            break;
+        if (step.rate < lowest)
+            lowest = step.rate;
     }
-    return CFeeRate(0);
+    // One step above it, and never above the bulk rate. The step is never
+    // below its default, whatever -incrementalrelayfee is.
+    const CAmount nStep = std::max<CAmount>(incrementalRelayFee.GetFeePerK(), DEFAULT_INCREMENTAL_RELAY_FEE);
+    const CFeeRate above(lowest.GetFeePerK() + nStep);
+    return above < blockBulkFeeRate ? above : blockBulkFeeRate;
+}
+
+CFeeRate EstimateLaneFeeRate()
+{
+    return BlockAssembler(Params()).LaneFeeRate(LANE_ESTIMATE_WEIGHT);
 }
 
 void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned int& nExtraNonce)
