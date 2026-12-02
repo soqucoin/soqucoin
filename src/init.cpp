@@ -504,7 +504,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-blockprioritysize=<n>", strprintf(_("Set maximum size of high-priority/low-fee transactions in bytes (default: %d)"), DEFAULT_BLOCK_PRIORITY_SIZE));
     strUsage += HelpMessageOpt("-blocklaneweight=<n>", strprintf(_("Set the weight of a block open to transactions that pay less than -blockbulktxfee, the standard lane (default: %d). A transaction heavier than the room left in the lane is included at -blockbulktxfee only. A value of -blockmaxweight or more leaves the whole block open at -blockmintxfee."), DEFAULT_BLOCK_LANE_WEIGHT));
     strUsage += HelpMessageOpt("-blockbulktxfee=<amt>", strprintf(_("Set the fee rate (in %s/kB) at which a transaction is included in block creation outside the standard lane, above zero and at least -blockmintxfee (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_BULK_TX_FEE)));
-    strUsage += HelpMessageOpt("-blockmintxfee=<amt>", strprintf(_("Set lowest fee rate (in %s/kB) for transactions to be included in block creation. (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)));
+    strUsage += HelpMessageOpt("-blockmintxfee=<amt>", strprintf(_("Set lowest fee rate (in %s/kB) for transactions to be included in block creation, at most -blockbulktxfee (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)));
     if (showDebug)
         strUsage += HelpMessageOpt("-blockversion=<n>", "Override block version to test forking scenarios");
 
@@ -1094,6 +1094,10 @@ bool AppInitParameterInteraction()
     // TODO: Harmonize which arguments need sanity checking and where that happens
     // Either rate above MAX_BLOCK_TX_FEE_RATE is refused: the fee for a size is
     // the rate times the size, which overflows for a high enough rate.
+    // Below the floor, every transaction a template takes pays the bulk rate,
+    // and the lane has no effect; the bulk rate in effect is its default when
+    // -blockbulktxfee is unset.
+    CAmount nFloor = DEFAULT_BLOCK_MIN_TX_FEE;
     if (IsArgSet("-blockmintxfee")) {
         const std::string strMin = GetArg("-blockmintxfee", "");
         CAmount n = 0;
@@ -1101,6 +1105,7 @@ bool AppInitParameterInteraction()
             return InitError(AmountErrMsg("blockmintxfee", strMin));
         if (n > MAX_BLOCK_TX_FEE_RATE)
             return InitError(strprintf(_("Invalid amount for -blockmintxfee=<amount>: '%s' (must be at most %s %s/kB)"), strMin, FormatMoney(MAX_BLOCK_TX_FEE_RATE), CURRENCY_UNIT));
+        nFloor = n;
     }
     if (IsArgSet("-blockbulktxfee")) {
         const std::string strBulk = GetArg("-blockbulktxfee", "");
@@ -1111,13 +1116,10 @@ bool AppInitParameterInteraction()
             return InitError(AmountErrMsg("blockbulktxfee", strBulk));
         if (n > MAX_BLOCK_TX_FEE_RATE)
             return InitError(strprintf(_("Invalid amount for -blockbulktxfee=<amount>: '%s' (must be at most %s %s/kB)"), strBulk, FormatMoney(MAX_BLOCK_TX_FEE_RATE), CURRENCY_UNIT));
-        // Below the floor, every transaction a template takes pays the bulk
-        // rate, and the lane has no effect.
-        CAmount nFloor = DEFAULT_BLOCK_MIN_TX_FEE;
-        if (IsArgSet("-blockmintxfee"))
-            ParseMoney(GetArg("-blockmintxfee", ""), nFloor);
         if (n < nFloor)
             return InitError(strprintf(_("Invalid amount for -blockbulktxfee=<amount>: '%s' (must be at least -blockmintxfee, %s %s/kB)"), strBulk, FormatMoney(nFloor), CURRENCY_UNIT));
+    } else if (nFloor > DEFAULT_BLOCK_BULK_TX_FEE) {
+        return InitError(strprintf(_("Invalid amount for -blockmintxfee=<amount>: '%s' (must be at most -blockbulktxfee, %s %s/kB by default when unset)"), GetArg("-blockmintxfee", ""), FormatMoney(DEFAULT_BLOCK_BULK_TX_FEE), CURRENCY_UNIT));
     }
     if (IsArgSet("-blocklaneweight")) {
         const std::string strLane = GetArg("-blocklaneweight", "");
