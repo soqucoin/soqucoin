@@ -15,7 +15,9 @@
 //   The lane's rate. When the lane has no room left for a swap claim of
 //   10,476 weight with no unconfirmed parent, estimatefee and
 //   estimatesmartfee answer one step above the lowest rate that claim must
-//   pass to enter the next template.
+//   pass to enter the next template. When the block has no room left for
+//   it, they answer one step above the lowest rate taken while the block
+//   still had room, and never less than the bulk rate.
 //
 // Neither lane is a rule on blocks. The cases read the template
 // CreateNewBlock returns, which TestBlockValidity has checked. Each case
@@ -100,6 +102,7 @@ struct LaneSetup : public DilithiumChainSetup {
         ForceSetArg("-blocklaneweight", strprintf("%u", DEFAULT_BLOCK_LANE_WEIGHT));
         ForceSetArg("-blockbulktxfee", FormatMoney(DEFAULT_BLOCK_BULK_TX_FEE));
         ForceSetArg("-blockmintxfee", FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE));
+        UnsetArg("-blockmaxweight");
     }
 
     //! A block on the tip with the given transactions, which must be the new tip.
@@ -114,6 +117,8 @@ struct LaneSetup : public DilithiumChainSetup {
     static uint64_t VSize(const CMutableTransaction& tx) { return GetVirtualTransactionSize(CTransaction(tx)); }
     //! The weight the lane counts for a transaction: four times its virtual size.
     static uint64_t LaneWeight(const CMutableTransaction& tx) { return WITNESS_SCALE_FACTOR * VSize(tx); }
+    //! The weight the block counts for a transaction it holds.
+    static uint64_t Weight(const CMutableTransaction& tx) { return GetTransactionWeight(CTransaction(tx)); }
 
     //! One step of the default -incrementalrelayfee above or below a rate.
     static CFeeRate Above(const CFeeRate& rate) { return CFeeRate(rate.GetFeePerK() + DEFAULT_INCREMENTAL_RELAY_FEE); }
@@ -155,6 +160,29 @@ struct LaneSetup : public DilithiumChainSetup {
         const CMutableTransaction tx = SpendFan(n, rate, (CLAIM_WEIGHT - nBase) / nPerOutput);
         BOOST_REQUIRE(LaneWeight(tx) <= CLAIM_WEIGHT && LaneWeight(tx) + nPerOutput > CLAIM_WEIGHT);
         return tx;
+    }
+
+    //! The count of extra outputs that makes a spend of output n of the fan
+    //! at `rate` weigh at least nWeight to the lane.
+    unsigned int ExtraFor(unsigned int n, const CFeeRate& rate, uint64_t nWeight)
+    {
+        const uint64_t nBase = LaneWeight(SpendFan(n, rate));
+        const uint64_t nPerOutput = LaneWeight(SpendFan(n, rate, 1)) - nBase;
+        return nWeight <= nBase ? 0 : (nWeight - nBase + nPerOutput - 1) / nPerOutput;
+    }
+
+    //! Sets -blockmaxweight to the 4,000 the coinbase holds, the weight of
+    //! `held` and `left`. With `left` at 4 or more the block takes all of
+    //! `held`, since four times a virtual size is at most 3 over the weight.
+    //! It then has no room for a package of lane weight `left` or more:
+    //! TestPackage refuses one that reaches the limit.
+    static void CutBlock(const std::vector<CMutableTransaction>& held, uint64_t left)
+    {
+        BOOST_REQUIRE(left >= 4);
+        uint64_t nWeight = 4000 + left;
+        for (const CMutableTransaction& tx : held)
+            nWeight += Weight(tx);
+        ForceSetArg("-blockmaxweight", strprintf("%u", nWeight));
     }
 
     //! A signed transaction spending `ins` into one output to coinbaseSpk for
@@ -1025,6 +1053,192 @@ BOOST_AUTO_TEST_CASE(the_lane_by_construction)
         }
         BOOST_CHECK_EQUAL(Build().Count(), 1u);
     }
+}
+
+// A full block. Six payers above the bulk rate, each heavier than a claim,
+// fill a block cut to their weight and 4 more, so the block has no room for
+// a claim while the lane is empty. The answer is one step above the lowest
+// payer's rate. The lowest payer's fee is set so that a claim at one koinu
+// per kB above that rate pays less for its size than the payer does: that
+// claim is out, and a claim at the answer is in.
+BOOST_AUTO_TEST_CASE(a_full_block_answers_one_step_above_its_lowest_rate)
+{
+    const CAmount b = DEFAULT_BLOCK_BULK_TX_FEE;
+    const CFeeRate lowRate(b + b / 100);
+    const unsigned int nExtra = ExtraFor(0, lowRate, CLAIM_WEIGHT + 1500);
+    const uint64_t nSize = VSize(SpendFan(5, lowRate, nExtra));
+    const uint64_t nClaim = VSize(ClaimFan(6, lowRate));
+    CAmount lowFee = -1;
+    for (CAmount adjust = 0; adjust < 1000 && lowFee < 0; ++adjust) {
+        const CAmount fee = lowRate.GetFee(nSize) + adjust;
+        const CAmount claimFee = CFeeRate(CFeeRate(fee, nSize).GetFeePerK() + 1).GetFee(nClaim);
+        if (claimFee * (CAmount)nSize < fee * (CAmount)nClaim)
+            lowFee = fee;
+    }
+    BOOST_REQUIRE(lowFee >= 0);
+    const CFeeRate lowest(lowFee, nSize);
+
+    std::vector<CMutableTransaction> payers;
+    for (unsigned int i = 0; i < 5; ++i)
+        payers.push_back(SpendFan(i, CFeeRate(b + (6 - i) * b / 100), nExtra));
+    payers.push_back(SpendWithFee(COutPoint(fan.GetHash(), 5), FAN_VALUE, lowFee, nExtra));
+    BOOST_REQUIRE_EQUAL(VSize(payers.back()), nSize);
+    for (const CMutableTransaction& tx : payers) {
+        BOOST_REQUIRE(LaneWeight(tx) > CLAIM_WEIGHT);
+        Send(tx);
+    }
+    CutBlock(payers, 4);
+
+    const Template t = Build();
+    for (const CMutableTransaction& tx : payers)
+        BOOST_CHECK(t.Holds(tx));
+    BOOST_CHECK_EQUAL(t.Count(), 6u);
+
+    const CFeeRate expected = Above(lowest);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), expected.GetFeePerK());
+    BOOST_CHECK_EQUAL(RpcFeePerK(CallRpc("estimatefee", 6)), expected.GetFeePerK());
+
+    const CMutableTransaction byOne = ClaimFan(6, CFeeRate(lowest.GetFeePerK() + 1));
+    BOOST_REQUIRE_EQUAL(VSize(byOne), nClaim);
+    Send(byOne);
+    BOOST_CHECK(!Build().Holds(byOne));
+    Remove(byOne);
+
+    const CMutableTransaction claim = ClaimFan(7, expected);
+    Send(claim);
+    BOOST_CHECK(Build().Holds(claim));
+}
+
+// Payers at the bulk rate fill the block: the answer is one step above it,
+// and a claim at that rate is in.
+BOOST_AUTO_TEST_CASE(a_block_full_at_the_bulk_rate_answers_one_step_above_it)
+{
+    const unsigned int nExtra = ExtraFor(0, bulkRate, CLAIM_WEIGHT + 1500);
+    std::vector<CMutableTransaction> payers;
+    for (unsigned int i = 0; i < 6; ++i) {
+        payers.push_back(SpendFan(i, bulkRate, nExtra));
+        BOOST_REQUIRE_EQUAL(CFeeRate(bulkRate.GetFee(VSize(payers.back())), VSize(payers.back())).GetFeePerK(), bulkRate.GetFeePerK());
+        Send(payers.back());
+    }
+    CutBlock(payers, 4);
+    BOOST_CHECK_EQUAL(Build().Count(), 6u);
+
+    const CFeeRate expected = Above(bulkRate);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), expected.GetFeePerK());
+    const CMutableTransaction claim = ClaimFan(6, expected);
+    Send(claim);
+    BOOST_CHECK(Build().Holds(claim));
+}
+
+// Payers below the bulk rate fill the block through a lane as wide as the
+// block. The answer is the bulk rate, never less, and a claim at it is in.
+BOOST_AUTO_TEST_CASE(a_full_block_never_answers_below_the_bulk_rate)
+{
+    const CFeeRate low(2 * DEFAULT_BLOCK_MIN_TX_FEE);
+    const unsigned int nExtra = ExtraFor(0, low, CLAIM_WEIGHT + 1500);
+    std::vector<CMutableTransaction> payers;
+    for (unsigned int i = 0; i < 6; ++i) {
+        payers.push_back(SpendFan(i, low, nExtra));
+        Send(payers.back());
+    }
+    CutBlock(payers, 4);
+    ForceSetArg("-blocklaneweight", GetArg("-blockmaxweight", ""));
+    BOOST_CHECK_EQUAL(Build().Count(), 6u);
+
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), bulkRate.GetFeePerK());
+    const CMutableTransaction claim = ClaimFan(6, bulkRate);
+    Send(claim);
+    BOOST_CHECK(Build().Holds(claim));
+}
+
+// The block's last room goes to a spend lighter than a claim. Four payers
+// above the bulk rate, each heavier than a claim, and the light spend below
+// them in rate fill the block, which then has no room for a claim. The answer
+// is one step above the fourth payer's rate, the lowest taken while the block
+// had room for a claim. A claim one step above the light spend is out, and a
+// claim at the answer is in. The light spend pays more than the bulk rate,
+// then less, inside the lane.
+BOOST_AUTO_TEST_CASE(the_last_room_of_a_full_block_does_not_lower_the_estimate)
+{
+    const CAmount b = DEFAULT_BLOCK_BULK_TX_FEE;
+    const CFeeRate tails[] = {CFeeRate(b + b / 20), CFeeRate(2 * DEFAULT_BLOCK_MIN_TX_FEE)};
+    for (const CFeeRate& tail : tails) {
+        mempool.clear();
+        UnsetArg("-blockmaxweight");
+        std::vector<CMutableTransaction> held;
+        for (unsigned int k = 0; k < 4; ++k) {
+            const CFeeRate rate(b + (10 - k) * b / 50);
+            held.push_back(SpendFan(k, rate, ExtraFor(k, rate, CLAIM_WEIGHT + 1500)));
+            BOOST_REQUIRE(LaneWeight(held.back()) > CLAIM_WEIGHT);
+        }
+        const CFeeRate fourth(b + 7 * b / 50);
+        const uint64_t nFourth = VSize(held.back());
+        const CMutableTransaction light = SpendFan(4, tail);
+        held.push_back(light);
+        for (const CMutableTransaction& tx : held)
+            Send(tx);
+        CutBlock(held, 4);
+
+        const Template t = Build();
+        for (const CMutableTransaction& tx : held)
+            BOOST_CHECK(t.Holds(tx));
+        BOOST_CHECK_EQUAL(t.Count(), 5u);
+
+        const CFeeRate expected = Above(CFeeRate(fourth.GetFee(nFourth), nFourth));
+        BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), expected.GetFeePerK());
+
+        const CMutableTransaction past = ClaimFan(5, Above(tail));
+        BOOST_REQUIRE(LaneWeight(past) >= Weight(light) + 4);
+        Send(past);
+        BOOST_CHECK(!Build().Holds(past));
+        Remove(past);
+
+        const CMutableTransaction claim = ClaimFan(6, expected);
+        Send(claim);
+        BOOST_CHECK(Build().Holds(claim));
+    }
+}
+
+// A block with room for a claim keeps the lane's answer. Six payers above
+// the bulk rate fill a block cut to them and a claim's weight: TestPackage
+// refuses what reaches the limit, so the block has no room for a claim, and
+// the answer is one step above the lowest payer's rate. With one more unit
+// the block has room, the lane is empty, and the answer is zero.
+BOOST_AUTO_TEST_CASE(a_block_with_room_for_a_claim_keeps_the_lane_answer)
+{
+    const CAmount b = DEFAULT_BLOCK_BULK_TX_FEE;
+    std::vector<CMutableTransaction> payers;
+    for (unsigned int i = 0; i < 6; ++i) {
+        payers.push_back(SpendFan(i, CFeeRate(b + (6 - i) * b / 100)));
+        Send(payers.back());
+    }
+    const CFeeRate lowRate(b + b / 100);
+    const uint64_t nLow = VSize(payers.back());
+
+    CutBlock(payers, LANE_ESTIMATE_WEIGHT);
+    BOOST_CHECK_EQUAL(Build().Count(), 6u);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), Above(CFeeRate(lowRate.GetFee(nLow), nLow)).GetFeePerK());
+
+    CutBlock(payers, LANE_ESTIMATE_WEIGHT + 1);
+    BOOST_CHECK_EQUAL(Build().Count(), 6u);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), 0);
+}
+
+// The space for priority fills the block. Two spends of mature coinbases at
+// the relay minimum fill a block cut to them, so no package step has room
+// for a claim, and the answer is the bulk rate.
+BOOST_AUTO_TEST_CASE(a_block_the_space_for_priority_fills_answers_the_bulk_rate)
+{
+    ForceSetArg("-blockprioritysize", strprintf("%u", DEFAULT_BLOCK_PRIORITY_SIZE));
+    std::vector<CMutableTransaction> aged;
+    for (unsigned int k = 1; k <= 2; ++k) {
+        const CTransaction& cb = coinbaseTxns[k];
+        aged.push_back(Spend(COutPoint(cb.GetHash(), 0), cb.vout[0].nValue, ::minRelayTxFeeRate));
+        Send(aged.back());
+    }
+    CutBlock(aged, 4);
+    BOOST_CHECK_EQUAL(Build().Count(), 2u);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), bulkRate.GetFeePerK());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
