@@ -884,10 +884,12 @@ UniValue estimatefee(const JSONRPCRequest& request)
             "have been observed to make an estimate. For any nblocks, the result is no\n"
             "lower than the rate a transaction of weight 10476 (a swap claim) with no\n"
             "unconfirmed parent needs to enter the standard lane (-blocklaneweight) of the\n"
-            "next block this node would build. That rate covers any lighter transaction;\n"
-            "it is zero while the lane has room and never above -blockbulktxfee, which a\n"
-            "heavier transaction may need. For nblocks == 1 it is the only estimate, and\n"
-            "-1 is returned when it is zero.\n"
+            "next block this node would build. That rate covers any lighter transaction.\n"
+            "It is zero while the lane and the block have room, and never above\n"
+            "-blockbulktxfee while the block has room, which a heavier transaction may\n"
+            "need. When the block has none, it is one step above the lowest rate the block\n"
+            "takes while it still has room, and never below -blockbulktxfee. For\n"
+            "nblocks == 1 it is the only estimate, and -1 is returned when it is zero.\n"
             "\nExample:\n" +
             HelpExampleCli("estimatefee", "6"));
 
@@ -957,9 +959,12 @@ UniValue estimatesmartfee(const JSONRPCRequest& request)
             "The feerate is no lower than the rate a transaction of weight 10476 (a swap\n"
             "claim) with no unconfirmed parent needs to enter the standard lane\n"
             "(-blocklaneweight) of the next block this node would build. That rate covers\n"
-            "any lighter transaction; it is zero while the lane has room and never above\n"
-            "-blockbulktxfee, which a heavier transaction may need. When it is the higher\n"
-            "of the two, blocks is the target asked for.\n"
+            "any lighter transaction. It is zero while the lane and the block have room,\n"
+            "and never above -blockbulktxfee while the block has room, which a heavier\n"
+            "transaction may need. When the block has none, it is one step above the\n"
+            "lowest rate the block takes while it still has room, and never below\n"
+            "-blockbulktxfee. When it is the higher of the two, blocks is the target asked\n"
+            "for.\n"
             "\nExample:\n" +
             HelpExampleCli("estimatesmartfee", "6"));
 

@@ -90,9 +90,15 @@ or more opens the whole block at `-blockmintxfee`.
 transaction of 10,476 weight (a swap claim) with no unconfirmed parent needs
 to enter the standard lane of the next block the node would build. The node
 runs its own selection, the space of `-blockprioritysize` included, to find
-it. The rate is zero while the lane has room for that transaction, and never
-above the bulk rate. It covers any lighter transaction, a payment included;
-a heavier one may need more.
+it. The rate is zero while the lane and the block have room for that
+transaction, and never above the bulk rate while the block has room. When
+the block has no room for it, as when transactions at or above the bulk rate
+fill the block, the rate is one step above the lowest rate the block takes
+while it still has room for that transaction, and never below the bulk rate. A step is the larger of
+`-incrementalrelayfee` and 0.0001 SOQ per kB. The rate covers any lighter
+transaction, a payment included; a heavier one may need more. Each call runs
+a full selection under the node's locks, so a pool should not call either
+RPC more than once a block.
 
 ### Node Information
 

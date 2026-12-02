@@ -176,8 +176,9 @@ private:
     // The dry run of LaneFeeRate: CreateNewBlock stops after the selection,
     // which records each package step it reaches past the floor.
     struct LaneStep {
-        CFeeRate rate;        // the package's rate
-        uint64_t nLaneBefore; // the lane's weight before the step
+        CFeeRate rate;         // the package's rate
+        uint64_t nLaneBefore;  // the lane's weight before the step
+        uint64_t nBlockBefore; // the block's weight before the step
     };
     bool fDryRun = false;
     std::vector<LaneStep> vLaneSteps;
@@ -188,10 +189,13 @@ public:
     std::unique_ptr<CBlockTemplate> CreateNewBlock(const CScript& scriptPubKeyIn, bool fMineWitnessTx);
     /** The feerate a transaction of nWeight with no unconfirmed parent needs to enter the standard lane of
      *  the template this assembler would build now. It runs the template's own selection, without the
-     *  coinbase and the validity check. Zero while the lane has room for the transaction after the
-     *  selection; the bulk rate when the lane has none after the space for priority; otherwise one step
-     *  above the lowest package rate the lane takes while it still has room for the transaction, and never
-     *  above the bulk rate. */
+     *  coinbase and the validity check. When the block has no room for the transaction after the
+     *  selection: one step above the lowest package rate the block takes while it still has room for
+     *  the transaction, and never below the bulk rate; the bulk rate when it has none after the space
+     *  for priority. Otherwise: zero while the lane has room for the transaction after the selection;
+     *  the bulk rate when the lane has none after the space for priority; else one step above the
+     *  lowest package rate the lane takes while it still has room for the transaction, and never above
+     *  the bulk rate. */
     CFeeRate LaneFeeRate(uint64_t nWeight);
 
 private:

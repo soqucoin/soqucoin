@@ -595,9 +595,9 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
         // that never fit keep every other one out.
         const bool fLanePackage = packageFees < blockBulkFeeRate.GetFee(packageSize);
         // The dry run records each package that gets here, refused or failed
-        // included: its rate and the lane's weight before it.
+        // included: its rate and the lane's and the block's weight before it.
         if (fDryRun)
-            vLaneSteps.push_back({CFeeRate(packageFees, packageSize), nLaneWeight});
+            vLaneSteps.push_back({CFeeRate(packageFees, packageSize), nLaneWeight, nBlockWeight});
         if (LaneRefuses(packageSize, packageFees)) {
             if (fUsingModified) {
                 mapModifiedTx.get<ancestor_score>().erase(modit);
@@ -759,6 +759,32 @@ CFeeRate BlockAssembler::LaneFeeRate(uint64_t nWeight)
     CreateNewBlock(CScript(), true);
     fDryRun = false;
 
+    // The step is never below its default, whatever -incrementalrelayfee is.
+    const CAmount nStep = std::max<CAmount>(incrementalRelayFee.GetFeePerK(), DEFAULT_INCREMENTAL_RELAY_FEE);
+
+    // The block has no room for the weight (TestPackage refuses a package
+    // that reaches the limit), so the lane's room does not decide. The rate is
+    // one step above the lowest package rate taken while the block still had
+    // room for the weight, and never below the bulk rate. Those steps come
+    // first, since the block's weight never falls. When none had room, the
+    // space for priority filled the block, and the rate is the bulk rate.
+    if (nBlockWeight + nWeight >= nBlockMaxWeight) {
+        bool fRoom = false;
+        CAmount nLowest = 0;
+        for (const LaneStep& step : vLaneSteps) {
+            if (step.nBlockBefore + nWeight >= nBlockMaxWeight)
+                break;
+            if (!fRoom || step.rate.GetFeePerK() < nLowest)
+                nLowest = step.rate.GetFeePerK();
+            fRoom = true;
+        }
+        if (!fRoom)
+            return blockBulkFeeRate;
+        // A fee delta can saturate a package's rate at the largest amount.
+        const CFeeRate above(nLowest > std::numeric_limits<CAmount>::max() - nStep ? std::numeric_limits<CAmount>::max() : nLowest + nStep);
+        return blockBulkFeeRate < above ? above : blockBulkFeeRate;
+    }
+
     // The lane's weight after the space for priority: its weight before the
     // first package step, or at the end when the package pass reached none.
     const uint64_t nPriority = vLaneSteps.empty() ? nLaneWeight : vLaneSteps.front().nLaneBefore;
@@ -775,9 +801,7 @@ CFeeRate BlockAssembler::LaneFeeRate(uint64_t nWeight)
         if (step.rate < lowest)
             lowest = step.rate;
     }
-    // One step above it, and never above the bulk rate. The step is never
-    // below its default, whatever -incrementalrelayfee is.
-    const CAmount nStep = std::max<CAmount>(incrementalRelayFee.GetFeePerK(), DEFAULT_INCREMENTAL_RELAY_FEE);
+    // One step above it, and never above the bulk rate.
     const CFeeRate above(lowest.GetFeePerK() + nStep);
     return above < blockBulkFeeRate ? above : blockBulkFeeRate;
 }
