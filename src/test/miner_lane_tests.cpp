@@ -38,11 +38,13 @@
 #include "util.h"
 #include "utilmoneystr.h"
 #include "validation.h"
+#include "version.h"
 
 #include <boost/test/unit_test.hpp>
 
 #include <univalue.h>
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -103,6 +105,7 @@ struct LaneSetup : public DilithiumChainSetup {
         ForceSetArg("-blockbulktxfee", FormatMoney(DEFAULT_BLOCK_BULK_TX_FEE));
         ForceSetArg("-blockmintxfee", FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE));
         UnsetArg("-blockmaxweight");
+        UnsetArg("-blockmaxsize");
     }
 
     //! A block on the tip with the given transactions, which must be the new tip.
@@ -1239,6 +1242,91 @@ BOOST_AUTO_TEST_CASE(a_block_the_space_for_priority_fills_answers_the_bulk_rate)
     CutBlock(aged, 4);
     BOOST_CHECK_EQUAL(Build().Count(), 2u);
     BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), bulkRate.GetFeePerK());
+}
+
+// A rate above a thousandth of the largest amount is read whole. Six payers
+// above the bulk rate fill the block, and a fee delta raises the first to
+// about 1.4e16 koinu per kB, which times 1000 overflows. The answer is one
+// step above the lowest payer's rate. With the delta on every payer, the
+// answer is one step above the lowest of the raised rates, and estimatefee
+// answers it.
+BOOST_AUTO_TEST_CASE(a_full_block_reads_a_raised_rate_whole)
+{
+    const CAmount b = DEFAULT_BLOCK_BULK_TX_FEE;
+    const unsigned int nExtra = ExtraFor(0, bulkRate, CLAIM_WEIGHT + 1500);
+    std::vector<CMutableTransaction> payers;
+    for (unsigned int i = 0; i < 6; ++i) {
+        payers.push_back(SpendFan(i, CFeeRate(b + (6 - i) * b / 100), nExtra));
+        Send(payers.back());
+    }
+    CutBlock(payers, 4);
+    const uint64_t nSize = VSize(payers[0]);
+    const CAmount nDelta = 3 * (std::numeric_limits<CAmount>::max() / 2000) / 1000 * (CAmount)nSize;
+
+    Prioritise(payers[0], nDelta);
+    BOOST_CHECK_EQUAL(Build().Count(), 6u);
+    const uint64_t nLow = VSize(payers[5]);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), Above(CFeeRate(CFeeRate(b + b / 100).GetFee(nLow), nLow)).GetFeePerK());
+
+    CAmount nLowest = std::numeric_limits<CAmount>::max();
+    for (unsigned int i = 1; i < 6; ++i)
+        Prioritise(payers[i], nDelta);
+    for (const CMutableTransaction& tx : payers) {
+        const CAmount nFee = FAN_VALUE - nExtra * EXTRA_VALUE - tx.vout[0].nValue;
+        const CAmount nRate = (nFee + nDelta) / (CAmount)VSize(tx) * 1000;
+        BOOST_REQUIRE(nRate > std::numeric_limits<CAmount>::max() / 1000);
+        nLowest = std::min(nLowest, nRate);
+    }
+    BOOST_CHECK_EQUAL(Build().Count(), 6u);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), nLowest + DEFAULT_INCREMENTAL_RELAY_FEE);
+    BOOST_CHECK_EQUAL(RpcFeePerK(CallRpc("estimatefee", 6)), nLowest + DEFAULT_INCREMENTAL_RELAY_FEE);
+}
+
+// A block full by -blockmaxsize, with weight to spare. A transaction of
+// weight 10,476 is at most 10,476 bytes, so the block has no room for a claim
+// once fewer bytes than that are left. Eight payers above the bulk rate fill
+// a block cut to them and 10,476 bytes: it has no room for a claim, and the
+// answer is one step above the lowest payer's rate. Cut to them and 4 bytes,
+// the answer is one step above the lowest payer's rate taken while 10,476
+// bytes were left, and a claim at it is in.
+BOOST_AUTO_TEST_CASE(a_block_full_by_bytes_answers_one_step_above_its_lowest_rate)
+{
+    const CAmount b = DEFAULT_BLOCK_BULK_TX_FEE;
+    std::vector<CMutableTransaction> payers;
+    uint64_t nPayers = 1000;
+    for (unsigned int i = 0; i < 8; ++i) {
+        payers.push_back(SpendFan(i, CFeeRate(b + (8 - i) * b / 100)));
+        nPayers += ::GetSerializeSize(payers.back(), SER_NETWORK, PROTOCOL_VERSION);
+        Send(payers.back());
+    }
+    const uint64_t nEighth = VSize(payers[7]);
+    ForceSetArg("-blockmaxsize", strprintf("%u", nPayers + LANE_ESTIMATE_WEIGHT));
+    BOOST_CHECK_EQUAL(Build().Count(), 8u);
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), Above(CFeeRate(CFeeRate(b + b / 100).GetFee(nEighth), nEighth)).GetFeePerK());
+
+    const uint64_t nBytes = nPayers + 4;
+    ForceSetArg("-blockmaxsize", strprintf("%u", nBytes));
+    BOOST_CHECK_EQUAL(Build().Count(), 8u);
+
+    // The last payer taken while LANE_ESTIMATE_WEIGHT bytes were left.
+    uint64_t nBefore = 1000;
+    unsigned int last = 0;
+    for (unsigned int i = 0; i < 8; ++i) {
+        if (nBefore + LANE_ESTIMATE_WEIGHT >= nBytes)
+            break;
+        last = i;
+        nBefore += ::GetSerializeSize(payers[i], SER_NETWORK, PROTOCOL_VERSION);
+    }
+    BOOST_REQUIRE(last >= 1 && last < 7);
+    const CFeeRate rate(b + (8 - last) * b / 100);
+    const uint64_t nLast = VSize(payers[last]);
+    const CFeeRate expected = Above(CFeeRate(rate.GetFee(nLast), nLast));
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), expected.GetFeePerK());
+
+    const CMutableTransaction claim = ClaimFan(8, expected);
+    BOOST_REQUIRE(::GetSerializeSize(claim, SER_NETWORK, PROTOCOL_VERSION) <= LANE_ESTIMATE_WEIGHT);
+    Send(claim);
+    BOOST_CHECK(Build().Holds(claim));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
