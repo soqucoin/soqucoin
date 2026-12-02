@@ -10,11 +10,13 @@
 # -blocklaneweight that is empty, negative or not a whole decimal number, on
 # an empty -blockbulktxfee or one that parses to zero ("." and
 # -noblockbulktxfee included), on a -blockbulktxfee below the floor
-# (-blockmintxfee, or its default when unset), and on a -blockbulktxfee or
+# (-blockmintxfee, or its default when unset), on a -blockmintxfee above the
+# default bulk rate with -blockbulktxfee unset, and on a -blockbulktxfee or
 # -blockmintxfee above 10,000 per kB. It starts on a lane of 0, a lane as
 # wide as the block or wider, a bulk rate at or above the floor, an empty
-# -blockmintxfee, a lowered floor with the bulk rate unset, and either rate at
-# 10,000 per kB.
+# -blockmintxfee, a lowered floor with the bulk rate unset, a floor at the
+# default bulk rate with the bulk rate unset, and either rate at 10,000 per
+# kB.
 #
 
 import os
@@ -23,7 +25,11 @@ import subprocess
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import *
 
-# Each refused start: its arguments and the option its error names.
+# Each refused start: its arguments and the option its error names, or the
+# texts its error must hold. A floor above the default bulk rate names both
+# options and the default, 10 per kB.
+FLOOR_ABOVE_DEFAULT_BULK = ("-blockmintxfee", "-blockbulktxfee", "10.00")
+
 REFUSED = [
     (["-blocklaneweight="], "-blocklaneweight"),
     (["-blocklaneweight=-1"], "-blocklaneweight"),
@@ -39,6 +45,8 @@ REFUSED = [
     (["-blockmintxfee=0.02", "-blockbulktxfee=0.01"], "-blockbulktxfee"),
     (["-blockbulktxfee=10000.00000001"], "-blockbulktxfee"),
     (["-blockmintxfee=10000.00000001"], "-blockmintxfee"),
+    (["-blockmintxfee=10000"], FLOOR_ABOVE_DEFAULT_BULK),
+    (["-blockmintxfee=10.00000001"], FLOOR_ABOVE_DEFAULT_BULK),
 ]
 
 ACCEPTED = [
@@ -51,7 +59,8 @@ ACCEPTED = [
     ["-blockmintxfee=0.05", "-blockbulktxfee=0.05"],
     ["-blockmintxfee=0.00001"],
     ["-blockbulktxfee=10000"],
-    ["-blockmintxfee=10000"],
+    ["-blockmintxfee=10000", "-blockbulktxfee=10000"],
+    ["-blockmintxfee=10"],
 ]
 
 class BlockLaneOptionsTest(BitcoinTestFramework):
@@ -65,9 +74,11 @@ class BlockLaneOptionsTest(BitcoinTestFramework):
         self.nodes = []
         self.is_network_split = False
 
-    def start_refused(self, args, name):
+    def start_refused(self, args, names):
         """Starts node 0 with args. Returns None when it exits with an error
-        that names the option, and what happened otherwise."""
+        that holds every text of names, and what happened otherwise."""
+        if isinstance(names, str):
+            names = (names,)
         datadir = os.path.join(self.options.tmpdir, "node0")
         proc = subprocess.Popen([os.getenv("SOQUCOIND", "soqucoind"), "-datadir=" + datadir] + args,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -80,7 +91,7 @@ class BlockLaneOptionsTest(BitcoinTestFramework):
             proc.communicate(timeout=SOQUCOIND_PROC_WAIT_TIMEOUT)
             return "%s: the node started" % " ".join(args)
         err = proc.communicate()[1].decode("utf8")
-        if proc.returncode != 0 and name in err:
+        if proc.returncode != 0 and all(name in err for name in names):
             return None
         return "%s: exit %d: %s" % (" ".join(args), proc.returncode, err.strip())
 
@@ -98,8 +109,8 @@ class BlockLaneOptionsTest(BitcoinTestFramework):
 
     def run_test(self):
         failures = []
-        for args, name in REFUSED:
-            failure = self.start_refused(args, name)
+        for args, names in REFUSED:
+            failure = self.start_refused(args, names)
             if failure is not None:
                 failures.append(failure)
         for args in ACCEPTED:
