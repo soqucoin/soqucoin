@@ -595,9 +595,10 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
         // that never fit keep every other one out.
         const bool fLanePackage = packageFees < blockBulkFeeRate.GetFee(packageSize);
         // The dry run records each package that gets here, refused or failed
-        // included: its rate and the lane's and the block's weight before it.
+        // included: its rate, the lane's and the block's weight before it,
+        // and the block's size.
         if (fDryRun)
-            vLaneSteps.push_back({CFeeRate(packageFees, packageSize), nLaneWeight, nBlockWeight});
+            vLaneSteps.push_back({CFeeRate(packageFees, packageSize), nLaneWeight, nBlockWeight, nBlockSize});
         if (LaneRefuses(packageSize, packageFees)) {
             if (fUsingModified) {
                 mapModifiedTx.get<ancestor_score>().erase(modit);
@@ -762,17 +763,25 @@ CFeeRate BlockAssembler::LaneFeeRate(uint64_t nWeight)
     // The step is never below its default, whatever -incrementalrelayfee is.
     const CAmount nStep = std::max<CAmount>(incrementalRelayFee.GetFeePerK(), DEFAULT_INCREMENTAL_RELAY_FEE);
 
-    // The block has no room for the weight (TestPackage refuses a package
-    // that reaches the limit), so the lane's room does not decide. The rate is
-    // one step above the lowest package rate taken while the block still had
-    // room for the weight, and never below the bulk rate. Those steps come
-    // first, since the block's weight never falls. When none had room, the
-    // space for priority filled the block, and the rate is the bulk rate.
-    if (nBlockWeight + nWeight >= nBlockMaxWeight) {
+    // Whether a block of this weight and size has no room for the weight
+    // (TestPackage and TestPackageTransactions refuse a package that reaches
+    // a limit). A transaction is never larger in bytes than its weight, so the
+    // weight bounds its size where -blockmaxsize is counted.
+    auto full = [&](uint64_t nBlock, uint64_t nSize) {
+        return nBlock + nWeight >= nBlockMaxWeight || (fNeedSizeAccounting && nSize + nWeight >= nBlockMaxSize);
+    };
+
+    // The block has no room for the weight, so the lane's room does not
+    // decide. The rate is one step above the lowest package rate taken while
+    // the block still had room for the weight, and never below the bulk rate.
+    // Those steps come first, since the block's weight and size never fall.
+    // When none had room, the space for priority filled the block, and the
+    // rate is the bulk rate.
+    if (full(nBlockWeight, nBlockSize)) {
         bool fRoom = false;
         CAmount nLowest = 0;
         for (const LaneStep& step : vLaneSteps) {
-            if (step.nBlockBefore + nWeight >= nBlockMaxWeight)
+            if (full(step.nBlockBefore, step.nSizeBefore))
                 break;
             if (!fRoom || step.rate.GetFeePerK() < nLowest)
                 nLowest = step.rate.GetFeePerK();

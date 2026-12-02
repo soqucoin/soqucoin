@@ -179,6 +179,7 @@ private:
         CFeeRate rate;         // the package's rate
         uint64_t nLaneBefore;  // the lane's weight before the step
         uint64_t nBlockBefore; // the block's weight before the step
+        uint64_t nSizeBefore;  // the block's size before the step
     };
     bool fDryRun = false;
     std::vector<LaneStep> vLaneSteps;
