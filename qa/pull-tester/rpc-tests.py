@@ -121,6 +121,7 @@ testScripts = [
     'fixed-seed-fallback.py',
     'maxconnections-addnode.py',
     'mining-gate.py',
+    'block_lane_options.py',
     'pat-commitment.py',
     'witness-prune-serving.py',
     'witness-prune-ibd.py',

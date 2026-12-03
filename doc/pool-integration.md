@@ -66,7 +66,7 @@ values is valid, and the minimum relay fee and the dust limits are unchanged.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `-blockmintxfee` | 0.01 SOQ per kB | the lowest rate a template includes, unchanged |
+| `-blockmintxfee` | 0.01 SOQ per kB | the lowest rate a template includes outside the space of `-blockprioritysize`, unchanged |
 | `-blocklaneweight` | 200,000 | the weight of a block open to transactions that pay less than `-blockbulktxfee` (the standard lane) |
 | `-blockbulktxfee` | 10 SOQ per kB | the rate at which a transaction is included outside the standard lane |
 
@@ -78,17 +78,27 @@ block.
 The lane is strict. A transaction that pays less than the bulk rate is
 included only while the lane has room for the whole of it, and a transaction
 heavier than 200,000 weight, about 51 ML-DSA-44 inputs, is included at the
-bulk rate only. A parent and its unconfirmed children are counted together.
-The space set by `-blockprioritysize` is inside the lane.
+bulk rate only. A transaction is counted with its unconfirmed ancestors that
+the template does not yet hold. The space set by `-blockprioritysize` is
+inside the lane.
 
 A node that sets `-blockmintxfee` lower keeps the default bulk rate, because
 the two are read apart. `-blocklaneweight` at the value of `-blockmaxweight`
 or more opens the whole block at `-blockmintxfee`.
 
-`estimatefee` and `estimatesmartfee` answer no lower than an estimate of the
-rate that enters the standard lane of the next block when the mempool holds
-more than the lane. The estimate does not count what `-blockprioritysize`
-takes of the lane.
+`estimatefee` and `estimatesmartfee` answer no lower than the rate a
+transaction of 10,476 weight (a swap claim) with no unconfirmed parent needs
+to enter the standard lane of the next block the node would build. The node
+runs its own selection, the space of `-blockprioritysize` included, to find
+it. The rate is zero while the lane and the block have room for that
+transaction, and never above the bulk rate while the block has room. When
+the block has no room for it, as when transactions at or above the bulk rate
+fill the block, the rate is one step above the lowest rate the block takes
+while it still has room for that transaction, and never below the bulk rate. A step is the larger of
+`-incrementalrelayfee` and 0.0001 SOQ per kB. The rate covers any lighter
+transaction, a payment included; a heavier one may need more. Each call runs
+a full selection under the node's locks, so a pool should not call either
+RPC more than once a block.
 
 ### Node Information
 

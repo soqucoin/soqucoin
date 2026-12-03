@@ -881,12 +881,15 @@ UniValue estimatefee(const JSONRPCRequest& request)
             "n              (numeric) estimated fee-per-kilobyte\n"
             "\n"
             "A negative value is returned if not enough transactions and blocks\n"
-            "have been observed to make an estimate.\n"
-            "-1 is always returned for nblocks == 1 as it is impossible to calculate\n"
-            "a fee that is high enough to get reliably included in the next block.\n"
-            "When the mempool holds more than the standard lane of a block (-blocklaneweight),\n"
-            "the result is no lower than an estimate of the rate that enters the lane of the\n"
-            "next block, for any nblocks. A transaction heavier than the lane needs -blockbulktxfee.\n"
+            "have been observed to make an estimate. For any nblocks, the result is no\n"
+            "lower than the rate a transaction of weight 10476 (a swap claim) with no\n"
+            "unconfirmed parent needs to enter the standard lane (-blocklaneweight) of the\n"
+            "next block this node would build. That rate covers any lighter transaction.\n"
+            "It is zero while the lane and the block have room, and never above\n"
+            "-blockbulktxfee while the block has room, which a heavier transaction may\n"
+            "need. When the block has none, it is one step above the lowest rate the block\n"
+            "takes while it still has room, and never below -blockbulktxfee. For\n"
+            "nblocks == 1 it is the only estimate, and -1 is returned when it is zero.\n"
             "\nExample:\n" +
             HelpExampleCli("estimatefee", "6"));
 
@@ -897,7 +900,7 @@ UniValue estimatefee(const JSONRPCRequest& request)
         nBlocks = 1;
 
     CFeeRate feeRate = mempool.estimateFee(nBlocks);
-    const CFeeRate laneRate = EstimateLaneFeeRate(mempool);
+    const CFeeRate laneRate = EstimateLaneFeeRate();
     if (laneRate > feeRate)
         feeRate = laneRate;
     if (feeRate == CFeeRate(0))
@@ -953,10 +956,15 @@ UniValue estimatesmartfee(const JSONRPCRequest& request)
             "A negative value is returned if not enough transactions and blocks\n"
             "have been observed to make an estimate for any number of blocks.\n"
             "However it will not return a value below the mempool reject fee.\n"
-            "When the mempool holds more than the standard lane of a block (-blocklaneweight),\n"
-            "the feerate is no lower than an estimate of the rate that enters the lane of the\n"
-            "next block.\n"
-            "A transaction heavier than the lane needs -blockbulktxfee.\n"
+            "The feerate is no lower than the rate a transaction of weight 10476 (a swap\n"
+            "claim) with no unconfirmed parent needs to enter the standard lane\n"
+            "(-blocklaneweight) of the next block this node would build. That rate covers\n"
+            "any lighter transaction. It is zero while the lane and the block have room,\n"
+            "and never above -blockbulktxfee while the block has room, which a heavier\n"
+            "transaction may need. When the block has none, it is one step above the\n"
+            "lowest rate the block takes while it still has room, and never below\n"
+            "-blockbulktxfee. When it is the higher of the two, blocks is the target asked\n"
+            "for.\n"
             "\nExample:\n" +
             HelpExampleCli("estimatesmartfee", "6"));
 
@@ -967,7 +975,7 @@ UniValue estimatesmartfee(const JSONRPCRequest& request)
     UniValue result(UniValue::VOBJ);
     int answerFound;
     CFeeRate feeRate = mempool.estimateSmartFee(nBlocks, &answerFound);
-    const CFeeRate laneRate = EstimateLaneFeeRate(mempool);
+    const CFeeRate laneRate = EstimateLaneFeeRate();
     if (laneRate > feeRate) {
         // The lane's rate is for the next template, so it answers the target asked for.
         feeRate = laneRate;
