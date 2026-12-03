@@ -1134,24 +1134,195 @@ BOOST_AUTO_TEST_CASE(a_block_full_at_the_bulk_rate_answers_one_step_above_it)
 }
 
 // Payers below the bulk rate fill the block through a lane as wide as the
-// block. The answer is the bulk rate, never less, and a claim at it is in.
-BOOST_AUTO_TEST_CASE(a_full_block_never_answers_below_the_bulk_rate)
+// block. The lane had room for a claim wherever the block had, so the answer
+// is one step above the payers' rate, not the bulk rate. The payers pay one
+// koinu over their rate: a claim at that rate, one step under the answer,
+// sorts below them and is out, and a claim at the answer is in.
+BOOST_AUTO_TEST_CASE(a_full_block_through_a_wide_lane_answers_one_step_above_its_lowest_rate)
 {
     const CFeeRate low(2 * DEFAULT_BLOCK_MIN_TX_FEE);
     const unsigned int nExtra = ExtraFor(0, low, CLAIM_WEIGHT + 1500);
     std::vector<CMutableTransaction> payers;
     for (unsigned int i = 0; i < 6; ++i) {
-        payers.push_back(SpendFan(i, low, nExtra));
+        payers.push_back(SpendFan(i, low, nExtra, 1));
         Send(payers.back());
     }
     CutBlock(payers, 4);
     ForceSetArg("-blocklaneweight", GetArg("-blockmaxweight", ""));
     BOOST_CHECK_EQUAL(Build().Count(), 6u);
 
-    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), bulkRate.GetFeePerK());
-    const CMutableTransaction claim = ClaimFan(6, bulkRate);
+    const CFeeRate expected = Above(low);
+    BOOST_CHECK_EQUAL(Below(expected).GetFeePerK(), CFeeRate(low.GetFee(VSize(payers[0])) + 1, VSize(payers[0])).GetFeePerK());
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), expected.GetFeePerK());
+    BOOST_CHECK_EQUAL(RpcFeePerK(CallRpc("estimatefee", 6)), expected.GetFeePerK());
+
+    const CMutableTransaction under = ClaimFan(6, low);
+    Send(under);
+    BOOST_CHECK(!Build().Holds(under));
+    Remove(under);
+
+    const CMutableTransaction claim = ClaimFan(7, expected);
     Send(claim);
     BOOST_CHECK(Build().Holds(claim));
+}
+
+// The default lane. Five payers above the bulk rate, each heavier than a
+// claim, and four payments at twice the floor and one koinu fill a block cut
+// to them. The lane was empty when the walk reached the payments, and the
+// block had room for a claim at the first of them: the answer is one step
+// above the payments' rate. A claim at twice the floor is out, and a claim at
+// the answer is in.
+BOOST_AUTO_TEST_CASE(a_full_block_with_room_in_the_lane_answers_one_step_above_its_lowest_rate)
+{
+    const CAmount b = DEFAULT_BLOCK_BULK_TX_FEE;
+    const CFeeRate low(2 * DEFAULT_BLOCK_MIN_TX_FEE);
+    std::vector<CMutableTransaction> held;
+    for (unsigned int k = 0; k < 5; ++k) {
+        const CFeeRate rate(b + (10 - k) * b / 50);
+        held.push_back(SpendFan(k, rate, ExtraFor(k, rate, CLAIM_WEIGHT + 1500)));
+    }
+    CAmount nLowest = std::numeric_limits<CAmount>::max();
+    for (unsigned int k = 5; k < 9; ++k) {
+        held.push_back(SpendFan(k, low, 0, 1));
+        const uint64_t nSize = VSize(held.back());
+        nLowest = std::min(nLowest, CFeeRate(low.GetFee(nSize) + 1, nSize).GetFeePerK());
+    }
+    for (const CMutableTransaction& tx : held)
+        Send(tx);
+    CutBlock(held, 4);
+    BOOST_CHECK_EQUAL(Build().Count(), 9u);
+
+    const CFeeRate expected = Above(CFeeRate(nLowest));
+    BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), expected.GetFeePerK());
+
+    const CMutableTransaction under = ClaimFan(9, low);
+    Send(under);
+    BOOST_CHECK(!Build().Holds(under));
+    Remove(under);
+
+    const CMutableTransaction claim = ClaimFan(10, expected);
+    Send(claim);
+    BOOST_CHECK(Build().Holds(claim));
+}
+
+// The lane loses its room for a claim before the block does. A payment at
+// twice the floor, heavier than a claim, then a lighter spend at the floor
+// fill a lane cut to the two of them and a block cut to them and a claim's
+// weight. The spend takes the lane's last room and the block's last room for
+// a claim, and the lane had no room for a claim when the walk reached it. A
+// claim one step above the payment's rate is placed before the payment,
+// where the lane and the block had room, and is in; a claim at twice the
+// floor is out. With the lane cut to the payment and a claim's weight, the
+// lane had room at the spend, and the answer is one step above the spend's
+// rate. Both pay one koinu over their rate.
+BOOST_AUTO_TEST_CASE(a_full_block_reads_the_lane_room_at_the_step_it_answers_from)
+{
+    const CFeeRate payRate(2 * DEFAULT_BLOCK_MIN_TX_FEE);
+    const CMutableTransaction pay = SpendFan(0, payRate, ExtraFor(0, payRate, CLAIM_WEIGHT + 1500), 1);
+    const CMutableTransaction spend = SpendFan(1, floorRate, 0, 1);
+    BOOST_REQUIRE(LaneWeight(spend) < LANE_ESTIMATE_WEIGHT);
+    const CFeeRate payPaid(payRate.GetFee(VSize(pay)) + 1, VSize(pay));
+    const CFeeRate spendPaid(floorRate.GetFee(VSize(spend)) + 1, VSize(spend));
+
+    struct Width {
+        uint64_t nLane;
+        CFeeRate expected;
+        CFeeRate under;
+    };
+    const Width widths[] = {
+        {LaneWeight(pay) + LaneWeight(spend), Above(payPaid), payRate},
+        {LaneWeight(pay) + LANE_ESTIMATE_WEIGHT, Above(spendPaid), floorRate},
+    };
+    unsigned int n = 2;
+    for (const Width& width : widths) {
+        mempool.clear();
+        Send(pay);
+        Send(spend);
+        CutBlock({pay, spend}, LANE_ESTIMATE_WEIGHT);
+        ForceSetArg("-blocklaneweight", strprintf("%u", width.nLane));
+        BOOST_CHECK_EQUAL(Build().Count(), 2u);
+
+        BOOST_CHECK_EQUAL(Below(width.expected).GetFeePerK(), width.under.GetFeePerK());
+        BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), width.expected.GetFeePerK());
+        BOOST_CHECK_EQUAL(RpcFeePerK(CallRpc("estimatefee", 6)), width.expected.GetFeePerK());
+
+        const CMutableTransaction under = ClaimFan(n++, width.under);
+        Send(under);
+        BOOST_CHECK(!Build().Holds(under));
+        Remove(under);
+
+        const CMutableTransaction claim = ClaimFan(n++, width.expected);
+        Send(claim);
+        BOOST_CHECK(Build().Holds(claim));
+    }
+}
+
+// A lane lighter than a claim. Five payers above the bulk rate, each heavier
+// than a claim, and two payments at twice the floor fill a block cut to them.
+// The lane never had room for a claim, so the bulk rate bounds the answer,
+// which is one step above the lowest payer's rate taken while the block had
+// room. With the block cut to them and a claim's weight, the block had room
+// at the payments, and the answer is the bulk rate. In both, a claim one step
+// under the bulk rate is out, and a claim at the answer is in.
+BOOST_AUTO_TEST_CASE(a_full_block_with_a_lane_lighter_than_a_claim_answers_at_least_the_bulk_rate)
+{
+    const CAmount b = DEFAULT_BLOCK_BULK_TX_FEE;
+    const CFeeRate low(2 * DEFAULT_BLOCK_MIN_TX_FEE);
+    std::vector<CMutableTransaction> held;
+    for (unsigned int k = 0; k < 5; ++k) {
+        const CFeeRate rate(b + (10 - k) * b / 50);
+        held.push_back(SpendFan(k, rate, ExtraFor(k, rate, CLAIM_WEIGHT + 1500)));
+    }
+    const CFeeRate fifth(b + 6 * b / 50);
+    const uint64_t nFifth = VSize(held.back());
+    held.push_back(SpendFan(5, low));
+    held.push_back(SpendFan(6, low));
+    BOOST_REQUIRE(2 * LaneWeight(held.back()) < LANE_ESTIMATE_WEIGHT);
+
+    const CFeeRate abovePayers = Above(CFeeRate(fifth.GetFee(nFifth), nFifth));
+    BOOST_REQUIRE(bulkRate < abovePayers);
+    const std::pair<uint64_t, CFeeRate> cuts[] = {{4, abovePayers}, {LANE_ESTIMATE_WEIGHT, bulkRate}};
+    unsigned int n = 7;
+    for (const std::pair<uint64_t, CFeeRate>& cut : cuts) {
+        mempool.clear();
+        for (const CMutableTransaction& tx : held)
+            Send(tx);
+        CutBlock(held, cut.first);
+        ForceSetArg("-blocklaneweight", strprintf("%u", 2 * LaneWeight(held.back())));
+        BOOST_CHECK_EQUAL(Build().Count(), 7u);
+        BOOST_CHECK_EQUAL(LaneEstimate().GetFeePerK(), cut.second.GetFeePerK());
+
+        const CMutableTransaction under = ClaimFan(n++, Below(bulkRate));
+        Send(under);
+        BOOST_CHECK(!Build().Holds(under));
+        Remove(under);
+
+        const CMutableTransaction claim = ClaimFan(n++, cut.second);
+        Send(claim);
+        BOOST_CHECK(Build().Holds(claim));
+    }
+}
+
+// The estimate's dry run leaves the counters getmininginfo reads as the last
+// template set them. A template takes three payments; three more are sent,
+// and the estimate and both fee RPCs run.
+BOOST_AUTO_TEST_CASE(the_estimate_leaves_the_counters_of_the_last_template)
+{
+    const CFeeRate low(2 * DEFAULT_BLOCK_MIN_TX_FEE);
+    for (unsigned int i = 0; i < 3; ++i)
+        Send(SpendFan(i, low));
+    BOOST_CHECK_EQUAL(Build().Count(), 3u);
+    const uint64_t nTx = nLastBlockTx, nSize = nLastBlockSize, nWeight = nLastBlockWeight;
+    BOOST_REQUIRE_EQUAL(nTx, 3u);
+
+    for (unsigned int i = 3; i < 6; ++i)
+        Send(SpendFan(i, low));
+    LaneEstimate();
+    CallRpc("estimatefee", 6);
+    CallRpc("estimatesmartfee", 6);
+    BOOST_CHECK_EQUAL(nLastBlockTx, nTx);
+    BOOST_CHECK_EQUAL(nLastBlockSize, nSize);
+    BOOST_CHECK_EQUAL(nLastBlockWeight, nWeight);
 }
 
 // The block's last room goes to a spend lighter than a claim. Four payers
