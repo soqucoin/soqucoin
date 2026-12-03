@@ -162,7 +162,17 @@ def release_assets(tag, repo):
     info = json.loads(gh(["release", "view", tag, "--repo", repo, "--json", "tagName,assets"]))
     if info.get("tagName") != tag:
         raise Refused("the release found is %r, not %s" % (info.get("tagName"), tag))
-    return sorted(a["name"] for a in info.get("assets", []))
+    # Each asset with what identifies its content on the server: an asset replaced under
+    # the same name gets a new id, and GitHub records each asset's sha256 digest.
+    return sorted((a["name"], a.get("id"), a.get("digest"), a.get("size"), a.get("updatedAt"))
+                  for a in info.get("assets", []))
+
+
+def check_digests(directory, assets):
+    """Each downloaded file must have the sha256 the server records for its asset."""
+    for name, _id, digest, _size, _updated in assets:
+        if digest and digest != "sha256:" + sha256_file(os.path.join(directory, name)):
+            raise Refused("the download of %s does not match the server's digest %s" % (name, digest))
 
 
 def download(tag, repo, directory):
@@ -175,15 +185,17 @@ def sign(args):
         raise Refused("the tag must look like v2.7.0 or v2.7.0-rc1: %r" % tag)
     fpr = normalize_fingerprint(args.fingerprint)
     assets = release_assets(tag, args.repo)
-    if SIG in assets:
+    names = [a[0] for a in assets]
+    if SIG in names:
         raise Refused("release %s already carries %s; nothing was changed" % (tag, SIG))
     work = tempfile.mkdtemp(prefix="sqs")
     try:
         dl = os.path.join(work, "release")
         os.mkdir(dl)
         download(tag, args.repo, dl)
-        if sorted(os.listdir(dl)) != assets:
-            raise Refused("the download does not match the release's assets %s" % assets)
+        if sorted(os.listdir(dl)) != names:
+            raise Refused("the download does not match the release's assets %s" % names)
+        check_digests(dl, assets)
         check_set(dl, tag, signed=False)
         sig = os.path.join(work, SIG)
         r = subprocess.run(["gpg", "--armor", "--detach-sign", "--digest-algo", "SHA512",
@@ -191,7 +203,8 @@ def sign(args):
         if r.returncode != 0 or not os.path.isfile(sig):
             raise Refused("gpg could not sign with %s" % fpr)
         verify_signature(os.path.join(dl, SUMS), sig, args.pubkey, fpr)
-        # The release could have changed while the archives were checked.
+        # The release could have changed while the archives were checked, under the same
+        # names too: compare each asset's id, digest, size and update time.
         if release_assets(tag, args.repo) != assets:
             raise Refused("the release's assets changed during the run; nothing was uploaded")
         gh(["release", "upload", tag, sig, "--repo", args.repo])

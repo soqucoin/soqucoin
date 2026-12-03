@@ -33,8 +33,12 @@ It never replaces an asset.
 Verifying a release
 -------------------
 
-See "Verify a release" in [doc/release-process.md](/doc/release-process.md). The
-script checks a downloaded release the same way:
+A user who downloads one archive follows "Verify a release" in
+[doc/release-process.md](/doc/release-process.md).
+
+The script's `verify` mode checks a complete release: a folder that holds every
+archive `SHA256SUMS` lists, `SHA256SUMS` and `SHA256SUMS.asc`, and nothing else.
+The public key file stays outside that folder:
 
     contrib/release-signing/sign-sha256sums.py verify --dir <folder> --fingerprint <primary key fingerprint>
 

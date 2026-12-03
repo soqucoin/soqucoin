@@ -21,7 +21,7 @@ TAG = "v9.9.9"
 REPO = "example/node"
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, shutil, sys
+import hashlib, json, os, shutil, sys
 root = os.environ["FAKE_GH_ROOT"]
 a = sys.argv[1:]
 def opt(name):
@@ -33,11 +33,25 @@ if not os.path.isdir(rel):
     sys.exit("release not found")
 with open(os.path.join(root, "calls.log"), "a") as log:
     log.write(" ".join(a[:2]) + "\n")
+def asset(n):
+    # A new id whenever the content changes, as a replaced asset gets on GitHub.
+    with open(os.path.join(rel, n), "rb") as f:
+        data = f.read()
+    digest = hashlib.sha256(data).hexdigest()
+    if os.environ.get("FAKE_GH_BAD_DIGEST") == n:
+        digest = "0" * 64
+    return {"name": n, "id": "RA_" + hashlib.sha256(data).hexdigest()[:16], "size": len(data),
+            "digest": "sha256:" + digest, "updatedAt": "2026-01-01T00:00:00Z"}
 if a[1] == "view":
-    print(json.dumps({"tagName": a[2], "assets": [{"name": n} for n in sorted(os.listdir(rel))]}))
+    print(json.dumps({"tagName": a[2], "assets": [asset(n) for n in sorted(os.listdir(rel))]}))
 elif a[1] == "download":
     for n in os.listdir(rel):
         shutil.copy(os.path.join(rel, n), os.path.join(opt("--dir"), n))
+    # Replace an asset under the same name once the first download has taken it.
+    replace = os.environ.get("FAKE_GH_REPLACE")
+    if replace:
+        with open(os.path.join(rel, replace), "wb") as f:
+            f.write(b"replaced under the same name")
 elif a[1] == "upload":
     src = a[3]
     dst = os.path.join(rel, os.path.basename(src))
@@ -116,18 +130,18 @@ class SignTest(unittest.TestCase):
                 f.write(os.urandom(4096))
         write_sums(self.release)
 
-    def run_script(self, *args, home=None, mangle=False):
+    def run_script(self, *args, home=None, fake=None):
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"],
                    GNUPGHOME=home or self.keys_a, FAKE_GH_ROOT=self.root)
-        env.pop("FAKE_GH_MANGLE", None)
-        if mangle:
-            env["FAKE_GH_MANGLE"] = "1"
+        for key in ("FAKE_GH_MANGLE", "FAKE_GH_REPLACE", "FAKE_GH_BAD_DIGEST"):
+            env.pop(key, None)
+        env.update(fake or {})
         return subprocess.run([sys.executable, SCRIPT] + list(args), env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def sign(self, fpr=None, home=None, tag=TAG):
+    def sign(self, fpr=None, home=None, tag=TAG, fake=None):
         return self.run_script("sign", "--tag", tag, "--fingerprint", fpr or self.fpr_a,
-                               "--repo", REPO, "--pubkey", self.pubkey_a, home=home)
+                               "--repo", REPO, "--pubkey", self.pubkey_a, home=home, fake=fake)
 
     def verify(self, directory):
         return self.run_script("verify", "--dir", directory, "--tag", TAG,
@@ -180,11 +194,18 @@ class SignTest(unittest.TestCase):
         self.assertEqual(self.uploads(), 1)
 
     def test_published_signature_that_does_not_verify_is_reported(self):
-        r = self.run_script("sign", "--tag", TAG, "--fingerprint", self.fpr_a, "--repo", REPO,
-                            "--pubkey", self.pubkey_a, mangle=True)
+        r = self.sign(fake={"FAKE_GH_MANGLE": "1"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("published release does not verify", r.stderr.decode())
         self.assertIn("gh release delete-asset %s SHA256SUMS.asc" % TAG, r.stderr.decode())
+
+    def test_archive_replaced_under_same_name_during_run_is_refused(self):
+        name = "soqucoin-%s-linux-x64.tar.gz" % TAG
+        self.assert_refused(self.sign(fake={"FAKE_GH_REPLACE": name}), "assets changed during the run")
+
+    def test_download_that_differs_from_server_digest_is_refused(self):
+        name = "soqucoin-%s-windows-x64.zip" % TAG
+        self.assert_refused(self.sign(fake={"FAKE_GH_BAD_DIGEST": name}), "server's digest")
 
     def test_changed_archive_is_refused(self):
         with open(os.path.join(self.release, "soqucoin-%s-windows-x64.zip" % TAG), "ab") as f:
