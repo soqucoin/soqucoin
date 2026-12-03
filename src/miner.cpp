@@ -771,22 +771,34 @@ CFeeRate BlockAssembler::LaneFeeRate(uint64_t nWeight)
         return nBlock + nWeight >= nBlockMaxWeight || (fNeedSizeAccounting && nSize + nWeight >= nBlockMaxSize);
     };
 
-    // The block has no room for the weight, so the lane's room does not
-    // decide. The rate is one step above the lowest package rate taken while
-    // the block still had room for the weight, and never below the bulk rate.
-    // Those steps come first, since the block's weight and size never fall.
-    // When none had room, the space for priority filled the block, and the
-    // rate is the bulk rate.
+    // The block has no room for the weight. A transaction enters where the
+    // block had room for it, and, below the bulk rate, where the lane had too.
+    // The steps with room come first, since the block's weight and size and
+    // the lane's weight never fall. The rate is one step above the lowest
+    // package rate taken while the block and the lane had room for the
+    // weight, when that is below the bulk rate. Otherwise it is one step
+    // above the lowest taken while the block had room, and never below the
+    // bulk rate. When no step had room, the block was full before the
+    // package steps: the space for priority filled it, or -blockmaxsize or
+    // -blockmaxweight leaves less than the weight beside the coinbase's
+    // reserve. The rate is then the bulk rate.
     if (full(nBlockWeight, nBlockSize)) {
-        bool fRoom = false;
-        CAmount nLowest = 0;
+        bool fRoom = false, fLaneRoom = false;
+        CAmount nLowest = 0, nLaneLowest = 0;
         for (const LaneStep& step : vLaneSteps) {
             if (full(step.nBlockBefore, step.nSizeBefore))
                 break;
             if (!fRoom || step.rate.GetFeePerK() < nLowest)
                 nLowest = step.rate.GetFeePerK();
             fRoom = true;
+            if (step.nLaneBefore + nWeight <= nBlockLaneWeight) {
+                if (!fLaneRoom || step.rate.GetFeePerK() < nLaneLowest)
+                    nLaneLowest = step.rate.GetFeePerK();
+                fLaneRoom = true;
+            }
         }
+        if (fLaneRoom && nLaneLowest < blockBulkFeeRate.GetFeePerK() - nStep)
+            return CFeeRate(nLaneLowest + nStep);
         if (!fRoom)
             return blockBulkFeeRate;
         // A fee delta can saturate a package's rate at the largest amount.
