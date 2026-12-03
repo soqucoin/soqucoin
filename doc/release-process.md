@@ -76,6 +76,49 @@ Tag version (or release candidate) in git
 
     git tag -s v(new version, e.g. 0.8.0)
 
+### Publish and sign the release
+
+Pushing the tag runs the release workflow (`.github/workflows/release.yml`). It
+builds the archives and publishes them on the tag's GitHub release with
+`SHA256SUMS`. It does not sign anything.
+
+When the workflow has published the release, the holder of the release key signs
+`SHA256SUMS` on their own machine, with `gh` logged in to an account that can edit
+the release:
+
+    contrib/release-signing/sign-sha256sums.py sign --tag v(new version) --fingerprint <release key fingerprint>
+
+The fingerprint is the one in [contrib/release-signing/README.md](/contrib/release-signing/README.md).
+The script refuses, and uploads nothing, when an archive does not match
+`SHA256SUMS`, when the release holds a file `SHA256SUMS` does not list, when an
+archive's name does not carry the tag, or when the signing key is not the key in
+`contrib/release-signing/release-key.asc`. On success the release carries
+`SHA256SUMS.asc`, a detached armored signature over `SHA256SUMS`. Then check the
+release as a user would, with the commands below.
+
+### Verify a release
+
+The text below goes in the release notes as it stands, with the fingerprint filled in.
+
+    Verify the download
+
+    Download SHA256SUMS, SHA256SUMS.asc and the archive for your platform into one
+    folder. Import the Soqucoin release key and check the signature:
+
+        curl -sSLO https://raw.githubusercontent.com/soqucoin/soqucoin/main/contrib/release-signing/release-key.asc
+        gpg --import release-key.asc
+        gpg --verify SHA256SUMS.asc SHA256SUMS
+
+    gpg must print "Good signature" and the primary key fingerprint
+    <release key fingerprint>. A warning that the key is not certified with a
+    trusted signature is expected; the fingerprint is what you check. Then check
+    the archive against SHA256SUMS:
+
+        sha256sum -c --ignore-missing SHA256SUMS            # Linux
+        shasum -a 256 -c --ignore-missing SHA256SUMS        # macOS
+
+    The archive's line must read OK.
+
 ### Setup and perform Gitian builds
 
 If you're using the automated script (found in [contrib/gitian-build.sh](/contrib/gitian-build.sh)), then at this point you should run it with the "--build" command. Otherwise ignore this.
@@ -243,12 +286,9 @@ in debugging can run gitian to generate the files for themselves. To avoid
 end-user confusion about which file to pick, as well as save storage
 space *do not upload these to the soqucoin.com server, nor put them in the torrent*.
 
-- GPG-sign it, delete the unsigned file:
-```
-gpg --digest-algo sha256 --clearsign SHA256SUMS # outputs SHA256SUMS.asc
-rm SHA256SUMS
-```
-(the digest algorithm is forced to sha256 to avoid confusion of the `Hash:` header that GPG adds with the SHA256 used for the files)
+- Sign it as in [Publish and sign the release](#publish-and-sign-the-release): a
+  detached signature, `SHA256SUMS.asc`, beside `SHA256SUMS`. Do not clearsign it
+  and do not delete `SHA256SUMS`; users verify the two files together.
 Note: check that SHA256SUMS itself doesn't end up in SHA256SUMS, which is a spurious/nonsensical entry.
 
 - Upload zips and installers, as well as `SHA256SUMS.asc` from last step, to the soqucoin.com Github repo

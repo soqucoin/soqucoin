@@ -96,6 +96,10 @@ jobs:
           sudo apt-get update && sudo apt-get install -y shellcheck
           # Soqucoin-authored scripts only; vendored/autotools excluded.
           shellcheck -S error contrib/devtools/check-crypto-licenses.sh
+      - name: Release signing script against throwaway keys
+        run: |
+          gpg --version | head -1
+          python3 contrib/release-signing/test_sign_sha256sums.py -v
 
   # ============================================
   # Linux x86_64 (primary build + tests)
