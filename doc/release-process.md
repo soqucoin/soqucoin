@@ -286,12 +286,16 @@ in debugging can run gitian to generate the files for themselves. To avoid
 end-user confusion about which file to pick, as well as save storage
 space *do not upload these to the soqucoin.com server, nor put them in the torrent*.
 
-- Sign it as in [Publish and sign the release](#publish-and-sign-the-release): a
-  detached signature, `SHA256SUMS.asc`, beside `SHA256SUMS`. Do not clearsign it
-  and do not delete `SHA256SUMS`; users verify the two files together.
+- Sign it with the release key, a detached signature beside it (outputs `SHA256SUMS.asc`):
+```
+gpg --armor --detach-sign --digest-algo SHA512 --local-user <release key fingerprint> SHA256SUMS
+```
+  Do not clearsign it and do not delete `SHA256SUMS`; users verify the two files
+  together. The script in [Publish and sign the release](#publish-and-sign-the-release)
+  signs only a release the release workflow published.
 Note: check that SHA256SUMS itself doesn't end up in SHA256SUMS, which is a spurious/nonsensical entry.
 
-- Upload zips and installers, as well as `SHA256SUMS.asc` from last step, to the soqucoin.com Github repo
+- Upload zips and installers, as well as `SHA256SUMS` and `SHA256SUMS.asc` from last step, to the soqucoin.com Github repo
 
 - Create a [new GitHub release](https://github.com/soqucoin/soqucoin/releases/new) with a link to the archived release notes.
 
