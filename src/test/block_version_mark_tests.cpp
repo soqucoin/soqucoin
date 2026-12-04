@@ -56,7 +56,7 @@ BOOST_FIXTURE_TEST_SUITE(block_version_mark_tests, TestingSetup)
 namespace {
 
 const int32_t kMark = CPureBlockHeader::VERSION_RELEASE_MARK;
-const int32_t kMark270 = 1 << 9;                                    // the 2.7.0 mark
+const int32_t kMark270 = CPureBlockHeader::VERSION_RELEASE_MARK_270; // the 2.7.0 mark
 const int32_t kMarks = kMark | kMark270;                            // what the template sets
 const int32_t kChainId = 0x5351;
 const int32_t kDirect = (kChainId << 16) | 4;                       // 0x53510004, what the miner stamps
@@ -330,7 +330,7 @@ BOOST_AUTO_TEST_CASE(a_template_block_never_counts_as_a_signal)
     BOOST_REQUIRE_EQUAL(direct & kMarks, kMarks);
     const int32_t merged = direct | CPureBlockHeader::VERSION_AUXPOW;
 
-    // The worst case, which regtest -vbparams can produce: the deployment on
+    // The worst case, which regtest -bip9params can produce: the deployment on
     // bit 9 started, with the regtest window and threshold.
     Consensus::Params params = cp.GetConsensus(0);
     const Consensus::DeploymentPos pos = Consensus::DEPLOYMENT_CSFS;

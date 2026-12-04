@@ -188,11 +188,11 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // reject cross-chain / self-merge-mining reuse (bead lw7).
     const int32_t nVersion = VERSIONBITS_LAST_OLD_BLOCK_VERSION;
     pblock->SetBaseVersion(nVersion, nChainId);
-    // The release mark (bit 15), set on every network so the blocks built by
-    // nodes of this release and later can be counted on the chain. No check
-    // reads it (CPureBlockHeader); the regtest override below replaces the
-    // whole version, mark included.
-    pblock->nVersion |= CPureBlockHeader::VERSION_RELEASE_MARK;
+    // The release marks, bit 15 (2.6.0) and bit 9 (2.7.0), set on every
+    // network so the blocks built by nodes of each release and later can be
+    // counted on the chain. No check reads them (CPureBlockHeader); the
+    // regtest override below replaces the whole version, marks included.
+    pblock->nVersion |= CPureBlockHeader::VERSION_RELEASE_MARK | CPureBlockHeader::VERSION_RELEASE_MARK_270;
     // -regtest only: allow overriding block.nVersion with
     // -blockversion=N to test forking scenarios
     if (chainparams.MineBlocksOnDemand())

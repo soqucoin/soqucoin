@@ -41,8 +41,9 @@ from test_framework.blocktools import create_block, create_coinbase, serialize_s
 HEIGHT = 30
 CHAIN_ID = 0x5351
 # What the miner stamps on a direct block: base version 4, chain id 0x5351,
-# the release mark at bit 15 (CPureBlockHeader::VERSION_RELEASE_MARK).
-STAMPED_VERSION = (CHAIN_ID << 16) | (1 << 15) | 4
+# the release marks at bit 15 and bit 9 (CPureBlockHeader::VERSION_RELEASE_MARK
+# and VERSION_RELEASE_MARK_270).
+STAMPED_VERSION = (CHAIN_ID << 16) | (1 << 15) | (1 << 9) | 4
 # The merge-mining tag that precedes the child's hash in the parent's coinbase.
 MERGED_MINING_HEADER = b"\xfa\xbe" + b"mm"
 # The unconnecting-headers rule (net_processing.cpp, MAX_UNCONNECTING_HEADERS):

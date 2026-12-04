@@ -19,7 +19,7 @@
 #
 # The 2.7.0 mark (bit 9, bead jujkk) sits beside it, so 2.7.0 blocks are
 # counted apart from 2.6.x blocks. Bit 9 is the bit of the CSFS deployment;
-# node 0 runs with that deployment started (-vbparams), the worst case, and
+# node 0 runs with that deployment started (-bip9params), the worst case, and
 # after a full window of 2.7.0 blocks the deployment is still only started
 # and node 0 shows no warning: a block carrying chain id 0x5351 never counts
 # as a version-bits signal. SOQUCOIND_PREVIOUS names a 2.6.x binary.
@@ -44,7 +44,7 @@ MERGED_MARKED = MERGED | MARK | MARK_270  # 0x53518304
 # The regtest version-bits window (chainparams.cpp, nMinerConfirmationWindow).
 WINDOW = 720
 # The CSFS deployment, on bit 9, started on node 0 from the first period.
-CSFS_STARTED = "-vbparams=csfs:0:999999999999"
+CSFS_STARTED = "-bip9params=csfs:0:999999999999"
 # A parent chain id for the merge-mining helper, distinct from ours.
 PARENT_CHAIN_ID = "98"
 # A regtest witness v1 address for the coinbase outputs; nothing spends them,
