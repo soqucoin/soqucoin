@@ -8,8 +8,8 @@ The release key
 ---------------
 
 - Public key file: `release-key.asc` in this folder.
-- Primary key fingerprint: not yet published. It is added here in the same commit as
-  the key file.
+- Primary key fingerprint: `6CB8525003694A4A1AC8434DAAA487B347D88593`
+  (RSA 4096, no expiry, user ID `Soqucoin Labs Release Signing`).
 
 These two lines, the key file and its fingerprint, are the only source for the
 release key. The keys in `contrib/gitian-keys/` are not release keys and sign no
