@@ -114,6 +114,14 @@ static const bool DEFAULT_SPEND_ZEROCONF_CHANGE = true;
 static const bool DEFAULT_SEND_FREE_TRANSACTIONS = false;
 //! Default for -walletrejectlongchains
 static const bool DEFAULT_WALLET_REJECT_LONG_CHAINS = false;
+//! The heaviest transaction the wallet builds, counted as the standard lane of
+//! block assembly counts it (four times the virtual size). At half the lane, a
+//! transaction at the bound leaves the other half to ordinary payments. No
+//! option raises it.
+static const unsigned int MAX_WALLET_TX_LANE_WEIGHT = 100000;
+static_assert(MAX_WALLET_TX_LANE_WEIGHT <= DEFAULT_BLOCK_LANE_WEIGHT / 2, "the wallet's bound is at most half the standard lane");
+//! Whether a transaction of this lane weight is within the wallet's bound.
+inline bool WithinWalletLaneBound(uint64_t nLaneWeight) { return nLaneWeight <= MAX_WALLET_TX_LANE_WEIGHT; }
 //! -txconfirmtarget default
 static const unsigned int DEFAULT_TX_CONFIRM_TARGET = 6;
 //! -walletrbf default
@@ -548,9 +556,9 @@ private:
     /**
      * Select a set of coins such that nValueRet >= nTargetValue and at least
      * all coins from coinControl are selected; Never select unconfirmed coins
-     * if they are not ours
+     * if they are not ours. fLargestFirst: see SelectCoinsMinConf.
      */
-    bool SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, CAmount& nValueRet, const CCoinControl *coinControl = NULL) const;
+    bool SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, CAmount& nValueRet, const CCoinControl *coinControl = NULL, bool fLargestFirst = false) const;
 
     CWalletDB *pwalletdbEncryption;
 
@@ -698,9 +706,10 @@ public:
      * Shuffle and select coins until nTargetValue is reached while avoiding
      * small change; This method is stochastic for some inputs and upon
      * completion the coin set and corresponding actual target value is
-     * assembled
+     * assembled. With fLargestFirst it takes the largest coins until the
+     * target is reached, which is the fewest coins for the target.
      */
-    bool SelectCoinsMinConf(const CAmount& nTargetValue, int nConfMine, int nConfTheirs, uint64_t nMaxAncestors, std::vector<COutput> vCoins, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, CAmount& nValueRet) const;
+    bool SelectCoinsMinConf(const CAmount& nTargetValue, int nConfMine, int nConfTheirs, uint64_t nMaxAncestors, std::vector<COutput> vCoins, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, CAmount& nValueRet, bool fLargestFirst = false) const;
 
     bool IsSpent(const uint256& hash, unsigned int n) const;
 
