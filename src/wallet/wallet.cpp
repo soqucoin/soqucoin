@@ -2215,7 +2215,24 @@ bool CWallet::SelectCoinsMinConf(const CAmount& nTargetValue, const int nConfMin
     return true;
 }
 
-bool CWallet::SelectCoins(const vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, set<pair<const CWalletTx*, unsigned int> >& setCoinsRet, CAmount& nValueRet, const CCoinControl* coinControl, bool fLargestFirst) const
+std::vector<CWallet::CoinTier> CWallet::CoinTiers() const
+{
+    size_t nMaxChainLength = std::min(GetArg("-limitancestorcount", DEFAULT_ANCESTOR_LIMIT), GetArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT));
+    bool fRejectLongChains = GetBoolArg("-walletrejectlongchains", DEFAULT_WALLET_REJECT_LONG_CHAINS);
+
+    std::vector<CoinTier> tiers = {{1, 6, 0}, {1, 1, 0}};
+    if (bSpendZeroConfChange) {
+        tiers.push_back({0, 1, 2});
+        tiers.push_back({0, 1, std::min((size_t)4, nMaxChainLength / 3)});
+        tiers.push_back({0, 1, nMaxChainLength / 2});
+        tiers.push_back({0, 1, nMaxChainLength});
+        if (!fRejectLongChains)
+            tiers.push_back({0, 1, std::numeric_limits<uint64_t>::max()});
+    }
+    return tiers;
+}
+
+bool CWallet::SelectCoins(const vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, set<pair<const CWalletTx*, unsigned int> >& setCoinsRet, CAmount& nValueRet, const CCoinControl* coinControl, int nLargestFirstTier) const
 {
     vector<COutput> vCoins(vAvailableCoins);
 
@@ -2258,17 +2275,13 @@ bool CWallet::SelectCoins(const vector<COutput>& vAvailableCoins, const CAmount&
             ++it;
     }
 
-    size_t nMaxChainLength = std::min(GetArg("-limitancestorcount", DEFAULT_ANCESTOR_LIMIT), GetArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT));
-    bool fRejectLongChains = GetBoolArg("-walletrejectlongchains", DEFAULT_WALLET_REJECT_LONG_CHAINS);
-
-    bool res = nTargetValue <= nValueFromPresetInputs ||
-               SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, 1, 6, 0, vCoins, setCoinsRet, nValueRet, fLargestFirst) ||
-               SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, 1, 1, 0, vCoins, setCoinsRet, nValueRet, fLargestFirst) ||
-               (bSpendZeroConfChange && SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, 0, 1, 2, vCoins, setCoinsRet, nValueRet, fLargestFirst)) ||
-               (bSpendZeroConfChange && SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, 0, 1, std::min((size_t)4, nMaxChainLength / 3), vCoins, setCoinsRet, nValueRet, fLargestFirst)) ||
-               (bSpendZeroConfChange && SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, 0, 1, nMaxChainLength / 2, vCoins, setCoinsRet, nValueRet, fLargestFirst)) ||
-               (bSpendZeroConfChange && SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, 0, 1, nMaxChainLength, vCoins, setCoinsRet, nValueRet, fLargestFirst)) ||
-               (bSpendZeroConfChange && !fRejectLongChains && SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, 0, 1, std::numeric_limits<uint64_t>::max(), vCoins, setCoinsRet, nValueRet, fLargestFirst));
+    // The tiers in order, each tried until one reaches the target. Largest-first
+    // starts at tier nLargestFirstTier.
+    const std::vector<CoinTier> tiers = CoinTiers();
+    const bool fLargestFirst = nLargestFirstTier >= 0;
+    bool res = nTargetValue <= nValueFromPresetInputs;
+    for (size_t t = fLargestFirst ? nLargestFirstTier : 0; !res && t < tiers.size(); ++t)
+        res = SelectCoinsMinConf(nTargetValue - nValueFromPresetInputs, tiers[t].nConfMine, tiers[t].nConfTheirs, tiers[t].nMaxAncestors, vCoins, setCoinsRet, nValueRet, fLargestFirst);
 
     // because SelectCoinsMinConf clears the setCoinsRet, we now add the possible inputs to the coinset
     setCoinsRet.insert(setPresetCoins.begin(), setPresetCoins.end());
@@ -2425,8 +2438,10 @@ bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wt
             AvailableCoins(vAvailableCoins, true, coinControl);
 
             nFeeRet = 0;
-            // Set once the coins the wallet chose are over its lane bound.
-            bool fLargestFirst = false;
+            // The tier of SelectCoins that largest-first starts at, once the
+            // coins the wallet chose are over its lane bound; -1 before.
+            int nLargestFirstTier = -1;
+            const int nTiers = CoinTiers().size();
             // Start with no fee and loop until there is enough fee
             while (true) {
                 nChangePosInOut = nChangePosRequest;
@@ -2477,7 +2492,7 @@ bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wt
                 // Choose coins to use
                 CAmount nValueIn = 0;
                 setCoins.clear();
-                if (!SelectCoins(vAvailableCoins, nValueToSelect, setCoins, nValueIn, coinControl, fLargestFirst)) {
+                if (!SelectCoins(vAvailableCoins, nValueToSelect, setCoins, nValueIn, coinControl, nLargestFirstTier)) {
                     strFailReason = _("Insufficient funds");
                     return false;
                 }
@@ -2600,10 +2615,11 @@ bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wt
 
                 // The wallet's bound on the lane weight. The coins are chosen
                 // again, the largest first, which takes the fewest for the
-                // amount; SelectCoins keeps every coin the caller chose.
+                // amount, from each tier of confirmations in turn; SelectCoins
+                // keeps every coin the caller chose.
                 if (!WithinWalletLaneBound((uint64_t)WITNESS_SCALE_FACTOR * nBytes)) {
-                    if (!fLargestFirst) {
-                        fLargestFirst = true;
+                    if (nLargestFirstTier + 1 < nTiers) {
+                        ++nLargestFirstTier;
                         nFeeRet = 0;
                         continue;
                     }

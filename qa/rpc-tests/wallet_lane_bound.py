@@ -19,6 +19,8 @@
 #    largest-first: one coin of 1,000 in place of 26 coins of 10.
 # 4. Coins the caller chose (fundrawtransaction inputs) are never swapped:
 #    26 of them are refused with the same message.
+# 5. The second choice goes on to coins of fewer confirmations: 60 coins of
+#    10 at six confirmations and one of 1,000 at one cover 595 with the one.
 #
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -123,6 +125,20 @@ class WalletLaneBoundTest(BitcoinTestFramework):
         if len(vin) != 1:
             failures.append("255 from 30 coins of 10 and one of 1,000: %d inputs, lane weight %d"
                             % (len(vin), self.lane_weight(self.nodes[2], txid)))
+
+        # 5. The 60 coins of case 1 at six confirmations or more, and one coin of 1,000 at one.
+        self.nodes[0].generate(6)
+        self.sync_all()
+        self.fund(self.nodes[1], [1000])
+        self.nodes[0].generate(1)
+        self.sync_all()
+        built = self.refused(self.nodes[1].sendtoaddress, payee, 595)
+        if built is None or built.startswith("refused"):
+            failures.append("595 from 60 coins of 10 and one of 1,000 at one confirmation: %s" % (built or "refused"))
+        else:
+            vin = self.nodes[1].decoderawtransaction(self.nodes[1].gettransaction(built)["hex"])["vin"]
+            if len(vin) != 1:
+                failures.append("595 from 60 coins of 10 and one of 1,000 at one confirmation: %d inputs" % len(vin))
 
         assert_equal(failures, [])
 

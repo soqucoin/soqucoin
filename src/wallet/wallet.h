@@ -556,9 +556,18 @@ private:
     /**
      * Select a set of coins such that nValueRet >= nTargetValue and at least
      * all coins from coinControl are selected; Never select unconfirmed coins
-     * if they are not ours. fLargestFirst: see SelectCoinsMinConf.
+     * if they are not ours. With nLargestFirstTier at 0 or more it selects
+     * largest-first (see SelectCoinsMinConf) from that tier of CoinTiers on.
      */
-    bool SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, CAmount& nValueRet, const CCoinControl *coinControl = NULL, bool fLargestFirst = false) const;
+    bool SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, CAmount& nValueRet, const CCoinControl *coinControl = NULL, int nLargestFirstTier = -1) const;
+
+    //! The confirmations and unconfirmed ancestors SelectCoins accepts, from the strictest tier.
+    struct CoinTier {
+        int nConfMine;
+        int nConfTheirs;
+        uint64_t nMaxAncestors;
+    };
+    std::vector<CoinTier> CoinTiers() const;
 
     CWalletDB *pwalletdbEncryption;
 
