@@ -11,8 +11,9 @@
 # The wallet pays the floor rate, so it builds no transaction heavier than
 # half the lane, counted as the lane counts it (four times the virtual size):
 #
-# 1. A send that needs 60 inputs is refused with a message to send in parts.
-#    Without the bound the wallet builds it, and no default template takes it.
+# 1. A send that needs 60 inputs is refused with a message to send in parts,
+#    by sendtoaddress and by sendmany. Without the bound the wallet builds it,
+#    and no default template takes it.
 # 2. A send of 24 inputs enters a default template beside 20 payments.
 # 3. When the coins the wallet chose are over the bound, it chooses again
 #    largest-first: one coin of 1,000 in place of 26 coins of 10.
@@ -87,6 +88,9 @@ class WalletLaneBoundTest(BitcoinTestFramework):
                                 % (built, self.lane_weight(self.nodes[0], built), bool(self.in_template([built]))))
         else:
             assert_equal(self.nodes[1].getrawmempool(), [])
+        built = self.refused(self.nodes[1].sendmany, "", {payee: 595})
+        if built is not None:
+            failures.append("60 inputs by sendmany: %s" % built)
 
         # 2. Twenty-four inputs beside twenty payments.
         consolidation = self.nodes[3].sendtoaddress(payee, 230)
