@@ -34,10 +34,12 @@ public:
     /** The 2.7.0 release mark, set by the block template beside
      *  VERSION_RELEASE_MARK so the blocks of 2.7.0 and later can be counted
      *  apart from those of 2.6.x. Read by no check. Bit 9 is the bit of the
-     *  CSFS deployment, which no network can start, so getblocktemplate never
-     *  sets or clears it; and a block carrying the chain id never counts as a
-     *  version-bits signal (bits 29 to 31 read 010). block_version_mark_tests
-     *  holds both.  */
+     *  CSFS deployment, which no network starts as configured (regtest can,
+     *  with -bip9params). getblocktemplate clears no deployment's bit, since
+     *  every deployment is gbt_force, and sets bit 9 only at LOCKED_IN, where
+     *  the template already carries it. A block carrying the chain id never
+     *  counts as a version-bits signal (bits 29 to 31 read 010).
+     *  block_version_mark_tests holds the configuration and the signal rule.  */
     static const int32_t VERSION_RELEASE_MARK_270 = (1 << 9);
 
     // header

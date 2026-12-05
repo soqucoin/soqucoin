@@ -20,10 +20,12 @@
  * The 2.7.0 mark (bit 9, bead jujkk) sits beside it, so the blocks of 2.7.0
  * and later can be counted apart from those of 2.6.x. Bit 9 is the bit of the
  * CSFS deployment. The cases below pin why that is safe: no header field reads
- * it; no network can start a deployment on it, so getblocktemplate never sets
- * or clears it; and a block the template builds never counts as a signal, even
+ * it; as configured, no network starts a deployment on it (regtest can, with
+ * -bip9params); and a block the template builds never counts as a signal, even
  * with that deployment started, because the chain id leaves bits 29 to 31 at
- * 010 where the version-bits machine needs 001.
+ * 010 where the version-bits machine needs 001. getblocktemplate clears no
+ * deployment's bit, since every deployment is gbt_force, and sets bit 9 only at
+ * LOCKED_IN, where the template already carries it.
  */
 
 #include "chain.h"
@@ -288,11 +290,13 @@ BOOST_AUTO_TEST_CASE(the_270_mark_is_bit_9_and_no_header_field_reads_it)
 
 BOOST_AUTO_TEST_CASE(no_network_can_start_a_deployment_on_the_270_mark)
 {
-    // getblocktemplate sets a deployment's bit when it is LOCKED_IN and clears
-    // it when it is STARTED (rpc/mining.cpp). A deployment on bit 9 must reach
-    // neither, on any network and at any height: either it is always active,
-    // whose mask is 0, or it times out no later than it starts, so it goes
-    // from DEFINED to FAILED without starting.
+    // As configured, a deployment on bit 9 never starts, on any network and at
+    // any height: either it is always active, whose mask is 0, or it times out
+    // no later than it starts, so it goes from DEFINED to FAILED without
+    // starting. Regtest can start one with -bip9params; the next case covers a
+    // started deployment. getblocktemplate (rpc/mining.cpp) clears no
+    // deployment's bit, since every deployment is gbt_force, and sets a bit
+    // only at LOCKED_IN.
     const std::vector<std::string> networks = {CBaseChainParams::MAIN, CBaseChainParams::TESTNET,
                                                CBaseChainParams::STAGENET, CBaseChainParams::REGTEST};
     const std::vector<uint32_t> heights = {0, 1, 10, 20, 100, 67000, 100000, 250000, 1000000,

@@ -28,8 +28,8 @@
 import os
 import subprocess
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import (assert_equal, connect_nodes_bi, start_node,
-                                 start_nodes, stop_node, sync_blocks)
+from test_framework.util import (assert_equal, connect_nodes_bi, log_filename,
+                                 start_node, start_nodes, stop_node, sync_blocks)
 from test_framework import scrypt_auxpow as auxpow
 
 CHAIN_ID = 0x5351
@@ -82,6 +82,10 @@ class BlockVersionMarkTest(BitcoinTestFramework):
         self.nodes[1] = start_node(1, self.options.tmpdir, ["-debug"] + extra_args)
         connect_nodes_bi(self.nodes, 0, 1)
         return self.nodes[1]
+
+    def debug_log(self, i):
+        with open(log_filename(self.options.tmpdir, i, "debug.log"), encoding="utf-8") as f:
+            return f.read()
 
     def run_test(self):
         earlier, marked = self.nodes
@@ -158,7 +162,9 @@ class BlockVersionMarkTest(BitcoinTestFramework):
         # 7. A full window of 2.7.0 blocks on bit 9, with node 0's deployment
         #    on bit 9 started: none counts as a signal, the deployment stays
         #    started, and node 0 raises no warning (unknown versionbit or
-        #    unexpected block version).
+        #    unexpected block version). Within two windows a counted bit
+        #    reaches LOCKED_IN at most, where the unknown-bit warning is a
+        #    line of the log and not yet an RPC warning, so the log is read.
         assert_equal(earlier.getblockchaininfo()['bip9_softforks']['csfs']['status'], "defined")
         # A pre-release build carries its own notice; compare against it.
         warnings_before = earlier.getnetworkinfo()['warnings']
@@ -170,6 +176,9 @@ class BlockVersionMarkTest(BitcoinTestFramework):
             assert_equal(earlier.getblock(earlier.getblockhash(h))['version'], DIRECT_MARKED)
         info = earlier.getblockchaininfo()
         assert_equal(info['initialblockdownload'], False)
+        log = self.debug_log(0)
+        assert "unknown new rules" not in log, \
+            [line for line in log.splitlines() if "unknown new rules" in line][:3]
         csfs = info['bip9_softforks']['csfs']
         assert_equal(csfs['status'], "started")
         assert_equal(csfs['bit'], 9)
