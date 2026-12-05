@@ -21,6 +21,9 @@
 #    26 of them are refused with the same message.
 # 5. The second choice goes on to coins of fewer confirmations: 60 coins of
 #    10 at six confirmations and one of 1,000 at one cover 595 with the one.
+# 6. The outputs alone can carry the weight: one coin of 2,000 pays 500
+#    payees, and 600 are refused with a message that names no cause the
+#    send does not have.
 #
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -33,7 +36,9 @@ from test_framework.util import (
 )
 
 BOUND = 100000
-REFUSAL = "Send the amount in smaller parts"
+REFUSAL = "Transaction too large: "
+MESSAGE = ("Transaction too large: it is heavier than the wallet builds in one transaction. "
+           "Send it in smaller parts, or to fewer recipients at once.")
 
 
 class WalletLaneBoundTest(BitcoinTestFramework):
@@ -41,13 +46,12 @@ class WalletLaneBoundTest(BitcoinTestFramework):
     def __init__(self):
         super().__init__()
         self.setup_clean_chain = True
-        self.num_nodes = 4
+        self.num_nodes = 6
 
     def setup_network(self):
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir)
-        connect_nodes_bi(self.nodes, 0, 1)
-        connect_nodes_bi(self.nodes, 0, 2)
-        connect_nodes_bi(self.nodes, 0, 3)
+        for i in range(1, self.num_nodes):
+            connect_nodes_bi(self.nodes, 0, i)
         self.is_network_split = False
         self.sync_all()
 
@@ -81,6 +85,7 @@ class WalletLaneBoundTest(BitcoinTestFramework):
         self.fund(self.nodes[1], [10] * 60)
         self.fund(self.nodes[2], [10] * 30 + [1000])
         self.fund(self.nodes[3], [10] * 24)
+        self.fund(self.nodes[5], [2000])
         self.nodes[0].generate(1)
         self.sync_all()
 
@@ -145,6 +150,21 @@ class WalletLaneBoundTest(BitcoinTestFramework):
             vin = self.nodes[1].decoderawtransaction(self.nodes[1].gettransaction(built)["hex"])["vin"]
             if len(vin) != 1:
                 failures.append("595 from 60 coins of 10 and one of 1,000 at one confirmation: %d inputs" % len(vin))
+
+        # 6. One input, and the outputs carry the weight.
+        payees = [self.nodes[0].getnewaddress() for _ in range(600)]
+        try:
+            built = self.nodes[5].sendmany("", {a: 1 for a in payees})
+            failures.append("600 payments from one coin: built %s of lane weight %d"
+                            % (built, self.lane_weight(self.nodes[5], built)))
+        except JSONRPCException as e:
+            if e.error["message"] != MESSAGE:
+                failures.append("600 payments from one coin: refused with %r" % e.error["message"])
+        built = self.nodes[5].sendmany("", {a: 1 for a in payees[:500]})
+        vin = self.nodes[5].decoderawtransaction(self.nodes[5].gettransaction(built)["hex"])["vin"]
+        weight = self.lane_weight(self.nodes[5], built)
+        if len(vin) != 1 or weight > BOUND:
+            failures.append("500 payments from one coin: %d inputs, lane weight %d" % (len(vin), weight))
 
         assert_equal(failures, [])
 
