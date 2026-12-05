@@ -155,7 +155,7 @@ jobs:
             block1-time-gate.py chainid-required-height.py block-version-mark.py \
             activation-heights.py maxreorgdepth.py \
             fixed-seed-fallback.py maxconnections-addnode.py \
-            p2p-socket-exception.py
+            p2p-socket-exception.py wallet_lane_bound.py
 
   # ============================================
   # Linux ARM64 (cross-compile)
