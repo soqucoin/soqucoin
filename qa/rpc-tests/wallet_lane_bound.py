@@ -14,7 +14,8 @@
 # 1. A send that needs 60 inputs is refused with a message to send in parts,
 #    by sendtoaddress and by sendmany. Without the bound the wallet builds it,
 #    and no default template takes it.
-# 2. A send of 24 inputs enters a default template beside 20 payments.
+# 2. A send of 24 inputs enters a default template beside 20 payments. This
+#    checks the bound's figure, not the code: it passes without the bound.
 # 3. When the coins the wallet chose are over the bound, it chooses again
 #    largest-first: one coin of 1,000 in place of 26 coins of 10.
 # 4. Coins the caller chose (fundrawtransaction inputs) are never swapped:
@@ -24,6 +25,13 @@
 # 6. The outputs alone can carry the weight: one coin of 2,000 pays 500
 #    payees, and 600 are refused with a message that names no cause the
 #    send does not have.
+# 7. With the fee taken from the amount: 260 from 26 coins of 10 is refused,
+#    and 250 is built from 25 of them under the bound.
+# 8. The fee is set again when the wallet chooses again: 250 from 25 coins of
+#    10 and 40 of 5 at six confirmations and one of 250.1 at one. Largest-first
+#    takes the 25 coins of 10 and sets the fee, then one coin of 5 more for that
+#    fee, over the bound; the next tier then takes the coin of 250.1 alone. With
+#    the first fee kept the target is above 250.1 and it takes two coins.
 #
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -45,7 +53,7 @@ class WalletLaneBoundTest(BitcoinTestFramework):
     def __init__(self):
         super().__init__()
         self.setup_clean_chain = True
-        self.num_nodes = 6
+        self.num_nodes = 8
 
     def setup_network(self):
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir)
@@ -85,6 +93,8 @@ class WalletLaneBoundTest(BitcoinTestFramework):
         self.fund(self.nodes[2], [10] * 30 + [1000])
         self.fund(self.nodes[3], [10] * 24)
         self.fund(self.nodes[5], [2000])
+        self.fund(self.nodes[6], [10] * 26)
+        self.fund(self.nodes[7], [10] * 25 + [5] * 40)
         self.nodes[0].generate(1)
         self.sync_all()
 
@@ -104,7 +114,7 @@ class WalletLaneBoundTest(BitcoinTestFramework):
         if built is not None:
             failures.append("60 inputs by sendmany: %s" % built)
 
-        # 2. Twenty-four inputs beside twenty payments.
+        # 2. Twenty-four inputs beside twenty payments: the figure, not the code.
         consolidation = self.nodes[3].sendtoaddress(payee, 230)
         weight = self.lane_weight(self.nodes[3], consolidation)
         if weight > BOUND:
@@ -164,6 +174,30 @@ class WalletLaneBoundTest(BitcoinTestFramework):
         weight = self.lane_weight(self.nodes[5], built)
         if len(vin) != 1 or weight > BOUND:
             failures.append("500 payments from one coin: %d inputs, lane weight %d" % (len(vin), weight))
+
+        # 7. The fee taken from the amount.
+        built = self.refused(self.nodes[6].sendtoaddress, payee, 260, "", "", True)
+        if built is not None:
+            failures.append("260 from 26 coins of 10, fee from the amount: %s" % built)
+        else:
+            built = self.nodes[6].sendtoaddress(payee, 250, "", "", True)
+            vin = self.nodes[6].decoderawtransaction(self.nodes[6].gettransaction(built)["hex"])["vin"]
+            weight = self.lane_weight(self.nodes[6], built)
+            if len(vin) != 25 or weight > BOUND:
+                failures.append("250 from 26 coins of 10, fee from the amount: %d inputs, lane weight %d"
+                                % (len(vin), weight))
+
+        # 8. The fee set again. The coins of 10 and 5 have six confirmations or more.
+        self.fund(self.nodes[7], [250.1])
+        self.nodes[0].generate(1)
+        self.sync_all()
+        built = self.refused(self.nodes[7].sendtoaddress, payee, 250)
+        if built is None or built.startswith("refused"):
+            failures.append("250 from coins of 10 and 5 and one of 250.1: %s" % (built or "refused"))
+        else:
+            vin = self.nodes[7].decoderawtransaction(self.nodes[7].gettransaction(built)["hex"])["vin"]
+            if len(vin) != 1:
+                failures.append("250 from coins of 10 and 5 and one of 250.1: %d inputs" % len(vin))
 
         assert_equal(failures, [])
 
