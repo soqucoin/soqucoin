@@ -2623,7 +2623,7 @@ bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wt
                         nFeeRet = 0;
                         continue;
                     }
-                    strFailReason = _("Transaction too large: it needs more inputs than the wallet puts in one transaction. Send the amount in smaller parts.");
+                    strFailReason = _("Transaction too large: it is heavier than the wallet builds in one transaction. Send it in smaller parts, or to fewer recipients at once.");
                     return false;
                 }
 

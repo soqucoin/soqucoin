@@ -36,8 +36,7 @@ from test_framework.util import (
 )
 
 BOUND = 100000
-REFUSAL = "Transaction too large: "
-MESSAGE = ("Transaction too large: it is heavier than the wallet builds in one transaction. "
+REFUSAL = ("Transaction too large: it is heavier than the wallet builds in one transaction. "
            "Send it in smaller parts, or to fewer recipients at once.")
 
 
@@ -68,8 +67,8 @@ class WalletLaneBoundTest(BitcoinTestFramework):
         return [txid for txid in txids if txid not in taken]
 
     def refused(self, call, *args):
-        """Returns None when call(*args) is refused with the message to send in
-        parts, and what happened otherwise."""
+        """Returns None when call(*args) is refused with the bound's message,
+        and what happened otherwise."""
         try:
             result = call(*args)
         except JSONRPCException as e:
@@ -158,7 +157,7 @@ class WalletLaneBoundTest(BitcoinTestFramework):
             failures.append("600 payments from one coin: built %s of lane weight %d"
                             % (built, self.lane_weight(self.nodes[5], built)))
         except JSONRPCException as e:
-            if e.error["message"] != MESSAGE:
+            if e.error["message"] != REFUSAL:
                 failures.append("600 payments from one coin: refused with %r" % e.error["message"])
         built = self.nodes[5].sendmany("", {a: 1 for a in payees[:500]})
         vin = self.nodes[5].decoderawtransaction(self.nodes[5].gettransaction(built)["hex"])["vin"]
