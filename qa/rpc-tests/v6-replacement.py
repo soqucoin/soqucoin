@@ -31,7 +31,7 @@ import hashlib
 import time
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (assert_equal, assert_raises_jsonrpc, bytes_to_hex_str, connect_nodes_bi,
-                                 p2p_port, start_nodes, sync_blocks, sync_mempools)
+                                 p2p_port, start_nodes, sync_blocks)
 from test_framework.mininode import (COIN, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut,
                                      NetworkThread, NodeConn, SingleNodeConnCB, msg_witness_tx,
                                      wait_until, NODE_NETWORK, NODE_WITNESS)
