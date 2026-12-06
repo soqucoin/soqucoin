@@ -7515,10 +7515,10 @@ bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& sta
     // Finality horizon (anti-deep-reorg). A small merge-mined chain cannot
     // out-hash a rental 51% attack (Analysis [A], 2026-06-22) — renting a
     // majority of SOQ's scrypt hashrate is ~free because the same hashrate
-    // earns LTC+DOGE. So we refuse to reorganize nMaxReorgDepth or more blocks
-    // deep: a block building on a branch that forks below the horizon can never
-    // join the active chain, making sufficiently buried history final
-    // regardless of attacker hashrate. Skipped during initial sync, when the
+    // earns LTC+DOGE. So a header first seen on a branch that forks nMaxReorgDepth
+    // or more blocks below the tip is refused. The check runs only when a header
+    // is first accepted, so headers taken while their fork was shallow can still
+    // drive a deep reorg later. Skipped during initial sync, when the
     // node must be free to select the most-work chain while bootstrapping.
     // No peer ban (DoS 0): near the horizon two honest nodes can briefly
     // disagree, and banning would partition them. 0 = disabled (e.g. regtest).

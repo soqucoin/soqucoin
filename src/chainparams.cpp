@@ -246,8 +246,8 @@ public:
         consensus.nPowTargetSpacing = 60;                                                                    // 1 minute
         consensus.fDigishieldDifficultyCalculation = false;
         consensus.nCoinbaseMaturity = 30;
-        // Finality horizon (Analysis [A], 2026-06-22): refuse reorgs this deep or
-        // deeper. 288 blocks ~= 4.8h at 1-min spacing, >>any natural reorg depth.
+        // Finality horizon (Analysis [A], 2026-06-22): refuse a header first seen on a
+        // fork this deep or deeper (validation.cpp). 288 ~= 4.8h at 1-min, >>any natural reorg.
         // TEAM-TUNABLE policy value (smaller = faster finality + smaller
         // double-spend window; must stay well above the deepest natural reorg).
         // Propagates into digishieldConsensus via the copy below.
