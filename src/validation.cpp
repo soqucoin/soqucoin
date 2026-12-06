@@ -886,6 +886,30 @@ static bool CoinsViewIsAtTip()
     return pcoinsTip->GetBestBlock() == (pindexTip ? pindexTip->GetBlockHash() : uint256());
 }
 
+/**
+ * True when the output `prevout` names is a witness v6 program of 32 bytes.
+ * The output is read as AcceptToMemoryPoolWorker reads the inputs of a
+ * transaction: from the mempool, then from the chain state. An output that is
+ * missing or spent is no v6 output. A transaction the chain state had to load
+ * is entered in vHashTxnToUncache first, so that a refusal of the transaction
+ * being judged takes it out of the coins cache again.
+ */
+static bool IsWitnessV6Output(const COutPoint& prevout, const CTxMemPool& pool, std::vector<uint256>& vHashTxnToUncache)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(pool.cs);
+    if (!pcoinsTip->HaveCoinsInCache(prevout.hash))
+        vHashTxnToUncache.push_back(prevout.hash);
+    CCoinsViewMemPool viewMemPool(pcoinsTip, pool);
+    CCoins coins;
+    if (!viewMemPool.GetCoins(prevout.hash, coins) || !coins.IsAvailable(prevout.n))
+        return false;
+    int witnessVersion = 0;
+    std::vector<unsigned char> witnessProgram;
+    return coins.vout[prevout.n].scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 6 && witnessProgram.size() == 32;
+}
+
 bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx, bool fLimitFree, bool* pfMissingInputs, int64_t nAcceptTime, std::list<CTransactionRef>* plTxnReplaced, bool fOverrideMempoolLimit, const CAmount& nAbsurdFee, std::vector<uint256>& vHashTxnToUncache)
 {
     const CTransaction& tx = *ptx;
@@ -930,6 +954,9 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
     std::set<uint256> setConflicts;
     {
         LOCK(pool.cs); // protect pool.mapNextTx
+        // Conflicts that opt out of replacement at one contested output and
+        // that another contested output may still open to it (see below).
+        std::set<uint256> setOptedOut;
         BOOST_FOREACH (const CTxIn& txin, tx.vin) {
             auto itConflicting = pool.mapNextTx.find(txin.prevout);
             if (itConflicting != pool.mapNextTx.end()) {
@@ -956,12 +983,36 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                             }
                         }
                     }
-                    if (fReplacementOptOut)
-                        return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+                    // A spend of a witness v6 output that sets a lock time has
+                    // no opt-out, while the v6 rules are active for the next
+                    // block. A spend by a branch of a script that runs
+                    // OP_CHECKLOCKTIMEVERIFY has to set one, so the spend of a
+                    // time-locked branch cannot hold its place by its sequence
+                    // numbers against a spend of another branch that pays
+                    // more. A transaction with no lock time keeps the opt-out.
+                    //
+                    // The output read is the one contested: the conflicting
+                    // transaction's other inputs do not enter the verdict.
+                    // Each contested output of a conflict is read, so the
+                    // verdict is the same in any order of this transaction's
+                    // inputs. The fee rules below apply as to any replacement.
+                    if (fReplacementOptOut) {
+                        if (!fEnableReplacement || ptxConflicting->nLockTime == 0 ||
+                            !(activeWitnessVersions & WitnessVersionBit(6)))
+                            return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+                        if (!IsWitnessV6Output(txin.prevout, pool, vHashTxnToUncache)) {
+                            setOptedOut.insert(ptxConflicting->GetHash());
+                            continue;
+                        }
+                    }
 
                     setConflicts.insert(ptxConflicting->GetHash());
                 }
             }
+        }
+        BOOST_FOREACH (const uint256& hashOptedOut, setOptedOut) {
+            if (!setConflicts.count(hashOptedOut))
+                return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
         }
     }
 
