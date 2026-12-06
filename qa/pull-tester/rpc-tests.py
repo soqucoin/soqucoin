@@ -119,6 +119,7 @@ testScripts = [
     'activation-heights.py',
     'v6-trailer-relay.py',
     'v6-replacement.py',
+    'p2p-witness-stripped-copy.py',
     'block-version-mark.py',
     'fixed-seed-fallback.py',
     'maxconnections-addnode.py',
