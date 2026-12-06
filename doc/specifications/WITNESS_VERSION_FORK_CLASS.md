@@ -155,8 +155,10 @@ The genesis binary makes activation *possible* as a soft fork. The activation re
    all, the form the builders send (`IsWitnessStandard` in `policy.cpp`, the length from
    `STANDARD_V6_PUBKEY_SIZE` in `policy.h`). The rule is relay's alone. A block may carry a v6
    trailer of any length that begins `0x00`, and no rule reads the 1,312 bytes after the first.
-   Witness v11 differs: its consensus holds the trailer to the one byte `0x00`
-   (`interpreter.cpp`). Pinned by `v6_trailer_relay_tests` and by
+   Witness v11 differs for a script this release evaluates: consensus holds the trailer of
+   such a spend to the one byte `0x00` (`interpreter.cpp`). A v11 spend that leaves through
+   an upgrade hook, a sub-version this release does not define or a script with a reserved
+   byte, is outside that rule. Pinned by `v6_trailer_relay_tests` and by
    `qa/rpc-tests/v6-trailer-relay.py`.
 
 ## 5. Why the retired rules existed, and what bounds the hazard now
