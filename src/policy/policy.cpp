@@ -331,16 +331,19 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs,
                 return false;
             if (nSatisfactionItems > MAX_STANDARD_V6_SATISFACTION_ITEMS)
                 return false;
-            // Every item other than the witnessScript, the trailer included
-            for (size_t j = 0; j < stack.size(); j++) {
-                if (j == nSatisfactionItems)
-                    continue;
+            for (size_t j = 0; j < nSatisfactionItems; j++) {
                 const size_t itemSize = stack[j].size();
                 if (itemSize > MAX_STANDARD_V6_ITEM_SIZE &&
                     itemSize != STANDARD_V6_SIGNATURE_SIZE && itemSize != STANDARD_V6_SIGNATURE_SIZE + 1 &&
                     itemSize != STANDARD_V6_PUBKEY_SIZE && itemSize != STANDARD_V6_PUBKEY_SIZE + 1)
                     return false;
             }
+            // The trailer in one form, 0x00 and a public key's length. No
+            // signature covers it, so a second standard length would be a
+            // second size for one transaction id.
+            const std::vector<unsigned char>& trailer = stack.back();
+            if (trailer.size() != STANDARD_V6_PUBKEY_SIZE + 1 || trailer[0] != 0x00)
+                return false;
         }
 
         // Check witness v11 standard limits while the version's rules are active.

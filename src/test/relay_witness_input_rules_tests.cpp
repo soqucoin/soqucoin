@@ -243,12 +243,20 @@ struct PolicySetup : public BasicTestingSetup {
     }
 
     //! IsWitnessStandard for a spend of output `out` whose witness holds one
-    //! satisfaction item, then `scriptItem`, then a trailer of the byte 00.
+    //! satisfaction item, then `scriptItem`, then the standard trailer of the
+    //! output's version.
     bool Standard(unsigned int out, const valtype& scriptItem, WitnessVersionMask mask) const
     {
         CMutableTransaction spend = SpendOf({out});
-        spend.vin[0].scriptWitness.stack = {ITEM, scriptItem, valtype(1, 0x00)};
+        spend.vin[0].scriptWitness.stack = {ITEM, scriptItem, TrailerOf(out)};
         return IsWitnessStandard(CTransaction(spend), view, mask);
+    }
+
+    //! A trailer relay takes for a version: 0x00 and a public key's length
+    //! for version 6, the byte 00 for the others.
+    static valtype TrailerOf(unsigned int version)
+    {
+        return valtype(version == 6 ? STANDARD_V6_PUBKEY_SIZE + 1 : 1, 0x00);
     }
 };
 
@@ -530,12 +538,11 @@ BOOST_AUTO_TEST_CASE(the_limit_is_read_for_versions_6_and_11_while_their_bit_is_
         BOOST_CHECK_MESSAGE(Standard(version, over, RUNNING & ~WitnessVersionBit(version)), "version " << version << ", its bit clear");
     }
 
-    const valtype trailer(1, 0x00);
     const valtype v6AtTheLimit = ScriptItem(6, valtype(LIMIT, (unsigned char)OP_SHA256));
     const valtype v11AtTheLimit = ScriptItem(WITNESS_V11_VERSION, valtype(LIMIT, (unsigned char)OP_SHA256));
     CMutableTransaction two = SpendOf({6, WITNESS_V11_VERSION});
-    two.vin[0].scriptWitness.stack = {ITEM, v6AtTheLimit, trailer};
-    two.vin[1].scriptWitness.stack = {ITEM, v11AtTheLimit, trailer};
+    two.vin[0].scriptWitness.stack = {ITEM, v6AtTheLimit, TrailerOf(6)};
+    two.vin[1].scriptWitness.stack = {ITEM, v11AtTheLimit, TrailerOf(WITNESS_V11_VERSION)};
     BOOST_CHECK_MESSAGE(IsWitnessStandard(CTransaction(two), view, RUNNING), "two inputs, each at the limit");
     two.vin[1].scriptWitness.stack[1] = ScriptItem(WITNESS_V11_VERSION, valtype(LIMIT + 1, (unsigned char)OP_SHA256));
     BOOST_CHECK_MESSAGE(!IsWitnessStandard(CTransaction(two), view, RUNNING), "the second input one over the limit");
@@ -549,8 +556,8 @@ BOOST_AUTO_TEST_CASE(the_limit_is_read_for_versions_6_and_11_while_their_bit_is_
         const valtype atTheLimit = ScriptItem(version, valtype(LIMIT, (unsigned char)OP_SHA256));
         const valtype over = ScriptItem(version, valtype(LIMIT + 1, (unsigned char)OP_SHA256));
         CMutableTransaction same = SpendOf({version, version});
-        same.vin[0].scriptWitness.stack = {ITEM, atTheLimit, trailer};
-        same.vin[1].scriptWitness.stack = {ITEM, atTheLimit, trailer};
+        same.vin[0].scriptWitness.stack = {ITEM, atTheLimit, TrailerOf(version)};
+        same.vin[1].scriptWitness.stack = {ITEM, atTheLimit, TrailerOf(version)};
         BOOST_CHECK_MESSAGE(IsWitnessStandard(CTransaction(same), view, RUNNING), "two inputs of version " << version << ", each at the limit");
         same.vin[1].scriptWitness.stack[1] = over;
         BOOST_CHECK_MESSAGE(!IsWitnessStandard(CTransaction(same), view, RUNNING), "two inputs of version " << version << ", the second one over the limit");

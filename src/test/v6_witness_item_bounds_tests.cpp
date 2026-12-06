@@ -11,9 +11,10 @@
 // limit, MAX_SCRIPT_SIZE, and the trailer has none. Relay policy
 // (IsWitnessStandard) is narrower while the v6 rules are active: at most
 // MAX_STANDARD_V6_SATISFACTION_ITEMS satisfaction items, a witnessScript of at
-// most MAX_STANDARD_V6_SCRIPT_SIZE bytes, and every other item either at most
-// MAX_STANDARD_V6_ITEM_SIZE bytes or of the length of an ML-DSA-44 signature
-// or public key.
+// most MAX_STANDARD_V6_SCRIPT_SIZE bytes, and every satisfaction item either at
+// most MAX_STANDARD_V6_ITEM_SIZE bytes or of the length of an ML-DSA-44
+// signature or public key. The trailer's one standard form is the subject of
+// v6_trailer_relay_tests.cpp.
 //
 // Three suites. The first drives the consensus bound through VerifyScript on
 // both sides of each figure and compares the policy figures with the consensus
@@ -383,11 +384,10 @@ BOOST_AUTO_TEST_CASE(the_number_of_satisfaction_items)
     BOOST_CHECK(Standard(V6, above, V6_DORMANT));
 }
 
-// An item other than the witnessScript is standard at MAX_STANDARD_V6_ITEM_SIZE
-// bytes or less and at the length of a signature or a public key, each bare or
-// one byte longer. The rule is the same for the first satisfaction item, the
-// last one and the trailer.
-BOOST_AUTO_TEST_CASE(the_length_of_an_item_other_than_the_witnessScript)
+// A satisfaction item is standard at MAX_STANDARD_V6_ITEM_SIZE bytes or less
+// and at the length of a signature or a public key, each bare or one byte
+// longer. The rule is the same for the first satisfaction item and the last.
+BOOST_AUTO_TEST_CASE(the_length_of_a_satisfaction_item)
 {
     const struct {
         size_t size;
@@ -416,7 +416,6 @@ BOOST_AUTO_TEST_CASE(the_length_of_an_item_other_than_the_witnessScript)
         } cases[] = {
             {"the first satisfaction item", WitnessOf({item, small, small}, script, Trailer())},
             {"the last satisfaction item", WitnessOf({small, small, item}, script, Trailer())},
-            {"the trailer", WitnessOf({small, small, small}, script, item)},
         };
         for (const auto& c : cases) {
             BOOST_CHECK_MESSAGE(Standard(V6, c.witness, V6_ACTIVE) == length.standard,
