@@ -118,6 +118,7 @@ testScripts = [
     'chainid-required-height.py',
     'activation-heights.py',
     'v6-trailer-relay.py',
+    'v6-replacement.py',
     'block-version-mark.py',
     'fixed-seed-fallback.py',
     'maxconnections-addnode.py',
