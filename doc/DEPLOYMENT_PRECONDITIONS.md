@@ -43,8 +43,11 @@ feature that satisfies its own row and violates one of these is **not** ready.
    `DEPLOYMENT_DILITHIUM_KEYHASH` and `DEPLOYMENT_V6_CONTROLFLOW` MUST activate
    at the SAME height, in one flag-day. Splitting them is a hard fork, and the
    mechanism is stack arity:
-   `OP_CHECKDILITHIUMKEYHASH` and the control-flow opcodes each change the stack
-   depth between their clear and set states, so a v6 script that fails the
+   `OP_CHECKDILITHIUMKEYHASH`, and among the control-flow opcodes `OP_IF`,
+   `OP_NOTIF`, `OP_DROP`, `OP_SIZE`, `OP_EQUAL` and `OP_EQUALVERIFY`, change the
+   stack depth between their clear and set states (`OP_CHECKLOCKTIMEVERIFY`,
+   `OP_CHECKSEQUENCEVERIFY`, `OP_SHA256`, `OP_ELSE` and `OP_ENDIF` leave it
+   unchanged), so a v6 script that fails the
    clean-stack check while one of them is dormant PASSES once it activates.
 
    `DEPLOYMENT_P2WSH_DILITHIUM` is the version gate itself, and the baseline the
@@ -296,12 +299,17 @@ arithmetic opcodes.
    was green in CI once already and forced a reallocation to v10. Never derive
    the free list from a document.
 3. ☐ **The audit scope must include every opcode reachable from `EvalScript`,
-   not only the covenant set.** A v6 witnessScript executes with the live flag
-   set, and `SCRIPT_VERIFY_PAT` is always on, so a witnessScript consisting of
-   `OP_CHECKPATAGG` verifies attacker-supplied self-consistent tuples and
-   succeeds: an anyone-can-spend contract. The funder chooses the script, so
-   this is self-inflicted in the same class as funding `OP_TRUE`, and it steals
-   from nobody. It is recorded here because the v6 activation review must
+   beyond the covenant set.** A v6 witnessScript executes with the live flag
+   set, and `SCRIPT_VERIFY_PAT` is always on. `VerifyScript` refuses a v6
+   witnessScript that holds `OP_CHECKPATAGG`, an asset opcode or a proof opcode
+   (`SCRIPT_ERR_BAD_OPCODE`), and any other opcode outside
+   `IsWitnessV6ScriptOpcode` (`SCRIPT_ERR_DISALLOWED_OPCODE`), before
+   `EvalScript` runs; `v6_witness_script_opcode_set_tests` pins it. Without that
+   walk, a witnessScript of `OP_CHECKPATAGG` would verify attacker-supplied
+   self-consistent tuples and succeed: an anyone-can-spend contract. The funder
+   chooses the script, so that case is self-inflicted in the same class as
+   funding `OP_TRUE`, and it steals from nobody. It is recorded here because
+   the v6 activation review must
    treat "which opcodes can a witnessScript reach, and what does each one
    actually bind" as in scope; the PAT anyone-can-spend defect (bead
    `pat-v2-anyone-can-spend-ae6u`) came from precisely this question going

@@ -26,7 +26,7 @@ activation height set in a coordinated release, not by BIP9 miner
 signalling. The stated reason is in the code twice: the chain is merge
 mined, the AuxPoW chain id occupies the block-version high bits that BIP9
 signalling would use, and there is no signalling constituency
-(src/consensus/params.h:51-54, src/chainparams.cpp:219-220). A small set of
+(src/consensus/params.h:52-56, src/chainparams.cpp:271-272). A small set of
 base deployments (CSV, SegWit, PAT aggregation) remain expressed through
 BIP9 fields pinned to the ALWAYS_ACTIVE sentinel.
 
@@ -34,14 +34,14 @@ The mechanism has three layers. A scanner that reads only one will reach
 the wrong conclusion.
 
 Layer 1: deployment parameters. `DeploymentActiveAtHeight`
-(src/consensus/params.h:218) compares a block height against each
+(src/consensus/params.h:287) compares a block height against each
 deployment's `nActivationHeight`. The dormancy sentinel is `NOT_SCHEDULED`
-(INT_MAX, params.h:70): height gated but not yet scheduled, meaning the
+(INT_MAX, params.h:72): height gated but not yet scheduled, meaning the
 feature cannot execute on that network in this release.
 
 Layer 2: script flags. There is no named helper for this; the
 `SCRIPT_VERIFY_*` flags are computed inline in `ConnectBlock`, starting at
-src/validation.cpp:3351 (`unsigned int flags = ...`), one guarded block per
+src/validation.cpp:3626 (`unsigned int flags = ...`), one guarded block per
 deployment.
 
 Layer 3: relay refusal and the no-wallet-path fact. Dormant witness
@@ -84,24 +84,24 @@ and the fork-class document lists every such site and its disposition.
 
 ## 3. Mainnet activation matrix at genesis
 
-Verified against src/chainparams.cpp (mainnet parameters begin at line 133).
+Verified against src/chainparams.cpp (mainnet parameters begin at line 185).
 
 | Feature | Deployment | Mainnet state | Citation |
 |---|---|---|---|
-| CSV, SegWit | CSV, SEGWIT | ALWAYS_ACTIVE | chainparams.cpp:222-228 |
-| PAT aggregation (witness v2) | CHECKPATAGG | ALWAYS_ACTIVE | chainparams.cpp:231-233 |
-| LatticeFold (witness v3) | LATTICEFOLD | deprecated; nStartTime 0, nTimeout 0, does not activate on any network | chainparams.cpp:286-287 |
-| SoquObscura (witness v4/v10) | SOQUOBSCURA | NOT_SCHEDULED on all four networks | chainparams.cpp:352, 644, 894, 1205 |
-| USDSOQ (witness v5/v7/v10) | USDSOQ | NOT_SCHEDULED | chainparams.cpp:353 |
-| BTCSOQ (witness v8/v9) | BTCSOQ | NOT_SCHEDULED | chainparams.cpp:354 |
-| Covenants CTV/APO/CSFS | CTV, APO, CSFS | NOT_SCHEDULED | chainparams.cpp:355-357 |
-| P2WSH-Dilithium (v6), UTXO cost, keyhash, v6 control flow | four deployments | NOT_SCHEDULED | chainparams.cpp:358-361 |
+| CSV, SegWit | CSV, SEGWIT | ALWAYS_ACTIVE | chainparams.cpp:274-280 |
+| PAT aggregation (witness v2) | CHECKPATAGG | ALWAYS_ACTIVE | chainparams.cpp:283-285 |
+| LatticeFold (witness v3) | LATTICEFOLD | deprecated; nStartTime 0, nTimeout 0, does not activate on any network | chainparams.cpp:314-315 |
+| SoquObscura (witness v4/v10) | SOQUOBSCURA | NOT_SCHEDULED on all four networks | chainparams.cpp:404, 886, 1137, 1506 |
+| USDSOQ (witness v5/v7/v10) | USDSOQ | NOT_SCHEDULED | chainparams.cpp:405 |
+| BTCSOQ (witness v8/v9) | BTCSOQ | NOT_SCHEDULED | chainparams.cpp:406 |
+| Covenants CTV/APO/CSFS | CTV, APO, CSFS | NOT_SCHEDULED | chainparams.cpp:407-409 |
+| P2WSH-Dilithium (v6), UTXO cost, keyhash, v6 control flow | four deployments | NOT_SCHEDULED | chainparams.cpp:410-413 |
 
-The policy is stated in the code at chainparams.cpp:344-351: all advanced
+The policy is stated in the code at chainparams.cpp:396-403: all advanced
 deployments ship dormant, and a coordinated release sets a real height for
 each only as its Halborn Phase 2 audit scope clears. Covenant activation is
 explicitly gated on Phase 2 sign-off covering SOQ-COV-001 through
-SOQ-COV-012 (chainparams.cpp:283-301).
+SOQ-COV-012 (chainparams.cpp:335-353).
 
 Stagenet activates these features from height 0 and is where they have been
 exercised. Testnet and regtest also set most activation heights to 0, but
@@ -111,29 +111,28 @@ Mainnet genesis runs the base layer plus PAT aggregation.
 
 ## 4. Genesis provenance
 
-The mainnet genesis block reuses the Dogecoin genesis template: the
-coinbase message is "Nintondo", and the timestamp (1386325540), nonce
-(99943), and 88-coin ECDSA P2PK output are Dogecoin's original values
-(src/chainparams.cpp:95-96, 433). The block's bytes and hash are NOT
-Dogecoin's: this chain serializes transactions differently, so the same
-template produces a different genesis hash, revalidated 2026-06-16
-(comment at chainparams.cpp:435-436). Testnet and stagenet carry fresh
+The mainnet genesis block is purpose-built, from the genesis ceremony of
+2 September 2026 (doc/GENESIS_CEREMONY.md). Its coinbase message is "The
+Block 26/Aug/2026 First quantum-resistant Bitcoin transaction mined BTC
+965186 d3b0f490", its one output is a bare `OP_RETURN`, and its timestamp
+(1788365451) and nonce (3,319,596) are the ceremony's
+(src/chainparams.cpp:167-172, 541-553). It replaced the Dogecoin genesis
+template the chain first carried. That template, with the "Nintondo"
+message and an ECDSA P2PK output, is still in the source for regtest alone
+(src/chainparams.cpp:94-99, 1189). Testnet and stagenet carry their own
 2025/2026 genesis messages.
 
-What this means and does not mean. The network is distinct: its own genesis
-hash, message-start bytes, ports, and history from height 0. The genesis
-coinbase is unspendable under the Bitcoin-family rule that the genesis
-coinbase is not entered into the UTXO set, so the ECDSA script in it
-authorizes nothing and contradicts nothing about ECDSA elimination for
-spendable outputs. What the reuse does mean is that "based on Dogecoin
-Core" includes the genesis template, and this document states that plainly
-rather than leaving it for a diff to reveal.
+What this means. The network is distinct: its own genesis hash,
+message-start bytes, ports, and history from height 0. The mainnet genesis
+coinbase is unspendable twice over: the Bitcoin-family rule keeps the
+genesis coinbase out of the UTXO set, and its one output is `OP_RETURN`, so
+it carries no key of any kind.
 
 ## 5. Emission and launch
 
 The subsidy code has no premine, ICO, founder allocation, or treasury
 output: `GetSoqucoinBlockSubsidy` (src/soqucoin.cpp, the schedule block
-near lines 147-158) pays 100,000 SOQ per block from height 1, halving
+near lines 152-161) pays 100,000 SOQ per block from height 1, halving
 every 250,000 blocks through 4 halvings (head supply about 46.875B: 25B +
 12.5B + 6.25B + 3.125B), then a perpetual 2,500 SOQ tail.
 
@@ -157,8 +156,8 @@ is mined.
 The uncomfortable arithmetic, stated here first: at the 60-second block
 cadence the first halving epoch lasts roughly 174 days and emits roughly 53
 percent of the head supply. Merge mining is enabled from height 0
-(chainparams.cpp:453), and the hardcoded DNS seeds resolve to
-project-operated infrastructure (chainparams.cpp:644-646). Early emission
+(chainparams.cpp:456), and the hardcoded DNS seeds resolve to
+project-operated infrastructure (chainparams.cpp:659-662). Early emission
 is steep and early mining concentration is a real possibility that the
 subsidy's design does not remove. Mitigation is operational, not
 consensus: public launch announcement, open stratum access, and published
@@ -168,7 +167,7 @@ difficulty data. Judge that plan on its execution.
 
 USDSOQ and BTCSOQ are centrally issued assets by design. Consensus code
 grants an M-of-N ML-DSA-44 authority keyset the powers MINT, BURN, FREEZE,
-and key ROTATE (src/consensus/params.h:145-190). Freeze is a consensus
+and key ROTATE (src/consensus/params.h:166-211). Freeze is a consensus
 level control targeting outputs. This is the standard trust model for an
 issued stablecoin and a custodial bridge asset; it is stated here in plain
 words because a reviewer will otherwise state it less charitably.
@@ -179,35 +178,35 @@ transaction when the keyset is uninitialized. Combined with NOT_SCHEDULED
 deployment heights on mainnet, no authority keyset exists there and no
 party can mint, burn or freeze at genesis. The authority model exists for
 licensed issuers and custodians. The project is not an issuer and holds no
-reserves. Stagenet carries 2-of-3 test keysets (chainparams.cpp:1218-1234)
+reserves. Stagenet carries 2-of-3 test keysets (chainparams.cpp:1516-1535)
 and is where asset flows have actually been exercised.
 
 History a scanner will find and should read in context: stagenet enforced
 authority signatures from height 7700 onward
-(nUSDSOQAuthorityEnforcementHeight, chainparams.cpp:1241-1259); earlier
+(nUSDSOQAuthorityEnforcementHeight, chainparams.cpp:1542-1552); earlier
 stagenet blocks predate enforcement and are grandfathered by explicit
 height, which is the honest alternative to rewriting test history. The
 forged-authority class of bug (an authority-shaped transaction spending
 inputs without signature verification) was found internally, is documented
 bluntly in the code (see the SOQ-I009 commentary in src/validation.cpp
-around line 2337), was fixed, and is pinned by
+around line 2220), was fixed, and is pinned by
 src/test/authority_skip_gate_tests.cpp.
 
 ## 7. PAT: what the consensus layer actually verifies
 
 PAT (Practical Attestation Technique) is consensus code, active from
-genesis: DEPLOYMENT_CHECKPATAGG is ALWAYS_ACTIVE (chainparams.cpp:231-233)
+genesis: DEPLOYMENT_CHECKPATAGG is ALWAYS_ACTIVE (chainparams.cpp:283-285)
 and PAT sources compile into the consensus library
-(src/Makefile.am:382-383).
+(src/Makefile.am:384-385).
 
 Precisely what it verifies: a witness v2 spend executes
-`pat::VerifyLogarithmicProof` (src/script/interpreter.cpp:318), which
+`pat::VerifyLogarithmicProof` (src/script/interpreter.cpp:480), which
 verifies the aggregation commitment: it recomputes the Merkle root over
 the batch's signature hashes, public key hashes, and message hashes and
 rejects on mismatch. The underlying ML-DSA-44 signatures remain in witness
 data. Trusted "simple mode" verification was REMOVED from consensus after
 audit (Halborn FIND-006; the security note at
-src/script/interpreter.cpp:239-240); only full mode with witness data is
+src/script/interpreter.cpp:401-402); only full mode with witness data is
 accepted. The Simple Mode still described in
 doc/specifications/pat-specification.md is stale relative to consensus and
 is listed in section 14. Witness v2 outputs are not relay-standard
@@ -234,7 +233,7 @@ assertions into rejections without a re-derived soundness argument.
 
 Companion pinning tests (green, and must stay green) live in
 `src/test/witness_version_allocation_tests.cpp`, including
-`soquobscura_must_stay_dormant_on_every_network` (line 435), which fails
+`soquobscura_must_stay_dormant_on_every_network` (line 528), which fails
 any commit that schedules SoquObscura activation on any network.
 
 ## 9. Test inventory: executed, then counted
@@ -251,19 +250,19 @@ Zero failures is the expected state since 2026-08-27 (section 8: the three
 deliberate tripwires were converted to green characterisation tests when
 the v4 dispatch was made fail-closed). The 1 skipped case is
 `script_PushData`, explicitly disabled in source
-(src/test/script_tests.cpp:195), a legacy ECDSA-era case.
+(src/test/script_tests.cpp:196), a legacy ECDSA-era case.
 
 Prior inventory for the record, executed 2026-08-26 at the pre-FC4 commit
 this document originally described: 721 cases, 717 passed, 3 failed (the
 then-deliberate tripwires), 1 skipped.
 
-Static inventory, counted 2026-11-12 with keyhash_broadcast_tests.cpp,
-sigopcount_tests.cpp and txvalidationcache_tests.cpp added to the build:
-src/Makefile.test.include builds 118 unit-test files plus
-harness files, and 5 wallet test files (11 cases,
-Makefile.test.include:225-229). Seven test files exist on disk but are not
+Static inventory, counted 2026-12-06 at 90c5a545e:
+src/Makefile.test.include builds 128 unit-test files plus
+harness files, and 6 wallet test files (14 cases,
+Makefile.test.include:241-246; every case of wallet_tests.cpp sits inside
+`#if 0`). The built binary lists 1,099 cases. Seven test files exist on disk but are not
 built: five excluded with an explanatory comment ("Legacy ECDSA tests
-disabled for Post-Quantum Transition", Makefile.test.include:214-219), and
+disabled for Post-Quantum Transition", Makefile.test.include:230-235), and
 two excluded with no comment (rpc_tests.cpp, versionbits_tests.cpp). The
 silent two are an open tracked item: they will either be built or their
 exclusion documented.
@@ -293,7 +292,7 @@ incomplete, mostly in its own comments. Inventory of what a scanner will
 find:
 
 1. The in-tree SoquObscura range verifier does not bind the amount. Stated
-   in the code (src/script/interpreter.cpp:484-507, SOQ-I011) together
+   in the code (src/script/interpreter.cpp:577-618, SOQ-I011) together
    with why it is unreachable on every network and the instruction that no
    activation height be scheduled until it is replaced.
 2. `createbatchtransaction` (src/rpc/batch.cpp): the LatticeFold path
