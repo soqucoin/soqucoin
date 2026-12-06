@@ -53,7 +53,10 @@ feature that satisfies its own row and violates one of these is **not** ready.
    `DEPLOYMENT_P2WSH_DILITHIUM` is the version gate itself, and the baseline the
    other two are measured against.
    `witness_version_allocation_tests::v6_swap_deployments_activate_together`
-   enforces the one height on every consensus tier.
+   enforces the one height on every consensus tier, and a node whose three
+   heights differ in any tier refuses to start
+   (`WitnessV6ActivationHeightsAgree`, `init.cpp`). On mainnet the height is
+   block 131,000.
 
    A later activation of either of the two is a loosening measured against the
    intermediate release, and it splits every node running that release. Measured

@@ -95,11 +95,13 @@ Verified against src/chainparams.cpp (mainnet parameters begin at line 185).
 | USDSOQ (witness v5/v7/v10) | USDSOQ | NOT_SCHEDULED | chainparams.cpp:405 |
 | BTCSOQ (witness v8/v9) | BTCSOQ | NOT_SCHEDULED | chainparams.cpp:406 |
 | Covenants CTV/APO/CSFS | CTV, APO, CSFS | NOT_SCHEDULED | chainparams.cpp:407-409 |
-| P2WSH-Dilithium (v6), UTXO cost, keyhash, v6 control flow | four deployments | NOT_SCHEDULED | chainparams.cpp:410-413 |
+| P2WSH-Dilithium (v6), keyhash, v6 control flow | P2WSH_DILITHIUM, DILITHIUM_KEYHASH, V6_CONTROLFLOW | height 131,000 on mainnet, one height for the three | chainparams.cpp:410, 412, 413 |
+| UTXO cost | UTXO_COST | NOT_SCHEDULED | chainparams.cpp:411 |
 
-The policy is stated in the code at chainparams.cpp:396-403: all advanced
-deployments ship dormant, and a coordinated release sets a real height for
-each only as its Halborn Phase 2 audit scope clears. Covenant activation is
+The policy is stated in the code at chainparams.cpp:396-403: the three
+deployments of witness version 6 activate together at block 131,000, and
+every other advanced deployment holds no height until a coordinated release
+sets one as its Halborn Phase 2 audit scope clears. Covenant activation is
 explicitly gated on Phase 2 sign-off covering SOQ-COV-001 through
 SOQ-COV-012 (chainparams.cpp:335-353).
 

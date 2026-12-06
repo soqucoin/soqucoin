@@ -584,9 +584,10 @@ BOOST_AUTO_TEST_CASE(the_first_byte_is_held_by_consensus_and_the_bytes_after_it_
     mempool.clear();
 }
 
-// The rule follows the v6 deployment. With it not scheduled, as on mainnet,
-// relay refuses the spend as built and every other form for one reason, as
-// spends of an output of a dormant version, and a block holds no v6 rule.
+// The rule follows the v6 deployment. With it not active, as on mainnet below
+// block 131,000, relay refuses the spend as built and every other form for one
+// reason, as spends of an output of a dormant version, and a block holds no v6
+// rule.
 BOOST_AUTO_TEST_CASE(no_trailer_rule_applies_while_the_v6_deployment_is_not_active)
 {
     BOOST_REQUIRE_MESSAGE(fRequireStandard,

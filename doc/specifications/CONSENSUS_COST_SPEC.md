@@ -82,8 +82,9 @@ NIST-standardized quantum resistance and is considered acceptable by the cryptog
 ### Feature Activation Architecture
 
 Soqucoin activates features by **flag-day height** (since v1.5.0). Genesis features are
-`ALWAYS_ACTIVE`; post-launch features carry an `nActivationHeight`: `NOT_SCHEDULED`
-(dormant) on mainnet pending audit, height 0 (active) on stagenet/testnet/regtest.
+`ALWAYS_ACTIVE`; post-launch features carry an `nActivationHeight`: on mainnet a block
+height once scheduled (131,000 for the three deployments of witness v6) and `NOT_SCHEDULED`
+(dormant) pending audit until then; height 0 (active) on stagenet/testnet/regtest.
 There is no BIP9 miner-signaling activation.
 
 | Feature | Bit | Witness Version | Mainnet Status | Stagenet Status |
@@ -97,10 +98,10 @@ There is no BIP9 miner-signaling activation.
 | **CTV** (`OP_CHECKTEMPLATEVERIFY`) | 7 | v11 (`OP_11`) | Dormant (NOT_SCHEDULED) | Active (height 0) |
 | **APO** (`SIGHASH_ANYPREVOUT`) | 8 | one of the three that start v11 (`OP_11`); no witness version takes an anyprevout hash type, outside two stagenet blocks named by hash | Dormant (NOT_SCHEDULED) | Active (height 0) |
 | **CSFS** (`OP_CHECKSIGFROMSTACK`) | 9 | v11 (`OP_11`) | Dormant (NOT_SCHEDULED) | Active (height 0) |
-| **P2WSH-Dilithium / L2SOQ** | 10 | v6 (`OP_6`) | Dormant (NOT_SCHEDULED) | Active (height 0) |
+| **P2WSH-Dilithium / L2SOQ** | 10 | v6 (`OP_6`) | Active from height 131,000 | Active (height 0) |
 | **UTXO Cost** | 11 | — | Dormant (NOT_SCHEDULED) | Active (height 0) |
-| **Dilithium Keyhash** (`OP_CHECKDILITHIUMKEYHASH`) | 12 | — | Dormant (NOT_SCHEDULED) | Active (height 0) |
-| **V6 Control Flow** | 13 | — | Dormant (NOT_SCHEDULED) | Active (height 0) |
+| **Dilithium Keyhash** (`OP_CHECKDILITHIUMKEYHASH`) | 12 | none; runs in v6 (`OP_6`) | Active from height 131,000 | Active (height 0) |
+| **V6 Control Flow** | 13 | none; runs in v6 (`OP_6`) | Active from height 131,000 | Active (height 0) |
 
 > [!NOTE]
 > **Witness version routing** in `VerifyScript()`: v0/v1 = Dilithium, v2 = PAT, v3 = LatticeFold
@@ -566,7 +567,7 @@ Witness v2 → PAT: OP_CHECKPATAGG via EvalScript()
 Witness v3 → LatticeFold: OP_CHECKFOLDPROOF via EvalScript()        [retired, never activates]
 Witness v4 → SoquObscura: OP_SOQUOBSCURA_RANGEPROOF via EvalScript() [NOT_SCHEDULED]
 Witness v5 → USDSOQ authority: OP_USDSOQ_* via EvalScript()          [NOT_SCHEDULED on mainnet]
-Witness v6 → P2WSH-Dilithium script hash                             [NOT_SCHEDULED on mainnet]
+Witness v6 → P2WSH-Dilithium script hash                             [mainnet from height 131,000]
 Witness v7 → USDSOQ holding                                          [NOT_SCHEDULED on mainnet]
 Witness v8/v9 → BTCSOQ holding / authority marker                    [NOT_SCHEDULED on mainnet]
 Witness v10 → Confidential USDSOQ (requires USDSOQ + SOQUOBSCURA)    [NOT_SCHEDULED]
