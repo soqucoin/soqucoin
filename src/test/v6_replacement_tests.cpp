@@ -160,8 +160,9 @@ struct ReplacementSetup : public DilithiumChainSetup {
     ~ReplacementSetup() { mempool.clear(); }
 
     //! F: coinbase[0] to `contracts` outputs of the contract and then `plain`
-    //! witness v1 outputs of the fixture's key, mined.
-    void Fund(unsigned int contracts, unsigned int plain = 0)
+    //! witness v1 outputs of the fixture's key. F is mined, or with `mined`
+    //! false it waits in the mempool.
+    void Fund(unsigned int contracts, unsigned int plain = 0, bool mined = true)
     {
         BOOST_REQUIRE_MESSAGE(fRequireStandard,
             "unit tests must run with fRequireStandard set, as mainnet and stagenet do");
@@ -177,9 +178,13 @@ struct ReplacementSetup : public DilithiumChainSetup {
         for (unsigned int i = 0; i < plain; ++i)
             F.vout.push_back(CTxOut(each, coinbaseSpk));
         SignInput(F, 0, coinbaseSpk, cbValue);
+        BOOST_REQUIRE(chainActive.Height() > REFUND_HEIGHT);
+        if (!mined) {
+            Waits(F);
+            return;
+        }
         const CBlock bF = CreateAndProcessBlock(std::vector<CMutableTransaction>(1, F), coinbaseSpk);
         BOOST_REQUIRE_MESSAGE(chainActive.Tip()->GetBlockHash() == bF.GetHash(), "the funding block must connect");
-        BOOST_REQUIRE(chainActive.Height() > REFUND_HEIGHT);
     }
 
     //! The index in F of plain output j.
@@ -432,14 +437,24 @@ BOOST_AUTO_TEST_CASE(a_claim_pays_for_the_descendants_of_the_refund_it_replaces)
 }
 
 // The rule is for a v6 output. A spend of a witness v1 output that sets a
-// lock time and does not signal keeps its opt-out.
+// lock time and does not signal keeps its opt-out, and so does a spend of
+// two such outputs against a transaction that contests both.
 BOOST_AUTO_TEST_CASE(a_spend_of_no_v6_output_keeps_its_opt_out)
 {
-    Fund(1, 1);
+    Fund(1, 2);
     const CMutableTransaction plain = Spend(REFUND, {Plain(0)}, LOW, NO_SIGNAL, REFUND_HEIGHT);
     Waits(plain);
     CheckRefusedAsConflict(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, REFUND_HEIGHT), plain,
         "a second spend of a witness v1 output that pays more");
+    mempool.clear();
+
+    const CMutableTransaction two = Spend(REFUND, {Plain(0), Plain(1)}, LOW, NO_SIGNAL, REFUND_HEIGHT);
+    Waits(two);
+    const std::vector<unsigned int> orders[] = {{Plain(0), Plain(1)}, {Plain(1), Plain(0)}};
+    for (const std::vector<unsigned int>& order : orders) {
+        CheckRefusedAsConflict(Spend(REFUND, order, HIGH, NO_SIGNAL, 0), two,
+            "a spend of both witness v1 outputs of a waiting transaction");
+    }
 }
 
 // A waiting refund with an input of another kind beside the contract's. The
@@ -509,6 +524,30 @@ BOOST_AUTO_TEST_CASE(one_claim_replaces_the_refunds_of_two_contract_outputs)
     CheckReplaces(claim, refund0, "a claim of two contract outputs");
     BOOST_CHECK(!Pending(refund1));
     BOOST_CHECK_EQUAL(mempool.size(), 1u);
+}
+
+// The contract output need not be in a block. With the funding transaction
+// in the mempool, the output contested is read from it: the claim replaces
+// the refund, the funding transaction stays, and a block holds both.
+BOOST_AUTO_TEST_CASE(a_claim_replaces_a_refund_of_an_output_that_waits_in_the_mempool)
+{
+    Fund(1, 0, false);
+    BOOST_REQUIRE(Pending(F) && !Unspent(0));
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+
+    const CMutableTransaction claim = Claim(0, HIGH);
+    CheckReplaces(claim, refund, "a claim that pays more than a refund of an unconfirmed contract output");
+    BOOST_CHECK(Pending(F));
+    BOOST_CHECK_EQUAL(mempool.size(), 2u);
+
+    // A claim with no lock time keeps its place there too.
+    CheckRefusedAsConflict(Refund(0, 4 * HIGH), claim, "a refund that pays more than a waiting claim of an unconfirmed output");
+
+    const CBlock block = CreateAndProcessBlock({F, claim}, coinbaseSpk);
+    BOOST_CHECK_MESSAGE(chainActive.Tip()->GetBlockHash() == block.GetHash(), "the block with the funding transaction and the claim must connect");
+    BOOST_CHECK(!Unspent(0));
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
 }
 
 // The rule follows the v6 deployment. A refund taken while v6 was active

@@ -888,25 +888,35 @@ static bool CoinsViewIsAtTip()
 
 /**
  * True when the output `prevout` names is a witness v6 program of 32 bytes.
- * The output is read as AcceptToMemoryPoolWorker reads the inputs of a
- * transaction: from the mempool, then from the chain state. An output that is
- * missing or spent is no v6 output. A transaction the chain state had to load
- * is entered in vHashTxnToUncache first, so that a refusal of the transaction
- * being judged takes it out of the coins cache again.
+ * The output is read where AcceptToMemoryPoolWorker reads the inputs of a
+ * transaction (CCoinsViewMemPool): in the mempool transaction of that id, and
+ * with none in the chain state. It is read in place, with no copy of the
+ * outputs beside it. An output that is missing or spent is no v6 output. A
+ * transaction the chain state had to load is entered in vHashTxnToUncache
+ * first, so that a refusal of the transaction being judged takes it out of
+ * the coins cache again.
  */
 static bool IsWitnessV6Output(const COutPoint& prevout, const CTxMemPool& pool, std::vector<uint256>& vHashTxnToUncache)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(pool.cs);
-    if (!pcoinsTip->HaveCoinsInCache(prevout.hash))
-        vHashTxnToUncache.push_back(prevout.hash);
-    CCoinsViewMemPool viewMemPool(pcoinsTip, pool);
-    CCoins coins;
-    if (!viewMemPool.GetCoins(prevout.hash, coins) || !coins.IsAvailable(prevout.n))
+    const CScript* scriptPubKey = nullptr;
+    const CTransactionRef ptxInPool = pool.get(prevout.hash);
+    if (ptxInPool) {
+        if (prevout.n < ptxInPool->vout.size())
+            scriptPubKey = &ptxInPool->vout[prevout.n].scriptPubKey;
+    } else {
+        if (!pcoinsTip->HaveCoinsInCache(prevout.hash))
+            vHashTxnToUncache.push_back(prevout.hash);
+        const CCoins* coins = pcoinsTip->AccessCoins(prevout.hash);
+        if (coins && coins->IsAvailable(prevout.n))
+            scriptPubKey = &coins->vout[prevout.n].scriptPubKey;
+    }
+    if (!scriptPubKey)
         return false;
     int witnessVersion = 0;
     std::vector<unsigned char> witnessProgram;
-    return coins.vout[prevout.n].scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+    return scriptPubKey->IsWitnessProgram(witnessVersion, witnessProgram) &&
            witnessVersion == 6 && witnessProgram.size() == 32;
 }
 
@@ -974,8 +984,12 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     // first-seen mempool behavior should be checking all
                     // unconfirmed ancestors anyway; doing otherwise is hopelessly
                     // insecure.
+                    //
+                    // A conflict in setOptedOut was found to opt out at an
+                    // earlier contested output, and its inputs are not read
+                    // again.
                     bool fReplacementOptOut = true;
-                    if (fEnableReplacement) {
+                    if (fEnableReplacement && !setOptedOut.count(ptxConflicting->GetHash())) {
                         BOOST_FOREACH (const CTxIn& _txin, ptxConflicting->vin) {
                             if (_txin.nSequence < std::numeric_limits<unsigned int>::max() - 1) {
                                 fReplacementOptOut = false;
