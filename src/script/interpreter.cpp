@@ -1065,7 +1065,7 @@ bool EvalScript(vector<vector<unsigned char> >& stack, const CScript& script, un
                             // each opcode must consume all its operands so the
                             // clean-stack rule (exactly one truthy element = OP_1)
                             // is satisfied. Leaving the keyhash would break chaining
-                            // because v6 has no OP_DROP to clean up residuals.
+                            // because v6 without V6_CONTROLFLOW has no OP_DROP for residuals.
                             popstack(stack); // keyhash
                             popstack(stack); // pubkey
                             popstack(stack); // sig
@@ -1152,7 +1152,7 @@ bool EvalScript(vector<vector<unsigned char> >& stack, const CScript& script, un
                         // On Soqucoin, the DoS risk is eliminated by:
                         //   - CScriptNum bounds on number operands (eight bytes for
                         //     OP_MUL, OP_DIV and OP_MOD, four elsewhere)
-                        //   - 520-byte MAX_SCRIPT_ELEMENT_SIZE for all stack elements
+                        //   - 520-byte MAX_SCRIPT_ELEMENT_SIZE on pushes (a v6 witness item may be 2,421)
                         //   - Explicit div-by-zero and bounds guards below
                         //
                         // Implementation follows BCH's modernized approach:
@@ -1802,7 +1802,7 @@ uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsig
             // 1. nVersion
             // 2. hashPrevouts = 0 (ANYPREVOUT: don't commit to prevout)
             // 3. hashSequence = 0 (ANYPREVOUT: don't commit to sequences)
-            // 4. outpoint = 0 (ANYPREVOUT: don't commit to specific UTXO)
+            // 4. outpoint = null: zero hash, index 0xffffffff (no specific UTXO)
             // 5. scriptCode (ANYPREVOUT: include, ANYPREVOUTANYSCRIPT: empty)
             // 6. amount
             // 7. nSequence = 0 (ANYPREVOUT: don't commit to sequence)
@@ -1814,7 +1814,7 @@ uint256 SignatureHash(const CScript& scriptCode, const CTransaction& txTo, unsig
             ss << hashPrevouts;  // always zero for APO
             ss << hashSequence;  // always zero for APO
 
-            // APO: outpoint is zeroed (don't commit to specific UTXO)
+            // APO: the null outpoint, zero hash and index 0xffffffff (no specific UTXO)
             COutPoint emptyOutpoint;
             ss << emptyOutpoint;
 

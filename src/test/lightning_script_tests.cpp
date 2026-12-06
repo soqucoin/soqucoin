@@ -101,9 +101,9 @@ BOOST_AUTO_TEST_CASE(htlc_hashlock_success)
     BOOST_CHECK_MESSAGE(H != wrongH, "wrong preimage produces different hash — hashlock rejects");
 
     // Verify the full script works in EvalScript for the positive case.
-    // NOTE: OP_SHA256 + OP_EQUALVERIFY are standard Bitcoin opcodes not
-    // individually handled in Soqucoin's EvalScript (which only processes
-    // custom covenant/PQ opcodes). The hashlock security guarantee comes
+    // NOTE: EvalScript executes OP_SHA256 and OP_EQUALVERIFY only under
+    // SCRIPT_VERIFY_V6_CONTROLFLOW (or in witness v11); this case passes
+    // no flag, so here they do nothing. The hashlock security guarantee comes
     // from SHA256 preimage resistance, tested directly above.
     CScript script;
     script << OP_SHA256 << H << OP_EQUALVERIFY << OP_TRUE;
@@ -111,8 +111,8 @@ BOOST_AUTO_TEST_CASE(htlc_hashlock_success)
     MutableTransactionSignatureChecker checker(&tx, 0, 0);
     ScriptError serror = SCRIPT_ERR_OK;
     std::vector<std::vector<unsigned char>> okStack; okStack.push_back(P);
-    // This passes because EvalScript treats unhandled opcodes as NOPs,
-    // leaving the preimage and OP_TRUE result on the stack.
+    // This passes because, with no flag, both opcodes do nothing, leaving
+    // the preimage, H and the OP_TRUE result on the stack.
     BOOST_CHECK_MESSAGE(EvalScript(okStack, script, SCRIPT_VERIFY_NONE, checker, SIGVERSION_BASE, &serror),
                         "hashlock script executes without error in EvalScript");
 }
@@ -132,9 +132,9 @@ BOOST_AUTO_TEST_CASE(htlc_timeout_cltv_absolute)
                         "abs CLTV satisfied when nLockTime >= cltv_expiry");
 
     // Negative: nLockTime < cltv → CLTV must reject.
-    // NOTE: OP_CHECKLOCKTIMEVERIFY is handled as a NOP-upgrade opcode in
-    // Soqucoin's EvalScript. The actual locktime enforcement happens in
-    // VerifyScript/ConnectBlock via CheckLockTime on the checker.
+    // NOTE: EvalScript enforces OP_CHECKLOCKTIMEVERIFY (CheckLockTime on the
+    // checker) only under SCRIPT_VERIFY_V6_CONTROLFLOW or in witness v11; under
+    // the flag of this case it does nothing, so the negative is checked here.
     // Test the semantic invariant directly: txBad.nLockTime < cltv.
     CMutableTransaction txBad = MakeSpendTx(0xfffffffe, 400, 2);
     BOOST_CHECK_MESSAGE(txBad.nLockTime < (uint32_t)cltv,
@@ -1910,13 +1910,13 @@ BOOST_AUTO_TEST_CASE(eltoo_v6_supersession_scripts_are_refused)
 // ============================================================================
 //
 // Spec: design-log/DL-V6-CONTROLFLOW-RESTORE.md. These LOCK the target B1 script
-// forms (assert the opcode skeleton — green today) and encode the behavioural
-// target (PENDING-guarded; auto-activate when SCRIPT_VERIFY_V6_CONTROLFLOW ships).
+// forms (assert the opcode skeleton) and assert the behaviour under
+// SCRIPT_VERIFY_V6_CONTROLFLOW, which the interpreter executes.
 //
 // The guard probe: a script <1> OP_DROP OP_1 leaves a 1-element stack iff real
-// OP_DROP executes. Today OP_DROP is a no-op (residue → 2 elements), so the
-// behavioural blocks below are skipped with a PENDING message and CI stays green.
-// When step 2 restores the opcodes, the probe passes and the assertions enforce.
+// OP_DROP executes. Under kV6ControlFlow it does, so the behavioural blocks
+// below run. Their PENDING branches are not taken; they remain as a guard
+// that would skip the assertions if the flag stopped executing the opcodes.
 
 static const unsigned int kV6ControlFlow = SCRIPT_VERIFY_V6_CONTROLFLOW; // DL-V6-CONTROLFLOW-RESTORE
 
@@ -1989,7 +1989,7 @@ BOOST_AUTO_TEST_CASE(eltoo_v6_ratchet_signed_anyprevout_is_refused)
         BOOST_TEST_MESSAGE("eltoo_update_script_form_hex=" << hex(ws.data(), ws.size()));
     }
 
-    // ---- BEHAVIOURAL TARGET (PENDING until DL-V6-CONTROLFLOW-RESTORE ships) ----
+    // ---- BEHAVIOURAL TARGET (runs: the probe passes under kV6ControlFlow) ----
     if (!V6ControlFlowActive()) {
         BOOST_TEST_MESSAGE("PENDING DL-V6-CONTROLFLOW-RESTORE: ratchet behaviour asserted once "
                            "v6 control-flow opcodes execute (step 2).");

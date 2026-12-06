@@ -639,8 +639,9 @@ BOOST_AUTO_TEST_CASE(retired_v3_is_still_soft_fork_safe_not_burned)
 // deliberately omitted. Find each handler by its opcode in EvalScript.)
 //
 //   OP_CDKH            set: pops 3.             clear: NOP7.
-//   V6_CONTROLFLOW     set: OP_IF/OP_DROP/OP_SIZE/OP_EQUAL/OP_SHA256/OP_CLTV/
-//                      OP_CSV execute. clear: each does nothing.
+//   V6_CONTROLFLOW     set: OP_IF/OP_NOTIF/OP_ELSE/OP_ENDIF/OP_DROP/OP_SIZE/
+//                      OP_EQUAL/OP_EQUALVERIFY/OP_SHA256/OP_CLTV/OP_CSV
+//                      execute. clear: each does nothing.
 //
 //   For <khB> OP_CDKH <khA> OP_CDKH OP_1 satisfied by [sigA, pkA, sigB, pkB]:
 //   with CDKH clear nothing is popped, seven items remain, and the clean-stack

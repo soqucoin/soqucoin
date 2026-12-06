@@ -7515,7 +7515,7 @@ bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationState& sta
     // Finality horizon (anti-deep-reorg). A small merge-mined chain cannot
     // out-hash a rental 51% attack (Analysis [A], 2026-06-22) — renting a
     // majority of SOQ's scrypt hashrate is ~free because the same hashrate
-    // earns LTC+DOGE. So we refuse to reorganize more than nMaxReorgDepth blocks
+    // earns LTC+DOGE. So we refuse to reorganize nMaxReorgDepth or more blocks
     // deep: a block building on a branch that forks below the horizon can never
     // join the active chain, making sufficiently buried history final
     // regardless of attacker hashrate. Skipped during initial sync, when the

@@ -153,7 +153,7 @@ enum {
     // SOQ-AUD2-009: P2WSH-Dilithium (witness v6) — script execution
     // When set, witness v6 programs (OP_6 <32-byte hash>) execute the witnessScript
     // via EvalScript, under the opcode set of IsWitnessV6ScriptOpcode (interpreter.cpp).
-    // BIP9-gated: ALWAYS_ACTIVE on stagenet/regtest, nStartTime=0 on mainnet.
+    // Height-gated: active from height 0 on testnet, stagenet and regtest; NOT_SCHEDULED on mainnet.
     SCRIPT_VERIFY_P2WSH_DILITHIUM = (1U << 24),
 
     // SOQ-COV-013: OP_CHECKDILITHIUMKEYHASH — key-committed Dilithium sig verify.

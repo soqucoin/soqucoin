@@ -246,8 +246,8 @@ public:
         consensus.nPowTargetSpacing = 60;                                                                    // 1 minute
         consensus.fDigishieldDifficultyCalculation = false;
         consensus.nCoinbaseMaturity = 30;
-        // Finality horizon (Analysis [A], 2026-06-22): refuse reorgs deeper than
-        // this. 288 blocks ~= 4.8h at 1-min spacing, >>any natural reorg depth.
+        // Finality horizon (Analysis [A], 2026-06-22): refuse reorgs this deep or
+        // deeper. 288 blocks ~= 4.8h at 1-min spacing, >>any natural reorg depth.
         // TEAM-TUNABLE policy value (smaller = faster finality + smaller
         // double-spend window; must stay well above the deepest natural reorg).
         // Propagates into digishieldConsensus via the copy below.
@@ -332,7 +332,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_BTCSOQ].nStartTime = 0;  // Not started
         consensus.vDeployments[Consensus::DEPLOYMENT_BTCSOQ].nTimeout = 0;    // Never activates
 
-        // SOQ-COV-012 [DOC]: Covenant opcode BIP9 activation — MAINNET
+        // SOQ-COV-012 [DOC]: Covenant opcode activation — MAINNET
         // ============================================================
         // CTV (BIP 119), APO (BIP 118), and CSFS (BIP 348) are NOT YET
         // activated on mainnet. Activation is gated on Halborn Phase 2
@@ -340,8 +340,8 @@ public:
         //
         // Activation procedure:
         //   1. Halborn Phase 2 audit completes and signs off on covenant fixes
-        //   2. nStartTime is set to the UNIX timestamp of a future signaling window
-        //   3. nTimeout is set to nStartTime + 1 year (standard BIP9 window)
+        //   2. A coordinated release sets nActivationHeight (below) to a real height
+        //   3. nStartTime/nTimeout are not consulted for these deployments
         //   4. STANDARD_SCRIPT_VERIFY_FLAGS in policy.h is updated to include the
         //      relevant SCRIPT_VERIFY_* flags so mempool enforces covenant policy
         //
@@ -365,7 +365,7 @@ public:
 
         // SOQ-AUD2-009: P2WSH-Dilithium (witness v6) — NOT ACTIVE on mainnet
         // Enables script execution under witness version 6.
-        // BIP9 activation post-audit: set nStartTime to future timestamp, miners signal bit 10.
+        // Activates at nActivationHeight below (flag day), not by BIP9 signalling of bit 10.
         // See DL-P2WSH-DILITHIUM.md for full design.
         consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].bit = 10;
         consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
@@ -373,7 +373,7 @@ public:
 
         // SOQ-ARCH-003: UTXO Cost — NOT ACTIVE on mainnet (pending Phase 2 audit)
         // Cardano-style utxoCostPerByte: min output value = UTXO_COST_PER_BYTE × output_size.
-        // BIP9 activation post-Phase 2 audit: set nStartTime, miners signal bit 11.
+        // Activates at nActivationHeight below (flag day), not by BIP9 signalling of bit 11.
         // See DL-SOQ-FEE-ARCHITECTURE-V3.md.
         consensus.vDeployments[Consensus::DEPLOYMENT_UTXO_COST].bit = 11;
         consensus.vDeployments[Consensus::DEPLOYMENT_UTXO_COST].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
@@ -382,13 +382,13 @@ public:
         // OP_CHECKDILITHIUMKEYHASH — NOT ACTIVE on mainnet (pending Phase 2 audit)
         // Key-committed Dilithium signature verification for 2-of-2 multisig.
         // Enables scripts with Dilithium pubkeys > MAX_SCRIPT_ELEMENT_SIZE.
-        // BIP9 activation post-audit: set nStartTime, miners signal bit 12.
+        // Activates at nActivationHeight below (flag day), not by BIP9 signalling of bit 12.
         consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].bit = 12;
         consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
         consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nTimeout = 0;    // Not yet scheduled
 
-        // DL-V6-CONTROLFLOW-RESTORE: restore branch/timelock/hashlock opcodes in v6 EvalScript.
-        // BIP9 activation post-audit: set nStartTime, miners signal bit 13.
+        // DL-V6-CONTROLFLOW-RESTORE: restore the eleven branch, drop, size, timelock, hashlock and
+        // equality opcodes in v6 EvalScript (interpreter.h). Activates at nActivationHeight below.
         consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].bit = 13;
         consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
         consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nTimeout = 0;    // Not yet scheduled
@@ -400,7 +400,7 @@ public:
         // coordinated release sets a real height for each as its Halborn Phase 2
         // scope clears. The nStartTime/nTimeout above are retained but NOT consulted
         // for these deployments. (CHECKPATAGG stays always-active on BIP9; LATTICEFOLD is
-        // BIP9-inactive above; CSV/SegWit stay on the historical BIP9 windows.)
+        // BIP9-inactive above; CSV/SegWit are ALWAYS_ACTIVE on BIP9, also above.)
         consensus.vDeployments[Consensus::DEPLOYMENT_SOQUOBSCURA].nActivationHeight        = Consensus::BIP9Deployment::NOT_SCHEDULED;
         consensus.vDeployments[Consensus::DEPLOYMENT_USDSOQ].nActivationHeight           = Consensus::BIP9Deployment::NOT_SCHEDULED;
         consensus.vDeployments[Consensus::DEPLOYMENT_BTCSOQ].nActivationHeight           = Consensus::BIP9Deployment::NOT_SCHEDULED;
@@ -876,7 +876,7 @@ public:
         // (equivalent to the ALWAYS_ACTIVE test behavior above). See CMainParams.
         //
         // ⛔ SOQUOBSCURA IS WITHDRAWN, AND THIS LINE IS THE ONE THAT MATTERS.
-        // DeploymentActiveAtHeight() (consensus/params.h:206-210) reads ONLY
+        // DeploymentActiveAtHeight() (consensus/params.h:287-291) reads ONLY
         // nActivationHeight; when it is set, nStartTime/nTimeout are NOT consulted.
         // Setting nStartTime=0/nTimeout=0 above and leaving this at 0 would be a NO-OP
         // — the deployment would stay active from genesis. NOT_SCHEDULED is what
@@ -1127,7 +1127,7 @@ public:
         // (equivalent to the ALWAYS_ACTIVE test behavior above). See CMainParams.
         //
         // ⛔ SOQUOBSCURA IS WITHDRAWN, AND THIS LINE IS THE ONE THAT MATTERS.
-        // DeploymentActiveAtHeight() (consensus/params.h:206-210) reads ONLY
+        // DeploymentActiveAtHeight() (consensus/params.h:287-291) reads ONLY
         // nActivationHeight; when it is set, nStartTime/nTimeout are NOT consulted.
         // Setting nStartTime=0/nTimeout=0 above and leaving this at 0 would be a NO-OP
         // — the deployment would stay active from genesis. NOT_SCHEDULED is what
@@ -1496,7 +1496,7 @@ public:
         // historical blocks validate identically). See CMainParams.
         //
         // ⛔ SOQUOBSCURA IS WITHDRAWN, AND THIS LINE IS THE ONE THAT MATTERS.
-        // DeploymentActiveAtHeight() (consensus/params.h:206-210) reads ONLY
+        // DeploymentActiveAtHeight() (consensus/params.h:287-291) reads ONLY
         // nActivationHeight; when it is set, nStartTime/nTimeout are NOT consulted.
         // Setting nStartTime=0/nTimeout=0 above and leaving this at 0 would be a NO-OP
         // — the deployment would stay active from genesis. NOT_SCHEDULED is what
