@@ -406,7 +406,7 @@ PAT (Proof Aggregation Tree) demonstrates the economic benefit:
 | **MAX_STANDARD_TX_WEIGHT** | 800,000 | ~200 KB effective; bumped from 400K (SOQ-ARCH-003, May 2026) to support 200-input Dilithium consolidation TXs |
 | **MAX_STANDARD_TX_SIGOPS_COST** | 16,000 | 20% of block budget |
 | **MAX_SCRIPT_SIZE** | 10,000 bytes | Script bytecode limit |
-| **MAX_SCRIPT_ELEMENT_SIZE** | 520 bytes | Stack element limit |
+| **MAX_SCRIPT_ELEMENT_SIZE** | 520 bytes | Limit on a script push; a witness v6 satisfaction item may be 2,421 bytes (`MAX_V6_SATISFACTION_ITEM_SIZE`) |
 | **MAX_P2SH_SIGOPS** | 15 | P2SH script sigops |
 
 ### Post-Quantum Witness Considerations (Novel)

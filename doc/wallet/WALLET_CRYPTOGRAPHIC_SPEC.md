@@ -144,7 +144,7 @@ to the program type.
 | Expanded form | 3,872 bytes, secret key ‖ public key | loaded as is, and the trailing public key must match (`base58.cpp:304-319`) |
 
 The version byte is 158 on mainnet, 241 on testnet, 239 on regtest and 253 on stagenet
-(`chainparams.cpp:650,951,1201,1660`; checked at `base58.cpp:331`), so testnet and regtest, which share an
+(`chainparams.cpp:666,975,1226,1708`; checked at `base58.cpp:331`), so testnet and regtest, which share an
 address prefix (section 3.2), differ here. Any other payload is refused (`base58.cpp:322`): a classical 32-byte
 WIF fails on length, and a classical 33-byte WIF has the seed form's length but fails the `0x02` marker
 (`base58.cpp:301`). `dumpprivkey` and `dumpwallet` print the expanded form (`rpcdump.cpp:624,706`);
@@ -176,7 +176,7 @@ implementer that produces outputs uses version 1 only.
 ### 3.2 Encoding
 
 Bech32m (BIP 350). The human-readable part is the chain's `bech32HRP`: `sq` on mainnet, testnet and regtest
-(`chainparams.cpp:195,715,986`), `ssq` on stagenet (`chainparams.cpp:1299`). The data part is the witness version
+(`chainparams.cpp:195,738,1010`), `ssq` on stagenet (`chainparams.cpp:1333`). The data part is the witness version
 as one 5-bit value, `1`, followed by the 8-to-5 conversion of the 32-byte program (`EncodeDestination`,
 `utiladdress.cpp:87-95`, through `EncodeWitnessProgram`, `utiladdress.cpp:54-63`). The
 version value `1` is the character `p`, 32 bytes convert to 52 values and the checksum is six characters, so a
