@@ -46,6 +46,7 @@ namespace {
 enum Posture {
     ACTIVE_FROM_GENESIS,  //!< live at height 0 (BIP9 ALWAYS_ACTIVE, or height 0)
     DORMANT_WITHDRAWN,    //!< height-gated and NOT_SCHEDULED — cannot activate
+    SCHEDULED,            //!< height-gated with a height above 0: inactive below it, active from it
     DORMANT_BIP9_NEVER,   //!< BIP9 with nStartTime=0/nTimeout=0 — terminal FAILED
     EXPIRED_BIP9,         //!< BIP9 whose window closed in the past (TESTDUMMY)
 };
@@ -55,6 +56,7 @@ const char* PostureName(Posture p)
     switch (p) {
     case ACTIVE_FROM_GENESIS: return "ACTIVE";
     case DORMANT_WITHDRAWN:   return "DORMANT(withdrawn)";
+    case SCHEDULED:           return "SCHEDULED";
     case DORMANT_BIP9_NEVER:  return "DORMANT(bip9-never)";
     case EXPIRED_BIP9:        return "EXPIRED";
     }
@@ -70,7 +72,7 @@ Posture ActualPosture(const Consensus::Params& c, Consensus::DeploymentPos pos)
         // Height-gated (p96 / Option D). nStartTime and nTimeout are NOT read.
         if (d.nActivationHeight == Consensus::BIP9Deployment::NOT_SCHEDULED) return DORMANT_WITHDRAWN;
         if (d.nActivationHeight == 0) return ACTIVE_FROM_GENESIS;
-        return DORMANT_WITHDRAWN;  // a real future height is still "not live now"
+        return SCHEDULED;
     }
     // BIP9 state machine.
     if (d.nStartTime == Consensus::BIP9Deployment::ALWAYS_ACTIVE) return ACTIVE_FROM_GENESIS;
@@ -105,12 +107,17 @@ const std::vector<Row> MAINNET_TABLE = {
     { Consensus::DEPLOYMENT_CTV,               "CTV",               DORMANT_WITHDRAWN,   11 },
     { Consensus::DEPLOYMENT_APO,               "APO",               DORMANT_WITHDRAWN,   11 },
     { Consensus::DEPLOYMENT_CSFS,              "CSFS",              DORMANT_WITHDRAWN,   11 },
-    { Consensus::DEPLOYMENT_P2WSH_DILITHIUM,   "P2WSH_DILITHIUM",   DORMANT_WITHDRAWN,    6 },
+    // The three deployments of witness v6, scheduled at one height
+    // (MAINNET_SCHEDULED_HEIGHT below).
+    { Consensus::DEPLOYMENT_P2WSH_DILITHIUM,   "P2WSH_DILITHIUM",   SCHEDULED,            6 },
     { Consensus::DEPLOYMENT_UTXO_COST,         "UTXO_COST",         DORMANT_WITHDRAWN,   -1 },
-    { Consensus::DEPLOYMENT_DILITHIUM_KEYHASH, "DILITHIUM_KEYHASH", DORMANT_WITHDRAWN,   -1 },
-    { Consensus::DEPLOYMENT_V6_CONTROLFLOW,    "V6_CONTROLFLOW",    DORMANT_WITHDRAWN,   -1 },
+    { Consensus::DEPLOYMENT_DILITHIUM_KEYHASH, "DILITHIUM_KEYHASH", SCHEDULED,           -1 },
+    { Consensus::DEPLOYMENT_V6_CONTROLFLOW,    "V6_CONTROLFLOW",    SCHEDULED,           -1 },
     { Consensus::DEPLOYMENT_BTCSOQ,            "BTCSOQ",            DORMANT_WITHDRAWN,    8 },
 };
+
+//! The declared height of every SCHEDULED row: block 131,000.
+const int MAINNET_SCHEDULED_HEIGHT = 131000;
 
 } // namespace
 
@@ -195,6 +202,41 @@ BOOST_AUTO_TEST_CASE(withdrawn_deployments_are_inactive_at_every_height)
 }
 
 // ---------------------------------------------------------------------------
+// A scheduled deployment holds the declared height in every tier: inactive at
+// every height below it and active from it. A row moved to SCHEDULED, or a
+// height moved, without the declaration here fails.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(scheduled_deployments_begin_at_the_declared_height)
+{
+    SelectParams(CBaseChainParams::MAIN);
+    const int below[] = {0, 1, 1000, 100000, MAINNET_SCHEDULED_HEIGHT - 1};
+    const int from[] = {MAINNET_SCHEDULED_HEIGHT, MAINNET_SCHEDULED_HEIGHT + 1, 10000000, std::numeric_limits<int>::max()};
+
+    size_t scheduled = 0;
+    for (const Row& r : MAINNET_TABLE) {
+        if (r.main != SCHEDULED) continue;
+        scheduled++;
+        for (const Consensus::Params* tier : Params().ConsensusTiers()) {
+            BOOST_CHECK_MESSAGE(tier->vDeployments[r.pos].nActivationHeight == MAINNET_SCHEDULED_HEIGHT,
+                std::string(r.name) + " holds height " +
+                std::to_string(tier->vDeployments[r.pos].nActivationHeight) + " in the tier from height " +
+                std::to_string(tier->nHeightEffective) + ", declared " + std::to_string(MAINNET_SCHEDULED_HEIGHT));
+        }
+        for (int h : below) {
+            BOOST_CHECK_MESSAGE(!Consensus::DeploymentActiveAtHeight(h, Params().GetConsensus(h), r.pos),
+                std::string(r.name) + " is active at height " + std::to_string(h) + ", below its height");
+        }
+        for (int h : from) {
+            BOOST_CHECK_MESSAGE(Consensus::DeploymentActiveAtHeight(h, Params().GetConsensus(h), r.pos),
+                std::string(r.name) + " is inactive at height " + std::to_string(h) + ", from its height");
+        }
+    }
+    BOOST_CHECK_MESSAGE(scheduled == 3,
+        "mainnet scheduled-deployment count changed to " + std::to_string(scheduled) +
+        ". Expected exactly P2WSH_DILITHIUM, DILITHIUM_KEYHASH, V6_CONTROLFLOW");
+}
+
+// ---------------------------------------------------------------------------
 // NO_HEIGHT_ACTIVATION silently defers to the BIP9 state machine. For a feature
 // intended to be withdrawn, that sentinel is a trapdoor: it reads like "no
 // activation" and behaves like "ask version bits". The comment in chainparams
@@ -206,7 +248,7 @@ BOOST_AUTO_TEST_CASE(withdrawn_deployments_do_not_use_the_bip9_fallback_sentinel
     const Consensus::Params& c = Params().GetConsensus(0);
 
     for (const Row& r : MAINNET_TABLE) {
-        if (r.main != DORMANT_WITHDRAWN) continue;
+        if (r.main != DORMANT_WITHDRAWN && r.main != SCHEDULED) continue;
         BOOST_CHECK_MESSAGE(
             c.vDeployments[r.pos].nActivationHeight !=
                 Consensus::BIP9Deployment::NO_HEIGHT_ACTIVATION,
@@ -226,7 +268,7 @@ BOOST_AUTO_TEST_CASE(withdrawn_deployments_are_also_dead_on_the_bip9_path)
     const Consensus::Params& c = Params().GetConsensus(0);
 
     for (const Row& r : MAINNET_TABLE) {
-        if (r.main != DORMANT_WITHDRAWN) continue;
+        if (r.main != DORMANT_WITHDRAWN && r.main != SCHEDULED) continue;
         const Consensus::BIP9Deployment& d = c.vDeployments[r.pos];
         BOOST_CHECK_MESSAGE(d.nStartTime == 0 && d.nTimeout == 0,
             std::string(r.name) + " is withdrawn by height but its BIP9 window is live "
