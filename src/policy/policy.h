@@ -79,11 +79,11 @@ static const unsigned int MAX_STANDARD_P2WSH_STACK_ITEM_SIZE = 80;
 static const unsigned int MAX_STANDARD_P2WSH_SCRIPT_SIZE = 3600;
 /** The maximum number of satisfaction items (the items before the witnessScript) in a standard witness v6 witness */
 static const unsigned int MAX_STANDARD_V6_SATISFACTION_ITEMS = 100;
-/** The maximum size of a standard witness v6 item, the witnessScript aside, that has neither of the two lengths below */
+/** The maximum size of a standard witness v6 satisfaction item that has neither of the two lengths below */
 static const unsigned int MAX_STANDARD_V6_ITEM_SIZE = 80;
-/** The length of an ML-DSA-44 signature as a standard witness v6 item; one byte more with its hashtype byte */
+/** The length of an ML-DSA-44 signature as a standard witness v6 satisfaction item; one byte more with its hashtype byte */
 static const unsigned int STANDARD_V6_SIGNATURE_SIZE = 2420;
-/** The length of an ML-DSA-44 public key as a standard witness v6 item; one byte more with its 0x00 prefix */
+/** The length of an ML-DSA-44 public key as a standard witness v6 satisfaction item; one byte more with its 0x00 prefix, the one standard form of the trailer */
 static const unsigned int STANDARD_V6_PUBKEY_SIZE = 1312;
 /** The maximum size of a standard witness v6 witnessScript */
 static const unsigned int MAX_STANDARD_V6_SCRIPT_SIZE = 3600;
@@ -276,9 +276,10 @@ bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
      *
      * A witness v6 (P2WSH-Dilithium) input is held to the MAX_STANDARD_V6_* limits while bit 6 of
      * activeWitnessVersions is set. They bound the size of the witnessScript and the number of
-     * satisfaction items. Every item other than the witnessScript is MAX_STANDARD_V6_ITEM_SIZE bytes
-     * at most, or has the length of a signature or of a public key. With the bit clear no v6 limit
-     * applies; relay has refused the spend before this check (SpendsDormantWitnessProgram).
+     * satisfaction items. Every satisfaction item is MAX_STANDARD_V6_ITEM_SIZE bytes at most, or has
+     * the length of a signature or of a public key. The trailer, the last item, has one form: 0x00
+     * and STANDARD_V6_PUBKEY_SIZE bytes. With the bit clear no v6 limit applies; relay has refused
+     * the spend before this check (SpendsDormantWitnessProgram).
      *
      * While either bit is set, the script of an input of that version holds at most
      * MAX_STANDARD_SCRIPT_HASH_OPCODES hash opcodes: the witnessScript of v6, and the script of a

@@ -147,6 +147,20 @@ The genesis binary makes activation *possible* as a soft fork. The activation re
    a pool-spend witness for SoquObscura must end with a `0x00`-prefixed item rather than a bare
    commitment.
 
+   **What the last item binds in witness v6.** A v6 witness is the satisfaction items, the
+   witnessScript and a last item, the trailer. Consensus reads the trailer's first byte and
+   nothing more: no opcode reads the item, no signature covers it and no consensus rule holds
+   its length. A trailer of another length therefore gives the same transaction id another size.
+   Relay holds the trailer to one form while v6 is active: `0x00` and 1,312 bytes, 1,313 in
+   all, the form the builders send (`IsWitnessStandard` in `policy.cpp`, the length from
+   `STANDARD_V6_PUBKEY_SIZE` in `policy.h`). The rule is relay's alone. A block may carry a v6
+   trailer of any length that begins `0x00`, and no rule reads the 1,312 bytes after the first.
+   Witness v11 differs for a script this release evaluates: consensus holds the trailer of
+   such a spend to the one byte `0x00` (`interpreter.cpp`). A v11 spend that leaves through
+   an upgrade hook, a sub-version this release does not define or a script with a reserved
+   byte, is outside that rule. Pinned by `v6_trailer_relay_tests` and by
+   `qa/rpc-tests/v6-trailer-relay.py`.
+
 ## 5. Why the retired rules existed, and what bounds the hazard now
 
 SOQ-I009 (2026-08-24) closed two hazards: fund-and-sweep of a dormant shape, and asset markers
