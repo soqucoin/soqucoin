@@ -209,6 +209,7 @@ BITCOIN_TESTS =\
   test/v6_htlc_preimage_length_tests.cpp \
   test/v6_witness_item_bounds_tests.cpp \
   test/v6_trailer_relay_tests.cpp \
+  test/v6_replacement_tests.cpp \
   test/apo_hashtype_gate_tests.cpp \
   test/dormancy_matrix_tests.cpp \
   test/usdsoq_reorg_tests.cpp \
