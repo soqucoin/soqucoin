@@ -122,6 +122,7 @@ testScripts = [
     'block-version-mark.py',
     'fixed-seed-fallback.py',
     'maxconnections-addnode.py',
+    'p2p-witness-stripped-copy.py',
     'mining-gate.py',
     'block_lane_options.py',
     'wallet_lane_bound.py',
