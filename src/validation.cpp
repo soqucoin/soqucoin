@@ -1000,10 +1000,12 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     // A spend of a witness v6 output that sets a lock time has
                     // no opt-out, while the v6 rules are active for the next
                     // block. A spend by a branch of a script that runs
-                    // OP_CHECKLOCKTIMEVERIFY has to set one, so the spend of a
-                    // time-locked branch cannot hold its place by its sequence
-                    // numbers against a spend of another branch that pays
-                    // more. A transaction with no lock time keeps the opt-out.
+                    // OP_CHECKLOCKTIMEVERIFY with an operand above zero has to
+                    // set one, so the spend of a time-locked branch cannot
+                    // hold its place by its sequence numbers against a spend
+                    // of another branch that pays more. A branch with an
+                    // operand of zero has no time lock, and a transaction with
+                    // no lock time keeps the opt-out.
                     //
                     // The output read is the one contested: the conflicting
                     // transaction's other inputs do not enter the verdict.

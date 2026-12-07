@@ -8,10 +8,12 @@
 // has a sequence of 0xfffffffe or above. While the v6 rules are active, a
 // transaction with a lock time other than zero has no such opt-out against a
 // transaction that spends the same v6 output: the fee rules alone decide.
-// A spend by a branch with OP_CHECKLOCKTIMEVERIFY has to set a lock time, so
-// the refund of a hashed time-lock contract cannot hold its place by its
-// sequence numbers against a claim that pays more. A spend with a lock time of
-// zero keeps the opt-out, so a claim that waits is not replaced by a refund.
+// A spend by a branch with OP_CHECKLOCKTIMEVERIFY and an operand above zero
+// has to set a lock time, so the refund of a hashed time-lock contract cannot
+// hold its place by its sequence numbers against a claim that pays more. A
+// branch with an operand of zero has no time lock. A spend with a lock time
+// of zero keeps the opt-out, so a claim that waits is not replaced by a
+// refund.
 // The rule is the mempool's alone: a block may hold either spend.
 //
 // The suite funds the hashed time-lock template in a mined regtest block and
