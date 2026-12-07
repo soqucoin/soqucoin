@@ -1871,11 +1871,14 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             // that is not scored stays unmarked: with no witness it comes
             // from the relay flag that discourages a version 11 program
             // whose rules do not run, which no witness changes.
-            // The mark also falls on three spends that no witness makes
-            // valid: of an output that is no witness program, of a version 9
-            // marker while its rules run and of a version 10 program while
-            // its rules run. Each is scored like the rest, and its id stays
-            // out of the filter as it does when the copy carries a witness.
+            // The mark also falls on spends that VerifyScript refuses
+            // whatever the witness, among them the spend of an output that is
+            // not a version opcode followed by a 32-byte push (a legacy form,
+            // or a witness program of another length), refused before any
+            // witness is read, and, while their rules run, the spend of a
+            // version 9 marker or of a version 10 program. Each is scored
+            // like the rest, and its id stays out of the filter as it does
+            // when the copy carries a witness.
             // Where relay requires standard transactions the spend of a
             // witness program does not reach this line without a witness:
             // CheckTransaction refuses an input that has no witness unless
