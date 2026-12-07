@@ -195,10 +195,15 @@ Guard: `latticefold_tests.cpp::mainnet_latticefold_deployment_never_active`.
 
 ---
 
-## Dormant with machinery — activation candidates
+## Post-launch with machinery: scheduled or activation candidates
 
-All of these are `nStartTime=0 / nTimeout=0` and `nActivationHeight =
-NOT_SCHEDULED` on **all four networks**.
+On mainnet all of these are `nStartTime=0 / nTimeout=0`, and each holds
+`nActivationHeight = NOT_SCHEDULED` except the three witness v6 deployments
+(`DEPLOYMENT_P2WSH_DILITHIUM`, `DEPLOYMENT_V6_CONTROLFLOW` and
+`DEPLOYMENT_DILITHIUM_KEYHASH`), which hold block 131000. On testnet, regtest
+and stagenet each is `ALWAYS_ACTIVE` with `nActivationHeight = 0`, except
+`DEPLOYMENT_SOQUOBSCURA`, which is `nStartTime=0 / nTimeout=0` and
+`NOT_SCHEDULED` on all four networks.
 
 ### `DEPLOYMENT_SOQUOBSCURA` (bit 5)
 Confidential transactions. Gates witness v4 (confidential SOQ) and, compounded

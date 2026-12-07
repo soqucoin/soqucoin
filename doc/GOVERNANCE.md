@@ -18,7 +18,7 @@ Soqucoin follows a **community-driven governance model** similar to Dogecoin, wi
 
 | Component | Description |
 |-----------|-------------|
-| **Consensus Changes** | Flag-day height activation, scheduled in a released binary after audit clearance |
+| **Consensus Changes** | Flag-day height activation, scheduled in a released binary after audit clearance; witness v6 is the exception, scheduled on the project's own review (see Current Deployments) |
 | **Hard Forks** | Require community consensus + miner majority |
 | **Emergency Changes** | Core maintainer discretion for critical security |
 
@@ -79,7 +79,7 @@ soft fork carries an activation height (`nActivationHeight`):
 | Parameter | Value |
 |-----------|-------|
 | Dormant state | `NOT_SCHEDULED` (feature shipped, not enforceable) |
-| Activation trigger | Security-audit clearance |
+| Activation trigger | Security-audit clearance; witness v6 took its height on the project's own review (see Current Deployments) |
 | Scheduling | Activation height set in a released binary, announced in release notes |
 | Enforcement | Consensus-enforced for every block at or above the height |
 

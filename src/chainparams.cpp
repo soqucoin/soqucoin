@@ -210,10 +210,12 @@ public:
         // were activation heights for rules that would not have activated for years.
         // SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY is gated on BIP65Height, so OP_CLTV
         // would have been a NOP until block 3,464,751 — roughly 6.6 years at
-        // 1-minute blocks. Nothing exploits that at genesis, because the CLTV
-        // vehicles (witness v6 P2WSH-Dilithium, V6_CONTROLFLOW) ship NOT_SCHEDULED;
-        // it goes live the moment either activates, and an eLTOO/HTLC timeout
-        // branch with no enforceable timelock is loss of funds. Stagenet, our own
+        // 1-minute blocks. Nothing exploited that at genesis, because the genesis
+        // binary shipped the CLTV vehicles (witness v6 P2WSH-Dilithium,
+        // V6_CONTROLFLOW) NOT_SCHEDULED; this release sets them at mainnet block
+        // 131000. The inherited heights would have left CLTV a NOP the moment either
+        // activated, and an eLTOO/HTLC timeout branch with no enforceable timelock
+        // is loss of funds. Stagenet, our own
         // mainnet rehearsal network, already used 0/0/100 — so every soak result
         // carried an assumption mainnet did not honour. See bead zz2f.
         //

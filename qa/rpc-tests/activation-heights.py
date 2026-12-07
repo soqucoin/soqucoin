@@ -120,7 +120,7 @@ class ActivationHeightsTest(BitcoinTestFramework):
     def setup_network(self, split=False):
         self.is_network_split = False
         # Node 0 holds the three at HEIGHT, as a release that schedules them
-        # does. Node 1 holds none, as mainnet does today. They are never
+        # does. Node 1 holds no height (mainnet holds 131000). They are never
         # connected: each is given the other's blocks by submitblock. -par=1
         # checks scripts on the validation thread, where a block's refusal
         # keeps the script error (CheckInputs without a check queue).

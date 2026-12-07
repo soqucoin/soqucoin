@@ -20,10 +20,12 @@
 > (default) or confidential. View keys enable selective disclosure for auditors and exchanges.
 >
 > **Activation Model (v1.5.0)**: genesis features are `ALWAYS_ACTIVE`; every post-launch feature
-> activates by **flag-day height** (`nActivationHeight`): `NOT_SCHEDULED` (dormant) on mainnet
-> pending audit, height 0 (active) on stagenet/testnet/regtest. There is **no BIP9 miner
-> signaling**: Soqucoin is merge-mined, so activation is foundation-scheduled in a released
-> binary after audit clearance. See §9.
+> activates by **flag-day height** (`nActivationHeight`): on mainnet a block height once
+> scheduled (131,000 for the three deployments of witness v6) and `NOT_SCHEDULED` (dormant)
+> pending audit until then; height 0 (active) on stagenet/testnet/regtest. There is **no BIP9
+> miner signaling**: Soqucoin is merge-mined, so activation is foundation-scheduled in a
+> released binary after audit clearance, except witness v6, which was scheduled on the
+> project's own review with no external audit. See §9.
 >
 > This document reflects the current mainnet candidate specification.
 
@@ -501,11 +503,13 @@ Nodes can adjust, miners can override:
 ### Overview
 
 Soqucoin activates features by **flag-day height** (v1.5.0, PR #26). Genesis features are
-`ALWAYS_ACTIVE`; post-launch features carry `nActivationHeight`: `NOT_SCHEDULED` (dormant)
-on mainnet until the security audit clears and the foundation ships a release with the
-activation height set, height 0 (active) on the test networks. There is no BIP9
-miner-signaling activation: the chain is merge-mined, so hashpower has no signaling
-constituency, and the real activation precondition (audit clearance) is what a height encodes.
+`ALWAYS_ACTIVE`; post-launch features carry `nActivationHeight`: on mainnet a block height
+once scheduled (131,000 for the three deployments of witness v6) and `NOT_SCHEDULED`
+(dormant) until the security audit clears and the foundation ships a release with the
+activation height set; height 0 (active) on the test networks. Witness v6 is the exception
+to the audit condition: its height was set on the project's own review, with no external
+audit. There is no BIP9 miner-signaling activation: the chain is merge-mined, so hashpower
+has no signaling constituency, and the real activation precondition is what a height encodes.
 
 > [!IMPORTANT]
 > **Pre-activation behavior**: spends of dormant witness versions evaluate as anyone-can-spend
@@ -533,11 +537,12 @@ These features are active from block 0 on both mainnet and stagenet:
 | **SegWit** | BIP141/143/147 | — | 1 | Witness data segregation |
 | **CSV** | BIP68/112/113 | — | 0 | Relative timelocks |
 
-### Post-Launch Features (Flag-Day, Dormant on Mainnet Pending Audit)
+### Post-Launch Features (Flag-Day; Witness v6 Scheduled, the Rest Dormant on Mainnet Pending Audit)
 
 These features exist in the codebase and are **active on stagenet/testnet/regtest
-(height 0)**; on mainnet they stay dormant (`NOT_SCHEDULED`) until the audit clears
-and a release sets the activation height. Witness v6 holds a height, as its row states:
+(height 0)**. On mainnet witness v6 holds block 131,000, set on the project's own
+review with no external audit, as its row states; the others stay dormant
+(`NOT_SCHEDULED`) until the audit clears and a release sets the activation height:
 
 | Feature | Opcode | Witness Version | Bit | Status | Audit Target |
 |---------|--------|-----------------|-----|--------|-------------|
