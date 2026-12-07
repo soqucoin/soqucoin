@@ -8,6 +8,7 @@
 
 #include <string>
 
+class CChainParams;
 class CScheduler;
 class CWallet;
 
@@ -37,6 +38,17 @@ bool AppInitBasicSetup();
  * @pre Parameters should be parsed and config file should be read, AppInitBasicSetup should have been called.
  */
 bool AppInitParameterInteraction();
+/**
+ * Whether every consensus tier of the given parameters holds one and the same
+ * activation height for the three deployments of witness version 6
+ * (WITNESS_V6_DEPLOYMENTS, chainparams.h). When one differs, strError names
+ * the tier and the heights it holds.
+ *
+ * AppInitParameterInteraction calls it once, after -activationheight has been
+ * applied, and a node whose heights differ does not start. Nothing that
+ * validates a block or a transaction calls it.
+ */
+bool WitnessV6ActivationHeightsAgree(const CChainParams& chainparams, std::string& strError);
 /**
  * Initialization sanity checks: ecc init, sanity checks, dir lock.
  * @note This can be done before daemonization.

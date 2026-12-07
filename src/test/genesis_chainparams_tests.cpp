@@ -22,7 +22,9 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -555,14 +557,34 @@ BOOST_AUTO_TEST_CASE(p96_mainnet_ships_dormant)
     // Every flag-day soft-fork must be dormant on mainnet at genesis and stay
     // dormant until a coordinated release sets a real height. Prevents an
     // accidental genesis-active PQ/covenant/economic rule on mainnet.
+    //
+    // The three deployments of witness version 6 hold a height, block
+    // 131,000: inactive below it and active from it, in every tier. Every
+    // other deployment of the list holds none.
+    const int kWitnessV6Height = 131000;
     SelectParams(CBaseChainParams::MAIN);
-    const Consensus::Params& consensus = Params().GetConsensus(0);
-    for (const auto pos : P96_FLAGDAY_DEPLOYMENTS) {
-        BOOST_CHECK_EQUAL(consensus.vDeployments[pos].nActivationHeight,
-                          Consensus::BIP9Deployment::NOT_SCHEDULED);
-        BOOST_CHECK(!Consensus::DeploymentActiveAtHeight(0, consensus, pos));
-        BOOST_CHECK(!Consensus::DeploymentActiveAtHeight(1000000, consensus, pos));
+    size_t nScheduled = 0;
+    for (const Consensus::Params* tier : Params().ConsensusTiers()) {
+        const Consensus::Params& consensus = *tier;
+        for (const auto pos : P96_FLAGDAY_DEPLOYMENTS) {
+            BOOST_CHECK(!Consensus::DeploymentActiveAtHeight(0, consensus, pos));
+            const bool fWitnessV6 = std::find(std::begin(WITNESS_V6_DEPLOYMENTS), std::end(WITNESS_V6_DEPLOYMENTS), pos) !=
+                                    std::end(WITNESS_V6_DEPLOYMENTS);
+            if (fWitnessV6) {
+                nScheduled++;
+                BOOST_CHECK_EQUAL(consensus.vDeployments[pos].nActivationHeight, kWitnessV6Height);
+                BOOST_CHECK(!Consensus::DeploymentActiveAtHeight(kWitnessV6Height - 1, consensus, pos));
+                BOOST_CHECK(Consensus::DeploymentActiveAtHeight(kWitnessV6Height, consensus, pos));
+                continue;
+            }
+            BOOST_CHECK_EQUAL(consensus.vDeployments[pos].nActivationHeight,
+                              Consensus::BIP9Deployment::NOT_SCHEDULED);
+            BOOST_CHECK(!Consensus::DeploymentActiveAtHeight(kWitnessV6Height, consensus, pos));
+            BOOST_CHECK(!Consensus::DeploymentActiveAtHeight(1000000, consensus, pos));
+        }
     }
+    // Three deployments in each of mainnet's two tiers, and no other.
+    BOOST_CHECK_EQUAL(nScheduled, 6u);
 }
 
 // Witness version 11 runs when any of the ctv, apo and csfs flags is set, and
@@ -573,7 +595,9 @@ BOOST_AUTO_TEST_CASE(p96_mainnet_ships_dormant)
 // every height.
 BOOST_AUTO_TEST_CASE(witness_v11_is_dormant_on_every_mainnet_tier)
 {
-    const int kHeights[] = {0, 1, 2, 9, 10, 11, 19, 20, 21, 99, 100, 101, 1000, 66999, 67000, 100000, 1000000, 100000000};
+    // The heights include both sides of block 131,000, where witness version
+    // 6 begins on mainnet: version 11 stays dormant across it.
+    const int kHeights[] = {0, 1, 2, 9, 10, 11, 19, 20, 21, 99, 100, 101, 1000, 66999, 67000, 100000, 130999, 131000, 131001, 1000000, 100000000};
     const unsigned int three = SCRIPT_VERIFY_CTV | SCRIPT_VERIFY_APO | SCRIPT_VERIFY_CSFS;
 
     SelectParams(CBaseChainParams::MAIN);

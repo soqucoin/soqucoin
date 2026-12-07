@@ -453,7 +453,7 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-migrationtotal=<n>", "Override the armed nMigrationTotal in sats (regtest-only; default: the sum of -migrationoutputs, override exists to test the mismatch reject)");
         strUsage += HelpMessageOpt("-minblock1time=<n>", "Minimum nTime of the block at height 1, a unix time (regtest-only; 0 = no gate; mainnet carries 1791903600)");
         strUsage += HelpMessageOpt("-chainidrequiredheight=<n>", "Height from which every non-legacy block must carry the chain id in its version (regtest-only; 0 = no rule)");
-        strUsage += HelpMessageOpt("-activationheight=<deployment>:<height>", "Height from which the named height-gated deployment is active, for a deployment listed under activation_heights in getblockchaininfo (regtest-only; once per deployment; 0 = from genesis, 2147483647 = not scheduled; each value sets that deployment alone, where every network gives the deployments of witness version 6 one height)");
+        strUsage += HelpMessageOpt("-activationheight=<deployment>:<height>", "Height from which the named height-gated deployment is active, for a deployment listed under activation_heights in getblockchaininfo (regtest-only; once per deployment; 0 = from genesis, 2147483647 = not scheduled; each value sets that deployment alone, and a node whose three deployments of witness version 6 do not hold one height does not start)");
     }
     std::string debugCategories = "addrman, alert, bench, cmpctblock, coindb, db, http, libevent, lock, mempool, mempoolrej, net, proxy, prune, rand, reindex, rpc, selectcoins, tor, zmq"; // Don't translate these and qt below
     if (mode == HMM_BITCOIN_QT)
@@ -902,6 +902,40 @@ bool AppInitBasicSetup()
     return true;
 }
 
+bool WitnessV6ActivationHeightsAgree(const CChainParams& chainparams, std::string& strError)
+{
+    const std::vector<const Consensus::Params*> tiers = chainparams.ConsensusTiers();
+    if (tiers.empty()) {
+        strError = "The consensus parameters hold no tier to read the activation heights of witness version 6 from.";
+        return false;
+    }
+    const size_t nDeployments = sizeof(WITNESS_V6_DEPLOYMENTS) / sizeof(WITNESS_V6_DEPLOYMENTS[0]);
+    const int nFirst = tiers.front()->vDeployments[WITNESS_V6_DEPLOYMENTS[0]].nActivationHeight;
+    for (const Consensus::Params* tier : tiers) {
+        const int nGate = tier->vDeployments[WITNESS_V6_DEPLOYMENTS[0]].nActivationHeight;
+        for (size_t i = 1; i < nDeployments; i++) {
+            if (tier->vDeployments[WITNESS_V6_DEPLOYMENTS[i]].nActivationHeight == nGate) {
+                continue;
+            }
+            std::string strHeights;
+            for (size_t j = 0; j < nDeployments; j++) {
+                const Consensus::DeploymentPos pos = WITNESS_V6_DEPLOYMENTS[j];
+                strHeights += strprintf("%s%s (%d)", j == 0 ? "" : (j + 1 == nDeployments ? " and " : ", "),
+                                        VersionBitsDeploymentInfo[pos].name, tier->vDeployments[pos].nActivationHeight);
+            }
+            strError = strprintf("The activation heights of %s differ, in the consensus parameters from height %u: the deployments of witness version 6 activate at one height.",
+                                 strHeights, tier->nHeightEffective);
+            return false;
+        }
+        if (nGate != nFirst) {
+            strError = strprintf("The deployments of witness version 6 hold activation height %d in the consensus parameters from height %u and %d in those from height %u: every tier holds one height.",
+                                 nFirst, tiers.front()->nHeightEffective, nGate, tier->nHeightEffective);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool AppInitParameterInteraction()
 {
     const CChainParams& chainparams = Params();
@@ -1226,9 +1260,9 @@ bool AppInitParameterInteraction()
         // The activation height of a height-gated deployment for testing.
         // Regtest only: on real networks the height is consensus. A value
         // names one deployment the node reports (REPORTED_ACTIVATION_HEIGHTS)
-        // and sets that deployment alone, so the deployments of witness
-        // version 6, which every network gives one height, can be set apart
-        // here. The height is 0 to 2147483647: a negative one is refused,
+        // and sets that deployment alone; the check below this block then
+        // refuses a node whose deployments of witness version 6 do not hold
+        // one height. The height is 0 to 2147483647: a negative one is refused,
         // and -1 with it, the stored number of a deployment that has no
         // height gate. A deployment named twice is refused: the later value
         // would win, and a value from the configuration file is later than
@@ -1259,6 +1293,18 @@ bool AppInitParameterInteraction()
             if (!found) {
                 return InitError(strprintf("Invalid -activationheight (%s): the deployment is not one listed under activation_heights in getblockchaininfo", strValue));
             }
+        }
+    }
+
+    // The three deployments of witness version 6 hold one activation height,
+    // on every network and whatever -activationheight has set: with two
+    // heights a version 6 script runs between them with one opcode family
+    // doing nothing. Read here, before the node opens a database or a
+    // connection, and nowhere in validation.
+    {
+        std::string strError;
+        if (!WitnessV6ActivationHeightsAgree(chainparams, strError)) {
+            return InitError(strError);
         }
     }
 

@@ -20,10 +20,12 @@
 > (default) or confidential. View keys enable selective disclosure for auditors and exchanges.
 >
 > **Activation Model (v1.5.0)**: genesis features are `ALWAYS_ACTIVE`; every post-launch feature
-> activates by **flag-day height** (`nActivationHeight`): `NOT_SCHEDULED` (dormant) on mainnet
-> pending audit, height 0 (active) on stagenet/testnet/regtest. There is **no BIP9 miner
-> signaling**: Soqucoin is merge-mined, so activation is foundation-scheduled in a released
-> binary after audit clearance. See §9.
+> activates by **flag-day height** (`nActivationHeight`): on mainnet a block height once
+> scheduled (131,000 for the three deployments of witness v6) and `NOT_SCHEDULED` (dormant)
+> pending audit until then; height 0 (active) on stagenet/testnet/regtest. There is **no BIP9
+> miner signaling**: Soqucoin is merge-mined, so activation is foundation-scheduled in a
+> released binary after audit clearance, except witness v6, which was scheduled on the
+> project's own review with no external audit. See §9.
 >
 > This document reflects the current mainnet candidate specification.
 
@@ -82,8 +84,9 @@ NIST-standardized quantum resistance and is considered acceptable by the cryptog
 ### Feature Activation Architecture
 
 Soqucoin activates features by **flag-day height** (since v1.5.0). Genesis features are
-`ALWAYS_ACTIVE`; post-launch features carry an `nActivationHeight`: `NOT_SCHEDULED`
-(dormant) on mainnet pending audit, height 0 (active) on stagenet/testnet/regtest.
+`ALWAYS_ACTIVE`; post-launch features carry an `nActivationHeight`: on mainnet a block
+height once scheduled (131,000 for the three deployments of witness v6) and `NOT_SCHEDULED`
+(dormant) pending audit until then; height 0 (active) on stagenet/testnet/regtest.
 There is no BIP9 miner-signaling activation.
 
 | Feature | Bit | Witness Version | Mainnet Status | Stagenet Status |
@@ -97,10 +100,10 @@ There is no BIP9 miner-signaling activation.
 | **CTV** (`OP_CHECKTEMPLATEVERIFY`) | 7 | v11 (`OP_11`) | Dormant (NOT_SCHEDULED) | Active (height 0) |
 | **APO** (`SIGHASH_ANYPREVOUT`) | 8 | one of the three that start v11 (`OP_11`); no witness version takes an anyprevout hash type, outside two stagenet blocks named by hash | Dormant (NOT_SCHEDULED) | Active (height 0) |
 | **CSFS** (`OP_CHECKSIGFROMSTACK`) | 9 | v11 (`OP_11`) | Dormant (NOT_SCHEDULED) | Active (height 0) |
-| **P2WSH-Dilithium / L2SOQ** | 10 | v6 (`OP_6`) | Dormant (NOT_SCHEDULED) | Active (height 0) |
+| **P2WSH-Dilithium / L2SOQ** | 10 | v6 (`OP_6`) | Active from height 131,000 | Active (height 0) |
 | **UTXO Cost** | 11 | — | Dormant (NOT_SCHEDULED) | Active (height 0) |
-| **Dilithium Keyhash** (`OP_CHECKDILITHIUMKEYHASH`) | 12 | — | Dormant (NOT_SCHEDULED) | Active (height 0) |
-| **V6 Control Flow** | 13 | — | Dormant (NOT_SCHEDULED) | Active (height 0) |
+| **Dilithium Keyhash** (`OP_CHECKDILITHIUMKEYHASH`) | 12 | none; runs in v6 (`OP_6`) | Active from height 131,000 | Active (height 0) |
+| **V6 Control Flow** | 13 | none; runs in v6 (`OP_6`) | Active from height 131,000 | Active (height 0) |
 
 > [!NOTE]
 > **Witness version routing** in `VerifyScript()`: v0/v1 = Dilithium, v2 = PAT, v3 = LatticeFold
@@ -500,11 +503,13 @@ Nodes can adjust, miners can override:
 ### Overview
 
 Soqucoin activates features by **flag-day height** (v1.5.0, PR #26). Genesis features are
-`ALWAYS_ACTIVE`; post-launch features carry `nActivationHeight`: `NOT_SCHEDULED` (dormant)
-on mainnet until the security audit clears and the foundation ships a release with the
-activation height set, height 0 (active) on the test networks. There is no BIP9
-miner-signaling activation: the chain is merge-mined, so hashpower has no signaling
-constituency, and the real activation precondition (audit clearance) is what a height encodes.
+`ALWAYS_ACTIVE`; post-launch features carry `nActivationHeight`: on mainnet a block height
+once scheduled (131,000 for the three deployments of witness v6) and `NOT_SCHEDULED`
+(dormant) until the security audit clears and the foundation ships a release with the
+activation height set; height 0 (active) on the test networks. Witness v6 is the exception
+to the audit condition: its height was set on the project's own review, with no external
+audit. There is no BIP9 miner-signaling activation: the chain is merge-mined, so hashpower
+has no signaling constituency, and the real activation precondition is what a height encodes.
 
 > [!IMPORTANT]
 > **Pre-activation behavior**: spends of dormant witness versions evaluate as anyone-can-spend
@@ -532,18 +537,19 @@ These features are active from block 0 on both mainnet and stagenet:
 | **SegWit** | BIP141/143/147 | — | 1 | Witness data segregation |
 | **CSV** | BIP68/112/113 | — | 0 | Relative timelocks |
 
-### Post-Launch Features (Flag-Day, Dormant on Mainnet Pending Audit)
+### Post-Launch Features (Flag-Day; Witness v6 Scheduled, the Rest Dormant on Mainnet Pending Audit)
 
 These features exist in the codebase and are **active on stagenet/testnet/regtest
-(height 0)**; on mainnet they stay dormant (`NOT_SCHEDULED`) until the audit clears
-and a release sets the activation height:
+(height 0)**. On mainnet witness v6 holds block 131,000, set on the project's own
+review with no external audit, as its row states; the others stay dormant
+(`NOT_SCHEDULED`) until the audit clears and a release sets the activation height:
 
 | Feature | Opcode | Witness Version | Bit | Status | Audit Target |
 |---------|--------|-----------------|-----|--------|-------------|
 | **CTV** | `OP_CHECKTEMPLATEVERIFY` (0xb3) | — | 7 | BIP 119 covenant hash; enables L2SOQ settlement | Advisable |
 | **Lattice-BP++** | `OP_LATTICEBP_RANGEPROOF` (0xfa) | v4 (`OP_4`) | 5 | Code complete, 16/16 tests pass | Phase 2 (Halborn) |
 | **USDSOQ** | `OP_USDSOQ_MINT/BURN/FREEZE` | v5 (`OP_5`) | 6 | Full lifecycle proven live on stagenet (July 2026) | Phase 2 (Halborn) |
-| **L2SOQ / P2WSH-Dilithium** | 2-of-2 Dilithium P2WSH + CTV/CSV | v6 (`OP_6`) | 10 | Live on stagenet (Lightning stack) | Post-L1 mainnet audit |
+| **L2SOQ / P2WSH-Dilithium** | P2WSH script with `OP_CHECKDILITHIUMKEYHASH`, CLTV and CSV; `OP_CHECKTEMPLATEVERIFY` is outside the v6 opcode set | v6 (`OP_6`) | 10 | Scheduled on mainnet at block 131,000; active on the test networks | The project's own review; no external audit |
 | **UTXO Cost** | Min output value enforcement | — (output value) | 11 | Dormant (mainnet), active (test networks) | Phase 2 audit |
 
 **Lattice-BP++ (SOQ-P003)**: Verifies lattice-based range proofs (Module-LWE/SIS, n=256, q=8380417, k=4)
@@ -566,7 +572,7 @@ Witness v2 → PAT: OP_CHECKPATAGG via EvalScript()
 Witness v3 → LatticeFold: OP_CHECKFOLDPROOF via EvalScript()        [retired, never activates]
 Witness v4 → SoquObscura: OP_SOQUOBSCURA_RANGEPROOF via EvalScript() [NOT_SCHEDULED]
 Witness v5 → USDSOQ authority: OP_USDSOQ_* via EvalScript()          [NOT_SCHEDULED on mainnet]
-Witness v6 → P2WSH-Dilithium script hash                             [NOT_SCHEDULED on mainnet]
+Witness v6 → P2WSH-Dilithium script hash                             [mainnet from height 131,000]
 Witness v7 → USDSOQ holding                                          [NOT_SCHEDULED on mainnet]
 Witness v8/v9 → BTCSOQ holding / authority marker                    [NOT_SCHEDULED on mainnet]
 Witness v10 → Confidential USDSOQ (requires USDSOQ + SOQUOBSCURA)    [NOT_SCHEDULED]

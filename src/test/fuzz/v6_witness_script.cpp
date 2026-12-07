@@ -706,7 +706,8 @@ void v6_witness_script(fuzzer::FuzzBuffer& buffer) noexcept
     if (!(history == block) && (block.ok || block.err != SCRIPT_ERR_SIG_HASHTYPE))
         Fail("history", "under the block flags " + Describe(block.ok, block.err) + ", with the history flag " + Describe(history.ok, history.err));
 
-    // The state mainnet is in, and the input's state with the v6 branch dormant.
+    // The state mainnet is in below block 131,000, and the input's state with
+    // the v6 branch dormant.
     const unsigned int dormant[3] = {BLOCK_BASE, BLOCK_BASE | (six & ~SCRIPT_VERIFY_P2WSH_DILITHIUM), RELAY_BASE | (six & ~SCRIPT_VERIFY_P2WSH_DILITHIUM)};
     for (int i = 0; i < 3; i++)
         CheckState(set, spend, dormant[i], nullptr);

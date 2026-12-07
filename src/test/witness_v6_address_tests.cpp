@@ -869,8 +869,9 @@ BOOST_FIXTURE_TEST_CASE(createrawtransaction_refuses_v6_address_while_dormant, T
 }
 
 // The parameters each network ships (chainparams.cpp, the activation height of
-// DEPLOYMENT_P2WSH_DILITHIUM): mainnet has not scheduled version 6 and refuses;
-// testnet, stagenet and regtest run it from height 0 and build. Strings of
+// DEPLOYMENT_P2WSH_DILITHIUM): mainnet runs version 6 from block 131,000 and
+// refuses at this tip, its genesis block; testnet, stagenet and regtest run
+// it from height 0 and build. Strings of
 // another network's prefix are no address on any of them.
 BOOST_FIXTURE_TEST_CASE(createrawtransaction_v6_address_on_each_network, TestingSetup)
 {

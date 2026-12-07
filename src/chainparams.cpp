@@ -210,10 +210,10 @@ public:
         // were activation heights for rules that would not have activated for years.
         // SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY is gated on BIP65Height, so OP_CLTV
         // would have been a NOP until block 3,464,751 — roughly 6.6 years at
-        // 1-minute blocks. Nothing exploits that at genesis, because the CLTV
-        // vehicles (witness v6 P2WSH-Dilithium, V6_CONTROLFLOW) ship NOT_SCHEDULED;
-        // it goes live the moment either activates, and an eLTOO/HTLC timeout
-        // branch with no enforceable timelock is loss of funds. Stagenet, our own
+        // 1-minute blocks. The genesis binary shipped the CLTV vehicles (witness v6
+        // P2WSH-Dilithium, V6_CONTROLFLOW) NOT_SCHEDULED; this release sets them at
+        // mainnet block 131000. The inherited heights would leave CLTV a NOP with
+        // either active: an eLTOO/HTLC timeout would lose funds. Stagenet, our own
         // mainnet rehearsal network, already used 0/0/100 — so every soak result
         // carried an assumption mainnet did not honour. See bead zz2f.
         //
@@ -363,13 +363,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_CSFS].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 CSFS audit
         consensus.vDeployments[Consensus::DEPLOYMENT_CSFS].nTimeout = 0;    // Not yet scheduled
 
-        // SOQ-AUD2-009: P2WSH-Dilithium (witness v6) — NOT ACTIVE on mainnet
+        // SOQ-AUD2-009: P2WSH-Dilithium (witness v6) — active on mainnet from block 131,000
         // Enables script execution under witness version 6.
         // Activates at nActivationHeight below (flag day), not by BIP9 signalling of bit 10.
         // See DL-P2WSH-DILITHIUM.md for full design.
         consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].bit = 10;
-        consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
-        consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nTimeout = 0;    // Not yet scheduled
+        consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nStartTime = 0;  // not read: the deployment activates by height
+        consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nTimeout = 0;    // not read
 
         // SOQ-ARCH-003: UTXO Cost — NOT ACTIVE on mainnet (pending Phase 2 audit)
         // Cardano-style utxoCostPerByte: min output value = UTXO_COST_PER_BYTE × output_size.
@@ -379,38 +379,38 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_UTXO_COST].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
         consensus.vDeployments[Consensus::DEPLOYMENT_UTXO_COST].nTimeout = 0;    // Not yet scheduled
 
-        // OP_CHECKDILITHIUMKEYHASH — NOT ACTIVE on mainnet (pending Phase 2 audit)
+        // OP_CHECKDILITHIUMKEYHASH — active on mainnet from block 131,000
         // Key-committed Dilithium signature verification for 2-of-2 multisig.
         // Enables scripts with Dilithium pubkeys > MAX_SCRIPT_ELEMENT_SIZE.
         // Activates at nActivationHeight below (flag day), not by BIP9 signalling of bit 12.
         consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].bit = 12;
-        consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
-        consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nTimeout = 0;    // Not yet scheduled
+        consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nStartTime = 0;  // not read: the deployment activates by height
+        consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nTimeout = 0;    // not read
 
         // DL-V6-CONTROLFLOW-RESTORE: restore the eleven branch, drop, size, timelock, hashlock and
-        // equality opcodes in v6 EvalScript (interpreter.h). Activates at nActivationHeight below.
+        // equality opcodes in v6 EvalScript (interpreter.h). Active on mainnet from block 131,000.
         consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].bit = 13;
-        consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nStartTime = 0;  // NOT ACTIVE: pending Halborn Phase 2 audit
-        consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nTimeout = 0;    // Not yet scheduled
+        consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nStartTime = 0;  // not read: the deployment activates by height
+        consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nTimeout = 0;    // not read
 
         // p96 / Option D — MAINNET flag-day activation heights.
         // These post-launch soft-forks activate by scheduled HEIGHT (not BIP9 miner
         // signaling: Soqucoin is merge-mined with no signaling constituency; see
-        // DL-P96-BLOCK-VERSION-ACTIVATION.md). All ship NOT_SCHEDULED (dormant) — a
-        // coordinated release sets a real height for each as its Halborn Phase 2
-        // scope clears. The nStartTime/nTimeout above are retained but NOT consulted
-        // for these deployments. (CHECKPATAGG stays always-active on BIP9; LATTICEFOLD is
-        // BIP9-inactive above; CSV/SegWit are ALWAYS_ACTIVE on BIP9, also above.)
+        // DL-P96-BLOCK-VERSION-ACTIVATION.md). The three deployments of witness version 6
+        // activate together at block 131,000 (WITNESS_V6_DEPLOYMENTS, chainparams.h). The
+        // others hold NOT_SCHEDULED (dormant) until a coordinated release sets a height for
+        // each as its Halborn Phase 2 scope clears. nStartTime/nTimeout above are NOT consulted.
+        // (CHECKPATAGG, CSV and SegWit are ALWAYS_ACTIVE on BIP9; LATTICEFOLD is BIP9-inactive.)
         consensus.vDeployments[Consensus::DEPLOYMENT_SOQUOBSCURA].nActivationHeight        = Consensus::BIP9Deployment::NOT_SCHEDULED;
         consensus.vDeployments[Consensus::DEPLOYMENT_USDSOQ].nActivationHeight           = Consensus::BIP9Deployment::NOT_SCHEDULED;
         consensus.vDeployments[Consensus::DEPLOYMENT_BTCSOQ].nActivationHeight           = Consensus::BIP9Deployment::NOT_SCHEDULED;
         consensus.vDeployments[Consensus::DEPLOYMENT_CTV].nActivationHeight              = Consensus::BIP9Deployment::NOT_SCHEDULED;
         consensus.vDeployments[Consensus::DEPLOYMENT_APO].nActivationHeight              = Consensus::BIP9Deployment::NOT_SCHEDULED;
         consensus.vDeployments[Consensus::DEPLOYMENT_CSFS].nActivationHeight             = Consensus::BIP9Deployment::NOT_SCHEDULED;
-        consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nActivationHeight  = Consensus::BIP9Deployment::NOT_SCHEDULED;
+        consensus.vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nActivationHeight  = 131000;
         consensus.vDeployments[Consensus::DEPLOYMENT_UTXO_COST].nActivationHeight        = Consensus::BIP9Deployment::NOT_SCHEDULED;
-        consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nActivationHeight = Consensus::BIP9Deployment::NOT_SCHEDULED;
-        consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nActivationHeight   = Consensus::BIP9Deployment::NOT_SCHEDULED;
+        consensus.vDeployments[Consensus::DEPLOYMENT_DILITHIUM_KEYHASH].nActivationHeight = 131000;
+        consensus.vDeployments[Consensus::DEPLOYMENT_V6_CONTROLFLOW].nActivationHeight   = 131000;
 
 
         // The best chain should have at least this much work: the chain work of
@@ -1762,6 +1762,21 @@ CChainParams& Params(const std::string& chain)
         return regTestParams;
     else
         throw std::runtime_error(strprintf("%s: Unknown chain %s.", __func__, chain));
+}
+
+static void AppendTiers(const Consensus::Params* tier, std::vector<const Consensus::Params*>& tiers)
+{
+    if (tier == nullptr) return;
+    AppendTiers(tier->pLeft, tiers);
+    tiers.push_back(tier);
+    AppendTiers(tier->pRight, tiers);
+}
+
+std::vector<const Consensus::Params*> CChainParams::ConsensusTiers() const
+{
+    std::vector<const Consensus::Params*> tiers;
+    AppendTiers(pConsensusRoot, tiers);
+    return tiers;
 }
 
 void SelectParams(const std::string& network)
