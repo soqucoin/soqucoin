@@ -566,7 +566,17 @@ bool CheckTransaction(const CTransaction& tx, CValidationState& state, bool fChe
     }
 
     if (!tx.HasDilithiumSignatures()) {
-        return state.DoS(100, false, REJECT_INVALID, "bad-txns-requires-dilithium");
+        // The verdict is marked as possible corruption because it is a
+        // verdict on the witness, which the transaction id does not cover:
+        // the rule reads the last witness item of an input that has a
+        // witness, so a transaction of the same id whose every input ends
+        // its witness with an item that begins 0x00 passes. A node that
+        // records refused ids (recentRejects in net_processing.cpp) does not
+        // record a marked one, so a copy sent without its witness does not
+        // keep the transaction out. The sender's score is unchanged.
+        // CheckBlock wraps this verdict in state.Invalid, which clears the
+        // mark, so a block is judged as before.
+        return state.DoS(100, false, REJECT_INVALID, "bad-txns-requires-dilithium", true);
     }
 
     // Phase 4: Validate asset classification via witness-version predicates.
@@ -1846,12 +1856,36 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // This is done last to help prevent CPU exhaustion denial-of-service attacks.
         PrecomputedTransactionData txdata(tx);
         if (!CheckInputs(tx, state, view, true, scriptVerifyFlags, true, txdata)) {
-            // SCRIPT_VERIFY_CLEANSTACK requires SCRIPT_VERIFY_WITNESS, so we
-            // need to turn both off, and compare against just turning off CLEANSTACK
-            // to see if the failure is specifically due to witness validation.
-            CValidationState stateDummy; // Want reported failures to be from first CheckInputs
-            if (!tx.HasWitness() && CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~(SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_CLEANSTACK), true, txdata) &&
-                !CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~SCRIPT_VERIFY_CLEANSTACK, true, txdata)) {
+            // A transaction with no witness that the scripts refuse. The
+            // inherited test ran the scripts twice more, with and without
+            // SCRIPT_VERIFY_WITNESS, and marked the verdict where only the
+            // run without it passed. VerifyScript reads neither that flag
+            // nor SCRIPT_VERIFY_CLEANSTACK, so the two runs never differed
+            // and nothing was marked.
+            // The test here: the refusal is a scored one, and every check of
+            // CheckInputs that runs no script passes. A witness program that
+            // can be spent while its rules run is spent with a witness, and
+            // with none the scripts refuse it at the size of the witness
+            // stack: the refusal is of the missing witness, so the verdict
+            // is marked and the transaction id is not recorded. A refusal
+            // that is not scored stays unmarked: with no witness it comes
+            // from the relay flag that discourages a version 11 program
+            // whose rules do not run, which no witness changes.
+            // The mark also falls on three spends that no witness makes
+            // valid: of an output that is no witness program, of a version 9
+            // marker while its rules run and of a version 10 program while
+            // its rules run. Each is scored like the rest, and its id stays
+            // out of the filter as it does when the copy carries a witness.
+            // Where relay requires standard transactions the spend of a
+            // witness program does not reach this line without a witness:
+            // CheckTransaction refuses an input that has no witness unless
+            // its scriptSig ends in a 0x00-led push, and
+            // SpendsWitnessProgramWithScriptSig above refuses a scriptSig on
+            // the spend of a witness program.
+            CValidationState stateDummy; // the reported failure is that of the first CheckInputs
+            int nDoS = 0;
+            if (!tx.HasWitness() && state.IsInvalid(nDoS) && nDoS > 0 &&
+                CheckInputs(tx, stateDummy, view, false, scriptVerifyFlags, true, txdata)) {
                 // Only the witness is missing, so the transaction itself may be fine.
                 state.SetCorruptionPossible();
             }
