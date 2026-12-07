@@ -12,8 +12,9 @@ binary, what it gates, and the conditions that must ALL be true before anyone
 sets an activation height for it. It is the checklist a reviewer, an auditor or a
 future maintainer reads instead of reconstructing the answer from beads.
 
-**What this is not.** It is not a schedule. No deployment here has a date, and
-the absence of one is deliberate.
+**What this is not.** It is not a schedule. One height is set: mainnet block
+131,000 for the three deployments of witness v6. No other deployment here has a
+height, and the absence of one is deliberate.
 
 ---
 
@@ -53,13 +54,21 @@ feature that satisfies its own row and violates one of these is **not** ready.
    `DEPLOYMENT_P2WSH_DILITHIUM` is the version gate itself, and the baseline the
    other two are measured against.
    `witness_version_allocation_tests::v6_swap_deployments_activate_together`
-   enforces the one height on every consensus tier.
+   enforces the one height on every consensus tier, and a node whose three
+   heights differ in any tier refuses to start
+   (`WitnessV6ActivationHeightsAgree`, `init.cpp`). On mainnet the height is
+   block 131,000.
 
    A later activation of either of the two is a loosening measured against the
    intermediate release, and it splits every node running that release. Measured
    against the genesis binary the combined activation is a soft fork, because a
-   dormant v6 output is anyone-can-spend. Audit scope must therefore clear for
-   all three before any of them is scheduled.
+   dormant v6 output is anyone-can-spend. The three are therefore reviewed as
+   one scope and scheduled together.
+
+   **The review behind the height of the three.** The height was set on the
+   project's own review of the witness v6 stack and on the tests in this tree.
+   No external audit has covered witness v6. The Halborn Phase 2 condition of
+   this rule holds for every other deployment on this page.
 
    `DEPLOYMENT_CTV`, `DEPLOYMENT_APO` and `DEPLOYMENT_CSFS` are outside this
    exception. No verdict of witness v6 depends on them. They gate witness v11, where each
@@ -186,10 +195,15 @@ Guard: `latticefold_tests.cpp::mainnet_latticefold_deployment_never_active`.
 
 ---
 
-## Dormant with machinery — activation candidates
+## Post-launch with machinery: scheduled or activation candidates
 
-All of these are `nStartTime=0 / nTimeout=0` and `nActivationHeight =
-NOT_SCHEDULED` on **all four networks**.
+On mainnet all of these are `nStartTime=0 / nTimeout=0`, and each holds
+`nActivationHeight = NOT_SCHEDULED` except the three witness v6 deployments
+(`DEPLOYMENT_P2WSH_DILITHIUM`, `DEPLOYMENT_V6_CONTROLFLOW` and
+`DEPLOYMENT_DILITHIUM_KEYHASH`), which hold block 131000. On testnet, regtest
+and stagenet each is `ALWAYS_ACTIVE` with `nActivationHeight = 0`, except
+`DEPLOYMENT_SOQUOBSCURA`, which is `nStartTime=0 / nTimeout=0` and
+`NOT_SCHEDULED` on all four networks.
 
 ### `DEPLOYMENT_SOQUOBSCURA` (bit 5)
 Confidential transactions. Gates witness v4 (confidential SOQ) and, compounded
@@ -292,13 +306,15 @@ of the atomic swap, and with them `OP_CAT` and the nine restored byte and
 arithmetic opcodes.
 
 **Preconditions:**
-1. ☐ **An audit that is not currently scheduled.** This is called out explicitly
-   in `b4b8fddab` as an additional block beyond the deployment being inactive.
+1. **An audit: the project's own; no external audit.** `b4b8fddab` named an
+   audit as a condition beyond the deployment being inactive. The height was set
+   on the project's own review of the witness v6 stack and on the tests in this
+   tree. No external audit has covered witness v6, and none is scheduled.
 2. ☐ ⛔ The witness-version allocation must be re-derived from `interpreter.cpp`
    before any adjacent version is allocated. A v6 collision with P2WSH-Dilithium
    was green in CI once already and forced a reallocation to v10. Never derive
    the free list from a document.
-3. ☐ **The audit scope must include every opcode reachable from `EvalScript`,
+3. **The review's scope includes every opcode reachable from `EvalScript`,
    beyond the covenant set.** A v6 witnessScript executes with the live flag
    set, and `SCRIPT_VERIFY_PAT` is always on. `VerifyScript` refuses a v6
    witnessScript that holds `OP_CHECKPATAGG`, an asset opcode or a proof opcode
@@ -323,17 +339,21 @@ arithmetic opcodes.
 `OP_EQUALVERIFY` inside v6 `EvalScript`, for timelocked branches and HTLCs.
 
 **Preconditions:**
-1. ☐ Cannot precede `DEPLOYMENT_P2WSH_DILITHIUM`: it extends v6 script execution,
-   so activating it first has no meaning.
-2. ☐ Halborn Phase 2 clearance for the restored control-flow surface.
+1. ✅ Cannot precede `DEPLOYMENT_P2WSH_DILITHIUM`: it extends v6 script execution,
+   so activating it first has no meaning. The two hold one height, and a node
+   whose heights differ refuses to start.
+2. Halborn Phase 2 clearance for the restored control-flow surface: not
+   obtained. The surface is in the project's own review of witness v6 (rule 3);
+   no external audit has covered it.
 
 ### `DEPLOYMENT_DILITHIUM_KEYHASH` (bit 12)
 `OP_CHECKDILITHIUMKEYHASH`: key-committed Dilithium verification, for the
 2-of-2 and the HTLC of the atomic swap.
 
 **Preconditions:**
-1. ☐ Halborn Phase 2 clearance.
-2. ☐ Committed-keyhash tests green (`dilithium_keyhash_committed_tests.cpp`).
+1. Halborn Phase 2 clearance: not obtained. The opcode is in the project's own
+   review of witness v6 (rule 3); no external audit has covered it.
+2. ✅ Committed-keyhash tests green (`dilithium_keyhash_committed_tests.cpp`).
 
 ### `DEPLOYMENT_UTXO_COST` (bit 11)
 SOQ-ARCH-003, consensus-enforced minimum UTXO value.

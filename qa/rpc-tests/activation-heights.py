@@ -10,18 +10,19 @@
 # regtest argument -activationheight=<deployment>:<height>. A deployment is
 # active for a block iff the block's height is at or above the stored number
 # (Consensus::DeploymentActiveAtHeight); 2147483647 is the stored number of a
-# deployment with no height (BIP9Deployment::NOT_SCHEDULED), which mainnet
-# holds for the three reported here and which the JSON prints as it is.
+# deployment with no height (BIP9Deployment::NOT_SCHEDULED), which the JSON
+# prints as it is. The three reported here are the deployments of witness
+# version 6, and a node holds one height for the three.
 #
 # Covered: the number and the startup line for a height, for 2147483647, for
-# regtest's default of 0, for a given 0 and for three different heights on one
-# node; the first block the rule is enforced in, with a witness v6 output
-# whose witness script is not the committed one, spent in a block at the
-# height minus one and refused in a block at the height, by the block check
-# and by the mempool, which judges for the next block; the same block accepted
-# by a node that holds no height; and the argument's refusals: a name the node
-# does not report, a malformed value, a height out of range, one deployment
-# named twice, and any network other than regtest.
+# regtest's default of 0 and for a given 0; the first block the rules are
+# enforced in, with one witness v6 spend per deployment that only that
+# deployment's rule refuses, each taken by the mempool and by a block at the
+# height minus one and refused by both at the height, and the three connected
+# in one block by a node that holds no height; the startup refusal of three
+# heights that are not one number; and the argument's refusals: a name the
+# node does not report, a malformed value, a height out of range, one
+# deployment named twice, and any network other than regtest.
 #
 
 import hashlib
@@ -45,14 +46,41 @@ NOT_SCHEDULED = 2147483647
 # at HEIGHT - 1 and HEIGHT.
 HEIGHT = 70
 
-# The witness script the outputs commit to, OP_1, and the one that is revealed
-# in its place, OP_2.
+# One witness script per deployment, each the script of two outputs. Every
+# spend below reveals a script and no other item. Before the height no script
+# runs. From the height:
+#   p2wsh_dilithium    the output commits to OP_1 and the spend reveals OP_2:
+#                      the version gate compares the script with the program.
+#   dilithium_keyhash  OP_1 OP_CHECKDILITHIUMKEYHASH (0xb6), revealed as
+#                      committed: the opcode does nothing while its flag is
+#                      clear, and leaves the 1; with the flag set it finds no
+#                      operands.
+#   v6_controlflow     OP_1 OP_DROP, revealed as committed: OP_DROP does
+#                      nothing while its flag is clear, and leaves the 1; with
+#                      the flag set the stack ends empty.
+# activation_heights_tests (the_boundary_scripts_turn_on_their_own_flag) holds
+# each verdict to its own flag.
 COMMITTED_SCRIPT = b'\x51'
 OTHER_SCRIPT = b'\x52'
-V6_OUTPUT = CScript([OP_6, hashlib.sha256(COMMITTED_SCRIPT).digest()])
+KEYHASH_SCRIPT = b'\x51\xb6'
+DROP_SCRIPT = b'\x51\x75'
+# The outputs of the funding coinbase, in pairs: the first of a pair is spent
+# at HEIGHT - 1 and the second at HEIGHT.
+FUNDED_SCRIPTS = [COMMITTED_SCRIPT, COMMITTED_SCRIPT, KEYHASH_SCRIPT, KEYHASH_SCRIPT, DROP_SCRIPT, DROP_SCRIPT]
 # A witness v1 output for the spends to pay.
 PLAIN_OUTPUT = CScript([OP_1, b'\x11' * 32])
 MISMATCH = "mandatory-script-verify-flag-failed (Witness program hash mismatch)"
+KEYHASH_REFUSAL = "mandatory-script-verify-flag-failed (Operation not valid with the current stack size)"
+DROP_REFUSAL = "mandatory-script-verify-flag-failed (Script evaluated without error but finished with a false/empty top stack element)"
+# The deployment, the script revealed at each height, and the refusal at HEIGHT.
+CASES = [('p2wsh_dilithium', OTHER_SCRIPT, MISMATCH),
+         ('dilithium_keyhash', KEYHASH_SCRIPT, KEYHASH_REFUSAL),
+         ('v6_controlflow', DROP_SCRIPT, DROP_REFUSAL)]
+DIFFERENT_HEIGHTS = "The activation heights of p2wsh_dilithium (%d), dilithium_keyhash (%d) and v6_controlflow (%d) differ"
+
+
+def v6_output(witness_script):
+    return CScript([OP_6, hashlib.sha256(witness_script).digest()])
 
 
 def heights(a, b, c):
@@ -92,7 +120,7 @@ class ActivationHeightsTest(BitcoinTestFramework):
     def setup_network(self, split=False):
         self.is_network_split = False
         # Node 0 holds the three at HEIGHT, as a release that schedules them
-        # does. Node 1 holds none, as mainnet does today. They are never
+        # does. Node 1 holds no height (mainnet holds 131000). They are never
         # connected: each is given the other's blocks by submitblock. -par=1
         # checks scripts on the validation thread, where a block's refusal
         # keeps the script error (CheckInputs without a check queue).
@@ -193,10 +221,10 @@ class ActivationHeightsTest(BitcoinTestFramework):
         assert '"activation_heights"' in described
         assert "2147483647 = not scheduled" in described
 
-        # 1. Block 1 pays two witness v6 outputs from its coinbase, both
-        #    committing to COMMITTED_SCRIPT. Both nodes connect it and the
-        #    blocks that follow, up to HEIGHT - 2.
-        funding_block = self.build_block(scheduled, t, [CTxOut(4 * COIN // 10, V6_OUTPUT), CTxOut(4 * COIN // 10, V6_OUTPUT)])
+        # 1. Block 1 pays six witness v6 outputs from its coinbase, two for
+        #    each deployment's script (FUNDED_SCRIPTS). Both nodes connect it
+        #    and the blocks that follow, up to HEIGHT - 2.
+        funding_block = self.build_block(scheduled, t, [CTxOut(4 * COIN // 10, v6_output(script)) for script in FUNDED_SCRIPTS])
         funding = funding_block.vtx[0]
         for node in self.nodes:
             assert_equal(node.submitblock(bytes_to_hex_str(funding_block.serialize())), None)
@@ -206,33 +234,45 @@ class ActivationHeightsTest(BitcoinTestFramework):
             assert_equal(node.getblockcount(), HEIGHT - 2)
             assert_equal(node.getbestblockhash(), scheduled.getbestblockhash())
 
-        # 2. Below the height a witness v6 output is spendable by anyone. A
-        #    spend of the first output that reveals OTHER_SCRIPT enters the
-        #    mempool at tip HEIGHT - 2, where the next block is HEIGHT - 1,
-        #    and a block at HEIGHT - 1 that carries it connects.
-        early = spend(funding, 0, OTHER_SCRIPT)
-        assert_equal(scheduled.sendrawtransaction(bytes_to_hex_str(early.serialize_with_witness())), early.hash)
-        assert_equal(scheduled.getrawmempool(), [early.hash])
-        below = self.build_block(scheduled, t, [CTxOut(COIN // 2, PLAIN_OUTPUT)], [early])
+        # 2. Below the height a witness v6 output is spendable by anyone and
+        #    no script runs. One spend for each deployment, of the first
+        #    output of its pair, enters the mempool at tip HEIGHT - 2, where
+        #    the next block is HEIGHT - 1, and a block at HEIGHT - 1 that
+        #    carries the three connects.
+        early = [spend(funding, 2 * i, revealed) for i, (_, revealed, _) in enumerate(CASES)]
+        for tx in early:
+            assert_equal(scheduled.sendrawtransaction(bytes_to_hex_str(tx.serialize_with_witness())), tx.hash)
+        assert_equal(sorted(scheduled.getrawmempool()), sorted(tx.hash for tx in early))
+        below = self.build_block(scheduled, t, [CTxOut(COIN // 2, PLAIN_OUTPUT)], early)
         for node in self.nodes:
             assert_equal(node.submitblock(bytes_to_hex_str(below.serialize(True))), None)
             assert_equal(node.getblockcount(), HEIGHT - 1)
             assert_equal(node.getbestblockhash(), below.hash)
-        assert early.hash in scheduled.getblock(below.hash)['tx']
+        for tx in early:
+            assert tx.hash in scheduled.getblock(below.hash)['tx']
         assert_equal(scheduled.getrawmempool(), [])
 
-        # 3. At the height the same spend of the second output is refused:
-        #    by the mempool at tip HEIGHT - 1, where the next block is HEIGHT,
-        #    and in a block at HEIGHT, which the node does not connect.
-        late = spend(funding, 1, OTHER_SCRIPT)
-        assert_raises_jsonrpc(-26, MISMATCH, scheduled.sendrawtransaction, bytes_to_hex_str(late.serialize_with_witness()))
-        at_height = self.build_block(scheduled, t, [CTxOut(COIN // 2, PLAIN_OUTPUT)], [late])
+        # 3. At the height the same spend of the second output of each pair
+        #    is refused, each for its own deployment's reason: by the mempool
+        #    at tip HEIGHT - 1, where the next block is HEIGHT, and in a block
+        #    at HEIGHT that carries it alone, which the node does not connect.
+        #    The three reasons differ, so the three rules begin in one block.
+        late = [spend(funding, 2 * i + 1, revealed) for i, (_, revealed, _) in enumerate(CASES)]
+        assert_equal(len(set(refusal for _, _, refusal in CASES)), len(CASES))
+        for tx, (name, _, refusal) in zip(late, CASES):
+            assert_raises_jsonrpc(-26, refusal, scheduled.sendrawtransaction, bytes_to_hex_str(tx.serialize_with_witness()))
+            alone = self.build_block(scheduled, t, [CTxOut(COIN // 2, PLAIN_OUTPUT)], [tx])
+            assert_equal(scheduled.submitblock(bytes_to_hex_str(alone.serialize(True))), refusal)
+            assert_equal(scheduled.getblockcount(), HEIGHT - 1)
+            assert_equal(scheduled.getbestblockhash(), below.hash)
+        assert_equal(scheduled.getrawmempool(), [])
+
+        # 4. The node that holds no height connects one block at HEIGHT with
+        #    the three spends: nothing but the height separates the two
+        #    nodes. The node that holds the height refuses that block.
+        at_height = self.build_block(scheduled, t, [CTxOut(COIN // 2, PLAIN_OUTPUT)], late)
         assert_equal(scheduled.submitblock(bytes_to_hex_str(at_height.serialize(True))), MISMATCH)
         assert_equal(scheduled.getblockcount(), HEIGHT - 1)
-        assert_equal(scheduled.getbestblockhash(), below.hash)
-
-        # 4. The node that holds no height connects that block: nothing but
-        #    the height separates the two nodes.
         assert_equal(unscheduled.submitblock(bytes_to_hex_str(at_height.serialize(True))), None)
         assert_equal(unscheduled.getblockcount(), HEIGHT)
         assert_equal(unscheduled.getbestblockhash(), at_height.hash)
@@ -247,22 +287,33 @@ class ActivationHeightsTest(BitcoinTestFramework):
         assert rightful.hash in scheduled.getblock(enforced.hash)['tx']
 
         # 6. A node with no argument reports regtest's own heights, 0 for the
-        #    three. A node given three different heights reports each
-        #    deployment's own: every value sets one deployment and no other.
-        reported, log = self.started_then_stopped(2, [])
-        assert_equal(reported, heights(0, 0, 0))
-        for line in startup_lines(0, 0, 0):
-            assert_equal(log.count(line), 1)
-        reported, log = self.started_then_stopped(3, arguments(11, NOT_SCHEDULED, 13))
-        assert_equal(reported, heights(11, NOT_SCHEDULED, 13))
-        for line in startup_lines(11, NOT_SCHEDULED, 13):
-            assert_equal(log.count(line), 1)
-        #    0 is the lowest height the argument takes: a node given 0 for
-        #    the three starts and reports 0.
-        reported, log = self.started_then_stopped(5, arguments(0, 0, 0))
-        assert_equal(reported, heights(0, 0, 0))
-        for line in startup_lines(0, 0, 0):
-            assert_equal(log.count(line), 1)
+        #    three. 0 is the lowest height the argument takes: a node given 0
+        #    for the three starts and reports 0, and so does a node given 0
+        #    for one of them, which is the number the other two hold.
+        for i, args in ((2, []), (5, arguments(0, 0, 0)), (6, ["-activationheight=dilithium_keyhash:0"])):
+            reported, log = self.started_then_stopped(i, args)
+            assert_equal(reported, heights(0, 0, 0))
+            for line in startup_lines(0, 0, 0):
+                assert_equal(log.count(line), 1)
+
+        # 6a. A node holds one height for the three deployments of witness
+        #    version 6. Each value of the argument sets one deployment, and a
+        #    node whose three heights are not one number once its values are
+        #    read does not start: three different heights, one that differs
+        #    from the other two in each position, and no height beside two.
+        for a, b, c in ((11, NOT_SCHEDULED, 13), (HEIGHT + 1, HEIGHT, HEIGHT), (HEIGHT, HEIGHT - 1, HEIGHT),
+                        (HEIGHT, HEIGHT, HEIGHT + 1), (NOT_SCHEDULED, 0, 0), (HEIGHT, HEIGHT, NOT_SCHEDULED)):
+            printed = self.refused(3, arguments(a, b, c))
+            assert DIFFERENT_HEIGHTS % (a, b, c) in printed, printed
+        #    One deployment named alone leaves the other two at regtest's 0.
+        for i, name in enumerate(DEPLOYMENTS):
+            expected = [0, 0, 0]
+            expected[i] = HEIGHT
+            printed = self.refused(3, ["-activationheight=%s:%d" % (name, HEIGHT)])
+            assert DIFFERENT_HEIGHTS % tuple(expected) in printed, printed
+        #    The command line and the configuration file are read together.
+        printed = self.refused(3, arguments(HEIGHT, HEIGHT, HEIGHT)[:2], conf=["activationheight=v6_controlflow:%d" % (HEIGHT + 1)])
+        assert DIFFERENT_HEIGHTS % (HEIGHT, HEIGHT, HEIGHT + 1) in printed, printed
 
         # 7. The argument's refusals on regtest. A name must be one the node
         #    reports: "usdsoq" and "segwit" are deployments, and are refused

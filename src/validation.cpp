@@ -741,8 +741,8 @@ static unsigned int NextBlockDeploymentScriptFlags()
     // no-ops at the mempool — e.g. OP_CLTV in a v6 script wrongly passes a spend below its
     // lock time that ConnectBlock rejects. OR-in the V6 flags gated by their
     // height-activation (p96/Option D), mirroring ConnectBlock: they are height-0 on
-    // stagenet/regtest and NOT_SCHEDULED (never) on mainnet, so this adds NOTHING on mainnet
-    // until activation — keeping mempool policy consistent with consensus.
+    // stagenet/regtest and begin together at block 131,000 on mainnet, so this adds NOTHING
+    // on mainnet below that height — keeping mempool policy consistent with consensus.
     // Evaluated for the NEXT block (tip height + 1), which is what these txs would land in.
     const int nNextHeight = chainActive.Height() + 1;
     const Consensus::Params& cons = Params().GetConsensus(nNextHeight);

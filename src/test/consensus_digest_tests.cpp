@@ -825,8 +825,15 @@ BOOST_AUTO_TEST_CASE(consensus_digest_is_pinned)
     // not move in the commits that changed the script rules of witness
     // version 6 either, so no absorbed verdict changed with them. Those
     // verdicts are held by witness_v6_narrowing_tests.
+    //
+    // Moved from 694e63e4... when the three deployments of witness version 6
+    // took their mainnet activation height, block 131,000 (chainparams.cpp,
+    // CMainParams: DEPLOYMENT_P2WSH_DILITHIUM, DEPLOYMENT_DILITHIUM_KEYHASH and
+    // DEPLOYMENT_V6_CONTROLFLOW, each from NOT_SCHEDULED). A RULE change, and
+    // the only absorbed input that moved: with the three lines put back to
+    // NOT_SCHEDULED the value at this commit is 694e63e4... again.
     const std::string expected =
-        "694e63e405a25b1897a673d77f348a7d4f2c4515cc91b7f89ea011e5ea01304f";
+        "dd95922de6cfdcc4ccbbf08b47f30d5e644aea9aeba78dc14bb3d6f5cc54aa71";
 
     BOOST_CHECK_MESSAGE(digest.ToString() == expected,
         "consensus digest is " + digest.ToString() + ", expected " + expected +

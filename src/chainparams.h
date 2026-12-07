@@ -62,6 +62,12 @@ public:
         return *(pConsensusRoot->GetConsensus(nTargetHeight));
     }
 
+    /**
+     * Every tier GetConsensus can return, lowest heights first: the tree
+     * rooted at pConsensusRoot, walked through pLeft and pRight.
+     */
+    std::vector<const Consensus::Params*> ConsensusTiers() const;
+
     const CMessageHeader::MessageStartChars& MessageStart() const { return pchMessageStart; }
     int GetDefaultPort() const { return nDefaultPort; }
 
@@ -164,6 +170,21 @@ void UpdateRegtestActivationHeight(Consensus::DeploymentPos d, int nActivationHe
  * VersionBitsDeploymentInfo entry.
  */
 static const Consensus::DeploymentPos REPORTED_ACTIVATION_HEIGHTS[] = {
+    Consensus::DEPLOYMENT_P2WSH_DILITHIUM,
+    Consensus::DEPLOYMENT_DILITHIUM_KEYHASH,
+    Consensus::DEPLOYMENT_V6_CONTROLFLOW,
+};
+
+/**
+ * The deployments of witness version 6: the version gate, the key-hash check
+ * and the control-flow set. A node holds one activation height for the three
+ * in every consensus tier (doc/specifications/WITNESS_VERSION_FORK_CLASS.md,
+ * section 3a): between two heights a version 6 script runs with one opcode
+ * family doing nothing, and the later height then accepts spends the earlier
+ * one refused. WitnessV6ActivationHeightsAgree (init.h) reads the rule at
+ * startup.
+ */
+static const Consensus::DeploymentPos WITNESS_V6_DEPLOYMENTS[] = {
     Consensus::DEPLOYMENT_P2WSH_DILITHIUM,
     Consensus::DEPLOYMENT_DILITHIUM_KEYHASH,
     Consensus::DEPLOYMENT_V6_CONTROLFLOW,
