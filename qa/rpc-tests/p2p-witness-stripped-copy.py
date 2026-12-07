@@ -12,7 +12,9 @@
 #
 # Two nodes that are not connected. The first runs with -acceptnonstdtxn=0, as
 # mainnet does. The second runs with regtest's default and relays transactions
-# that are not standard. Each wallet signs spends of witness v1 outputs, the
+# that are not standard, and it takes transactions that pay no fee
+# (-limitfreerelay, -relaypriority=0), so that case 8 reaches the check of
+# the inputs' values. Each wallet signs spends of witness v1 outputs, the
 # single-key form. Regtest holds witness v6 active from height 0.
 #
 # Covered, on the first node:
@@ -33,6 +35,14 @@
 # On the second node:
 # 7. The copy of 6 reaches the scripts, which refuse it. The node disconnects
 #    the peer, and accepts the transaction as signed from a second peer.
+# 8. A copy whose outputs exceed its inputs. No witness makes it valid, and the
+#    check of CheckInputs that runs no script refuses it too, so the refusal
+#    is not marked and the id is recorded: the node does not ask for it when
+#    the second peer announces it.
+# 9. A copy of a child with a scriptSig and no witness arrives before its
+#    parent and is held as an orphan. When the parent comes, the scripts
+#    refuse the orphan, the node disconnects its sender, and the child as
+#    signed is then accepted from the second peer.
 #
 
 import hashlib
@@ -106,21 +116,23 @@ class WitnessStrippedCopyTest(BitcoinTestFramework):
         # -bind=127.0.0.1 makes the peers' address a local one, which the node
         # disconnects and does not ban, so one scored peer does not close the others.
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir,
-                                 [["-acceptnonstdtxn=0", "-bind=127.0.0.1"], ["-bind=127.0.0.1"]])
+                                 [["-acceptnonstdtxn=0", "-bind=127.0.0.1"],
+                                  ["-bind=127.0.0.1", "-limitfreerelay=100000", "-relaypriority=0"]])
         # On the first node: one peer for each copy, and the second peer.
         self.senders = [Peer() for _ in range(6)]
         self.second = Peer()
         for peer in self.senders + [self.second]:
             peer.add_connection(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], peer,
                                          services=NODE_NETWORK | NODE_WITNESS))
-        # On the node that relays transactions that are not standard.
-        self.loose_sender = Peer()
+        # On the node that relays transactions that are not standard: one
+        # peer for each copy, and the second peer.
+        self.loose_senders = [Peer() for _ in range(3)]
         self.loose_second = Peer()
-        for peer in (self.loose_sender, self.loose_second):
+        for peer in self.loose_senders + [self.loose_second]:
             peer.add_connection(NodeConn('127.0.0.1', p2p_port(1), self.nodes[1], peer,
                                          services=NODE_NETWORK | NODE_WITNESS))
         NetworkThread().start()
-        for peer in self.senders + [self.second, self.loose_sender, self.loose_second]:
+        for peer in self.senders + [self.second] + self.loose_senders + [self.loose_second]:
             peer.wait_for_verack()
 
     def signed_spend(self, node, coin, script_sig=b''):
@@ -262,11 +274,48 @@ class WitnessStrippedCopyTest(BitcoinTestFramework):
         #    such rule, and the copy reaches the scripts, which refuse a
         #    witness v1 spend with no witness. The node accepts the
         #    transaction as signed from the second peer.
-        with_script_sig = self.signed_spend(loose, loose.listunspent()[0], PUSH_ZERO)
-        self.refused_copy(loose, self.loose_sender, with_script_sig, SCRIPTS)
+        loose_coins = loose.listunspent()
+        with_script_sig = self.signed_spend(loose, loose_coins[0], PUSH_ZERO)
+        self.refused_copy(loose, self.loose_senders[0], with_script_sig, SCRIPTS)
         self.loose_second.send_and_ping(msg_witness_tx(with_script_sig))
         assert with_script_sig.hash in loose.getrawmempool(), \
             "the node did not accept the transaction after its scripts refused a copy without its witness"
+
+        # 8. Outputs above inputs. The second peer announces the refused id
+        #    and then the id of a transaction the node does not hold. The two
+        #    are asked for in the order announced, so once the second is asked
+        #    for, a request for the first would have come.
+        too_much = self.signed_spend(loose, loose_coins[1], PUSH_ZERO)
+        too_much.vout[0].nValue = int(loose_coins[1]["amount"] * COIN) + COIN
+        too_much.rehash()
+        self.refused_copy(loose, self.loose_senders[1], too_much, b'bad-txns-in-belowout')
+        unknown = self.signed_spend(loose, loose_coins[2])
+        self.loose_second.send_message(msg_inv(inv=[CInv(1, too_much.sha256)]))
+        self.loose_second.send_message(msg_inv(inv=[CInv(1, unknown.sha256)]))
+        self.loose_second.wait_for_request(unknown.sha256)
+        with mininode_lock:
+            assert too_much.sha256 not in self.loose_second.requested, \
+                "the node asked for a transaction whose inputs it had refused"
+        self.loose_second.send_and_ping(msg_witness_tx(unknown))
+        assert unknown.hash in loose.getrawmempool()
+
+        # 9. The orphan path. The copy of the child passes CheckTransaction
+        #    on its scriptSig and waits for its parent. The parent's
+        #    acceptance runs the orphan, whose refusal by the scripts is of
+        #    the missing witness.
+        parent = self.signed_spend(loose, loose_coins[3])
+        child = self.signed_spend(loose, self.output_of(loose, parent), PUSH_ZERO)
+        orphan_sender = self.loose_senders[2]
+        orphan_sender.send_and_ping(msg_tx(self.without_witness(child)))
+        with mininode_lock:
+            assert_equal(orphan_sender.rejects, [])
+        self.loose_second.send_and_ping(msg_witness_tx(parent))
+        assert parent.hash in loose.getrawmempool()
+        orphan_sender.wait_for_close()
+        assert child.hash not in loose.getrawmempool()
+        self.loose_second.send_and_ping(msg_witness_tx(child))
+        assert child.hash in loose.getrawmempool(), \
+            "the node did not accept the child after the scripts refused its copy held as an orphan"
 
 
 if __name__ == '__main__':
