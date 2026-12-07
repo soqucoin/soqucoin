@@ -544,7 +544,7 @@ and a release sets the activation height:
 | **CTV** | `OP_CHECKTEMPLATEVERIFY` (0xb3) | — | 7 | BIP 119 covenant hash; enables L2SOQ settlement | Advisable |
 | **Lattice-BP++** | `OP_LATTICEBP_RANGEPROOF` (0xfa) | v4 (`OP_4`) | 5 | Code complete, 16/16 tests pass | Phase 2 (Halborn) |
 | **USDSOQ** | `OP_USDSOQ_MINT/BURN/FREEZE` | v5 (`OP_5`) | 6 | Full lifecycle proven live on stagenet (July 2026) | Phase 2 (Halborn) |
-| **L2SOQ / P2WSH-Dilithium** | 2-of-2 Dilithium P2WSH + CTV/CSV | v6 (`OP_6`) | 10 | Live on stagenet (Lightning stack) | Post-L1 mainnet audit |
+| **L2SOQ / P2WSH-Dilithium** | 2-of-2 Dilithium P2WSH + CTV/CSV | v6 (`OP_6`) | 10 | Scheduled on mainnet at block 131,000; active on the test networks | The project's own review; no external audit |
 | **UTXO Cost** | Min output value enforcement | — (output value) | 11 | Dormant (mainnet), active (test networks) | Phase 2 audit |
 
 **Lattice-BP++ (SOQ-P003)**: Verifies lattice-based range proofs (Module-LWE/SIS, n=256, q=8380417, k=4)

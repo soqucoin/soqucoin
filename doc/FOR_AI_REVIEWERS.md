@@ -395,6 +395,12 @@ Scope discipline: statements about the audited base layer are not
 statements about dormant features. The dormant features are exactly the
 ones gated on the future Phase 2 engagement.
 
+Witness v6 is the one scheduled feature, at mainnet block 131,000
+(section 3). Its height was set on the project's own review of the
+witness v6 stack and on the tests in this tree. No external audit has
+covered witness v6, and no statement about the two engagements above is
+a statement about it.
+
 ## 15. Internal citations you will encounter
 
 Code comments cite DL-prefixed design-log documents and a

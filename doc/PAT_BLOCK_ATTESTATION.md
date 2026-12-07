@@ -96,7 +96,7 @@ v11 script are not. The public documentation must state the contract in that for
 
 ### The v6 note
 
-v6 (P2WSH-Dilithium, dormant, pending audit) executes an arbitrary
+v6 (P2WSH-Dilithium, scheduled on mainnet at block 131,000) executes an arbitrary
 witnessScript. Signature checks inside it are data-dependent: their number and
 their inputs are known only by executing the script. Including v6 would require
 the attestation to re-execute scripts during commitment computation, which is a

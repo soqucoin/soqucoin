@@ -150,6 +150,10 @@ Like Dogecoin, Soqucoin uses **perpetual tail emission** (no supply cap) to:
 | **Scheduling** | Activation height published in a released binary | Release notes |
 | **Activation** | Consensus enforcement begins at the height | Height-based |
 
+Witness v6 took its height on the project's own security review and tests. No
+independent review has covered it. The audit phase above is the condition for
+every deployment that is still dormant.
+
 ### Current Deployments
 
 | Feature | Status | Activation |
@@ -160,7 +164,7 @@ Like Dogecoin, Soqucoin uses **perpetual tail emission** (no supply cap) to:
 | PAT | ✅ ACTIVE | Always-active |
 | LatticeFold+ (`OP_CHECKFOLDPROOF`, witness v3) | ⛔ DEPRECATED | Deployment does not activate on any network; successor SoquObscura |
 | SoquObscura (supersedes Lattice-BP++) | ◻ RESEARCH | `NOT_SCHEDULED` on every network; subject to the second external audit phase before any activation |
-| P2WSH-Dilithium, Dilithium Keyhash, V6 Control Flow (witness v6) | 🟡 SCHEDULED on mainnet | Flag-day height 131,000, one height for the three (active on test networks) |
+| P2WSH-Dilithium, Dilithium Keyhash, V6 Control Flow (witness v6) | 🟡 SCHEDULED on mainnet | Flag-day height 131,000, one height for the three (active on test networks). Set on the project's own review and tests; no external audit has covered witness v6 |
 | USDSOQ, CTV, APO, CSFS, UTXO Cost | 🟡 DORMANT on mainnet | Flag-day height, set after audit clearance (active on test networks) |
 
 ---
