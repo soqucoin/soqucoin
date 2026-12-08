@@ -1,0 +1,293 @@
+Soqucoin Core 2.7.0
+===================
+
+Soqucoin Core 2.7.0 is a scheduled consensus release for mainnet. It is also a
+maintenance release for every network.
+
+From mainnet block 131,000 three deployments are active together. They are
+`p2wsh_dilithium`, `dilithium_keyhash` and `v6_controlflow`. Together they
+enforce the rules of witness version 6. On testnet, regtest and stagenet the
+three stay active from height 0.
+
+Witness version 11 stays dormant on mainnet. Its three deployments (CTV, APO
+and CSFS) hold no height there.
+
+A miner on a 2.7.0 node needs to change nothing. Its templates follow the new
+rules. They also carry a second release mark, bit 9 of the block version. A
+pool that pins the version literal takes it from the template instead.
+
+Block 131,000 is expected about 13 January 2027. The date assumes 1,384
+blocks a day, the rate of the seven days to 8 December. A higher block rate
+brings the date forward.
+
+Every node operator upgrades before block 131,000. A pool upgrades the node
+behind its templates too.
+
+What a node on an earlier release meets at block 131,000
+--------------------------------------------------------
+
+A 2.6.x node holds no height for witness version 6. It never enforces the
+version's rules. From block 131,000 it accepts a spend of a version 6 output
+that 2.7.0 refuses. It relays such a spend. A producer on 2.6.x mines it from
+its own templates. The producer needs no change to its own policy for that.
+
+What follows depends on the hash power that runs 2.7.0.
+
+- With most of the hash power on 2.7.0, the producer on 2.6.x loses each such
+  block. Nodes on 2.6.x follow its branch for a time. They move back once the
+  2.7.0 branch has more work. A confirmation seen on the abandoned branch is
+  undone.
+- With less of the hash power on 2.7.0, the refused branch can stay heavier.
+  The 2.7.0 nodes then stop at the block before the refused one. They extend
+  only what 2.7.0 producers build. The version 6 rules do not hold on the
+  heavier branch.
+- The finality horizon ends the choice after 288 blocks. Once the refused
+  branch is 288 blocks long, a 2.6.x node never moves back. It keeps that
+  branch however heavy the 2.7.0 branch becomes. It recovers only by hand, as
+  below.
+
+A node upgraded after it connected such a block stays on it. Blocks already
+connected are not checked again. Its operator runs `invalidateblock` on the
+hash of the earliest block that 2.7.0 refuses. The node then moves to the
+2.7.0 branch.
+
+Upgrading every node and every template source before block 131,000 avoids
+all of this.
+
+The height can move once
+------------------------
+
+At block 121,000 the share of 2.7.0 blocks is read. The share counts the last
+1,000 blocks that carry the 2.7.0 release mark. Block 121,000 is expected about
+6 January 2027 at the rate above.
+
+Below 90 percent a point release is cut that day. It moves the height later.
+
+Every operator installs that point release the day it appears. A 2.7.0 node
+that skips it keeps block 131,000. From there it refuses blocks that the point
+release accepts.
+
+Upgrading
+---------
+
+Stop the running daemon. Replace `soqucoind` and `soqucoin-cli`. Start it
+again.
+
+The data directory carries over on every network. The peer-to-peer protocol
+version is unchanged. The wallet file and every on-disk format are unchanged.
+The upgrade is a binary replacement. It needs no reindex and no migration.
+
+The node now refuses to start on some block assembly settings (see "Block
+assembly" below). Check `-blocklaneweight`, `-blockbulktxfee` and `-blockmintxfee` in
+`soqucoin.conf` before the restart.
+
+To confirm after the restart:
+
+    soqucoin-cli getnetworkinfo | grep subversion
+    soqucoin-cli getblockchaininfo | grep -A3 activation_heights
+
+One line shows `"subversion": "/Soqucoin Core:2.7.0/"`. The other shows
+`activation_heights` with 131000 for each of the three deployments. The startup
+log carries one line for each:
+
+    Deployment p2wsh_dilithium: active from height 131000
+
+A node built from the `main` branch before this tag reports 2.6.1. One built
+after pull request 174 (`dd5c2db87`) sets the bit 9 mark. One built after pull
+request 179 (`3d3c30830`) carries the height as well. Neither is this release.
+Rebuild from the `v2.7.0` tag or install the release build.
+
+Notable changes
+---------------
+
+### Witness version 6 from block 131,000
+
+`nActivationHeight` is 131,000 on mainnet for the three deployments. Testnet,
+regtest and stagenet keep height 0. Below block 131,000 a 2.7.0 node accepts
+the same mainnet blocks as a 2.6.1 node.
+
+From the height a spend of a version 6 output reveals the committed
+witnessScript. The script must run to a single true item. The rules it runs
+under:
+
+- The script may hold only the opcodes version 6 executes. Any other byte is
+  refused before execution. A byte in a branch not taken is refused too. The
+  set is the pushes and these opcodes:
+
+      IF NOTIF ELSE ENDIF DROP SIZE EQUAL EQUALVERIFY SHA256
+      CHECKLOCKTIMEVERIFY CHECKSEQUENCEVERIFY CHECKDILITHIUMKEYHASH
+      CAT SUBSTR LEFT RIGHT AND OR XOR MUL DIV MOD
+
+- `OP_SIZE` pushes the length of the top item. The hashed time-lock template
+  now holds its preimage to 32 bytes with `OP_SIZE 32 OP_EQUALVERIFY`.
+- `OP_CHECKSEQUENCEVERIFY` follows BIP 112. It fails below transaction version
+  2. It fails on an input whose sequence carries the disable flag.
+- A witness holds at most 1,000 satisfaction items. Each item is at most
+  2,421 bytes. That size fits an ML-DSA-44 signature with its hash type.
+- The key-hash check refuses the anyprevout hash types.
+- `OP_CHECKTEMPLATEVERIFY` and `OP_CHECKSIGFROMSTACK` are refused in a version 6
+  script.
+- `OP_MUL` fails on the product `INT64_MIN`.
+- A node checks at startup that the three deployments share one height. It
+  stops with an error when they differ.
+
+Script evaluation also changed in ways that change no verdict. Script numbers
+are encoded through unsigned arithmetic. The conditional stack answers in
+constant time at any depth. The template hash parts are computed once for each
+transaction.
+
+### Relay rules
+
+No block is refused for any rule below. The top five apply where standardness
+is required, as on mainnet and stagenet.
+
+- A spend of an output of a dormant witness version is refused with
+  `dormant-witness-version`. After the tip moves back the mempool drops what
+  the next block's output rule refuses.
+- An input that spends a witness program with a non-empty scriptSig is
+  refused with `witness-scriptsig-not-empty`.
+- A version 6 or 11 script with more than 16 hash opcodes is non-standard.
+- A standard version 6 witness holds at most 100 satisfaction items. Its
+  witnessScript is at most 3,600 bytes. Every other item is at most 80 bytes.
+  An item of the size of an ML-DSA-44 signature or key is also standard.
+- The last item of a version 6 witness is standard in one form. That form is
+  `0x00` followed by a 1,312-byte key.
+- The mempool prices a version 6 input's sigops with the next block's flags.
+  Before, it priced them at zero.
+- A waiting spend of a version 6 output that sets a lock time can be
+  replaced. The fee rules of replacement decide. A spend with a lock time of
+  zero keeps its opt-out. The rule holds while version 6 is active.
+- A transaction refused for a missing witness is no longer remembered as
+  refused. The same transaction with its witness is then accepted from another
+  peer.
+
+Witness version 11 has rules on testnet, regtest and stagenet. On mainnet it
+stays dormant. Relay there refuses its outputs and their spends.
+
+### Block assembly
+
+A template now fills a standard lane and takes the rest at a bulk rate.
+
+- `-blocklaneweight` (default 200,000) bounds the weight of transactions that
+  pay less than the bulk rate.
+- `-blockbulktxfee` (default 10 SOQ per kB) is the bulk rate. A transaction
+  that pays it is bound by the block limits alone.
+- `estimatefee` and `estimatesmartfee` answer no lower than the rate that
+  enters the lane. The node reads that rate from a dry run of its own
+  template selection.
+- The node refuses to start on a malformed lane weight or bulk rate. It also
+  refuses a bulk rate below `-blockmintxfee`. A bulk rate or floor above
+  10,000 SOQ per kB is refused too.
+
+The wallet builds no transaction heavier than half the default lane, 100,000
+weight. Over that bound it chooses its coins again, largest first. A send still
+over the bound is refused with `Transaction too large`. Send it in smaller
+parts. Before, a send of about 52 inputs or more waited in the mempool. It
+stayed there until it expired.
+
+`doc/pool-integration.md` describes both settings for a pool. The exchange
+integration guide states the effect on a withdrawal and on a consolidation.
+
+### The 2.7.0 release mark in the block version
+
+Templates built by this release set bit 9 beside the bit 15 mark of 2.6.0. A
+directly mined block reads `0x53518204`. A merge-mined block reads
+`0x53518304`. A 2.6.x block reads `0x53518004` or `0x53518104`.
+
+No header check reads bit 9. Bit 9 is the bit of the CSFS deployment. No
+network starts that deployment as configured. A block that carries the chain id never counts
+as a version-bits signal.
+
+A marked block shows that its template came from code carrying the mark.
+Builds of `main` made between the mark's merge and this tag carry the mark
+too. Those made before pull request 179 carry no height. The mark alone does
+not confirm readiness for block 131,000. `activation_heights` on the node
+behind a miner's templates confirms it.
+
+Pool software that pins the version literal must take it from the template.
+Version rolling is not supported on this chain.
+
+### RPC
+
+- `getblockchaininfo` and `/rest/chaininfo.json` carry `activation_heights`.
+  It gives the height of each of the three deployments. A deployment with no
+  height prints 2147483647.
+- On regtest `-activationheight=<deployment>:<height>` sets a deployment's
+  height. The three must end with one height. Other networks refuse the option.
+- `createrawtransaction` takes a fourth argument `version` from 1 to 2. It
+  builds a version 6 output once the deployment is active at the next block.
+- The decoded script of a version 6 output shows its address.
+- A refusal for an oversized push now reads `Push value size limit exceeded`.
+  It read `unknown error` before.
+
+### Fixes
+
+- Six functions computed a value through a step C++ leaves undefined. They
+  include the SHA-256 and RIPEMD-160 write loops. Each now computes the same
+  value without that step. No digest, verdict or address changes.
+- `DisconnectBlock` took a block's token mint back before its burn. A block
+  that minted and burned more than was outstanding could not be disconnected.
+  It now takes the burn back first. Neither token is scheduled on mainnet.
+- A reorganisation could meet a block that could not be disconnected. The
+  node kept that block as its tip. It could not reach the chain of most work.
+  It now stops there with an error. The mempool size limit also runs on that
+  path.
+
+### Release signing
+
+Each node release from 2.7.0 on carries `SHA256SUMS.asc`. It is a detached
+signature over `SHA256SUMS` made with the Soqucoin release key.
+
+Verify the download
+
+Download `SHA256SUMS`, `SHA256SUMS.asc` and the archive for your platform into
+one folder. Import the Soqucoin release key and check the signature:
+
+    curl -sSLO https://raw.githubusercontent.com/soqucoin/soqucoin/main/contrib/release-signing/release-key.asc
+    gpg --import release-key.asc
+    gpg --verify SHA256SUMS.asc SHA256SUMS
+
+gpg must print "Good signature" and the primary key fingerprint
+`6CB8525003694A4A1AC8434DAAA487B347D88593`. A warning that the key is not
+certified with a trusted signature is expected. The fingerprint is what you
+check. Then check the archive against `SHA256SUMS`:
+
+    sha256sum -c --ignore-missing SHA256SUMS            # Linux
+    shasum -a 256 -c --ignore-missing SHA256SUMS        # macOS
+
+The archive's line must read OK.
+
+### Build and packaging
+
+- The version is 2.7.0 in `configure.ac`, `src/clientversion.h` and
+  `doc/Doxyfile`.
+- The release archives are built as the 2.6.1 archives were. The release page
+  shows this file as its notes.
+
+### Documentation
+
+- The exchange integration guide gives three deposit tiers by value: 10, 30
+  and 288 confirmations.
+- `doc/ECDSA_ELIMINATION.md` states that the `secp256k1` library was removed.
+- Stale comments and documents now match the code. The README and the desktop
+  icons carry the new brand assets.
+- The two channel specifications carry a status banner. They are historical.
+- `INSTALL.md`, `README.md` and `doc/node-operators.md` name 2.7.0 once its
+  archives are published.
+
+Known limitations
+-----------------
+
+- Verification-cost budgeting for post-quantum signatures is defined but not
+  enforced. The block weight limit and the sigop budget bound the verification
+  work a block can demand. Peer limits and ban thresholds cover the rest. A fix
+  is planned for a later release.
+- `getblockchaininfo` reports `verificationprogress` as 1.0 whatever the sync
+  state. The chain's transaction statistics are not yet pinned. Read
+  `initialblockdownload` instead. Compare `headers` against `blocks` too.
+- The manual pages under `doc/man/` still describe an earlier release.
+
+Credits
+-------
+
+Thanks to everyone who contributed to this release.
