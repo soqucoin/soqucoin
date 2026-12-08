@@ -41,15 +41,21 @@ What follows depends on the hash power that runs 2.7.0.
   The 2.7.0 nodes then stop at the block before the refused one. They extend
   only what 2.7.0 producers build. The version 6 rules do not hold on the
   heavier branch.
-- The finality horizon ends the choice after 288 blocks. Once the refused
-  branch is 288 blocks long, a 2.6.x node never moves back. It keeps that
-  branch however heavy the 2.7.0 branch becomes. It recovers only by hand, as
-  below.
+- The finality horizon limits the way back. It applies outside initial block
+  download. A node there refuses a new header that forks 288 blocks or more
+  below its tip. A 2.6.x node can follow the refused branch that far. It can
+  then refuse new headers of the 2.7.0 branch. Such a node can recover only by
+  hand, as below.
 
 A node upgraded after it connected such a block stays on it. Blocks already
 connected are not checked again. Its operator runs `invalidateblock` on the
 hash of the earliest block that 2.7.0 refuses. The node then moves to the
 2.7.0 branch.
+
+`invalidateblock` needs the block and undo data back to that block. A pruned
+node keeps at least the last 1,440 blocks of it. A node without the data starts once with
+`-reindex`. It downloads and checks the chain again under the 2.7.0 rules. The
+wallet file is kept.
 
 Upgrading every node and every template source before block 131,000 avoids
 all of this.
@@ -73,7 +79,9 @@ Upgrading
 Stop the running daemon. Replace `soqucoind` and `soqucoin-cli`. Start it
 again.
 
-The data directory carries over on every network. The peer-to-peer protocol
+The data directory of a 2.6.x node carries over on every network. A mainnet
+node that last ran 2.5.0 or older still needs a fresh data directory.
+`doc/node-operators.md` describes the step. The peer-to-peer protocol
 version is unchanged. The wallet file and every on-disk format are unchanged.
 The upgrade is a binary replacement. It needs no reindex and no migration.
 
@@ -86,9 +94,10 @@ To confirm after the restart:
     soqucoin-cli getnetworkinfo | grep subversion
     soqucoin-cli getblockchaininfo | grep -A3 activation_heights
 
-One line shows `"subversion": "/Soqucoin Core:2.7.0/"`. The other shows
-`activation_heights` with 131000 for each of the three deployments. The startup
-log carries one line for each:
+One line shows `"subversion": "/Soqucoin Core:2.7.0/"`. On mainnet the other
+shows `activation_heights` with 131000 for each of the three deployments.
+Testnet, regtest and stagenet show 0. The startup log carries one line for
+each. On mainnet it reads:
 
     Deployment p2wsh_dilithium: active from height 131000
 
