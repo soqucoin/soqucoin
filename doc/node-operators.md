@@ -132,7 +132,7 @@ Then check that it carries the activation heights:
 ./soqucoin-cli getblockchaininfo | grep -A3 activation_heights
 ```
 
-On mainnet it should show `activation_heights` with 131000 for each of the three deployments. A node built from the development branch before the 2.7.0 tag reports version 2.6.1. It can carry the heights all the same. That build isn't the release. Rebuild it from the `v2.7.0` tag, or install the release build.
+On mainnet it should show `activation_heights` with 131000 for each of the three deployments. A node built from the development branch can carry the heights too. It reports version 2.6.1, or 2.7.0 followed by a commit other than the release commit. That build isn't the release. Rebuild it from the `v2.7.0` tag, or install the release build.
 
 The node keeps its data and its log (`debug.log`) here:
 
