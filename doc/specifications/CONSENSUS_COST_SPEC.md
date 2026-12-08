@@ -408,7 +408,7 @@ PAT (Proof Aggregation Tree) demonstrates the economic benefit:
 
 | Parameter | Value | Notes |
 |-----------|-------|-------|
-| **MAX_STANDARD_TX_WEIGHT** | 800,000 | ~200 KB effective; bumped from 400K (SOQ-ARCH-003, May 2026) to support 200-input Dilithium consolidation TXs |
+| **MAX_STANDARD_TX_WEIGHT** | 800,000 | ~200 KB effective; bumped from 400K (SOQ-ARCH-003, May 2026) to support 200-input Dilithium consolidation TXs. The standard weight for relay is unchanged in 2.7.0. At 2.7.0's defaults a transaction heavier than 200,000 weight is included only at the bulk rate. A 200-input consolidation is such a transaction. See [Block space](../pool-integration.md#block-space-the-standard-lane-and-the-bulk-rate). |
 | **MAX_STANDARD_TX_SIGOPS_COST** | 16,000 | 20% of block budget |
 | **MAX_SCRIPT_SIZE** | 10,000 bytes | Script bytecode limit |
 | **MAX_SCRIPT_ELEMENT_SIZE** | 520 bytes | Limit on a script push; a witness v6 satisfaction item may be 2,421 bytes (`MAX_V6_SATISFACTION_ITEM_SIZE`) |
