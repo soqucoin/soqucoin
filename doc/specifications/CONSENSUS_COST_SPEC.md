@@ -187,6 +187,8 @@ and provides the first production L1 with native lattice-based recursive SNARKs.
 
 ### L2SOQ Payment Channel Throughput (Stagenet Prototype, May 2026)
 
+> Status (2026-12-07): this subsection is historical. Payment channels run on no network. CTV is not active on mainnet.
+
 L2SOQ off-chain state updates bypass L1 verification entirely. Crypto overhead per update is 0.436 ms
 (Dilithium sign + verify × 2), yielding 410–2,300 per-channel TPS depending on network latency. Network-wide
 throughput scales linearly with active channels: 500,000+ TPS projected at scale. Architecture uses
@@ -543,6 +545,8 @@ These features exist in the codebase and are **active on stagenet/testnet/regtes
 (height 0)**. On mainnet witness v6 holds block 131,000, set on the project's own
 review with no external audit, as its row states; the others stay dormant
 (`NOT_SCHEDULED`) until the audit clears and a release sets the activation height:
+
+> Status (2026-12-07): the CTV row's L2SOQ settlement is historical. Payment channels run on no network. CTV is not active on mainnet.
 
 | Feature | Opcode | Witness Version | Bit | Status | Audit Target |
 |---------|--------|-----------------|-----|--------|-------------|
