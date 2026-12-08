@@ -75,10 +75,15 @@ curl -LO https://raw.githubusercontent.com/soqucoin/soqucoin/main/contrib/releas
 gpg --import release-key.asc
 gpg --verify SHA256SUMS.asc SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS
+```
+
+Same checks as on Linux: the fingerprint, then `OK`. Anything else from either check means a bad download. Don't unpack it. If both pass, unpack it:
+
+```bash
 tar xzf soqucoin-v2.7.0-macos-arm64.tar.gz
 ```
 
-Same checks as on Linux: the fingerprint, then `OK`. If you downloaded with a browser instead of `curl`, macOS will block the programs because they aren't notarized by Apple. Clear that with:
+If you downloaded with a browser instead of `curl`, macOS will block the programs because they aren't notarized by Apple. Clear that with:
 
 ```bash
 xattr -d com.apple.quarantine soqucoind soqucoin-cli
