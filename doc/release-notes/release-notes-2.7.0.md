@@ -52,10 +52,13 @@ connected are not checked again. Its operator runs `invalidateblock` on the
 hash of the earliest block that 2.7.0 refuses. The node then moves to the
 2.7.0 branch.
 
-`invalidateblock` needs the block and undo data back to that block. A pruned
-node keeps at least the last 1,440 blocks of it. A node without the data starts once with
-`-reindex`. It downloads and checks the chain again under the 2.7.0 rules. The
-wallet file is kept.
+`invalidateblock` needs the block and undo data back to that block. Without it
+the node stops. A node run with `-prune` keeps at least the last 1,440 blocks
+of it. Without the data it starts once with `-reindex`. It downloads and checks
+the chain again under the 2.7.0 rules. The wallet file is kept. A node run with
+`-witnessprune` cannot go back past a block whose witness it has discarded. It
+refuses `-reindex`. It syncs again into a fresh data directory, as
+`doc/PAT_WITNESS_PRUNING.md` describes.
 
 Upgrading every node and every template source before block 131,000 avoids
 all of this.
