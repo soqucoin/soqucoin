@@ -8,7 +8,7 @@ You don't need a node to mine on SOQUPOOL or to hold SOQ in SoquShield. You run 
 
 New chains attract scammers. Most of what goes wrong for new operators is somebody offering "help".
 
-- Download only from the [GitHub releases page](https://github.com/soqucoin/soqucoin/releases), and check the checksum (step 1 shows how).
+- Download only from the [GitHub releases page](https://github.com/soqucoin/soqucoin/releases). Check the signature and the checksum (step 1 shows how).
 - Nobody on our team will DM you a download link, a config file or a list of peers. If someone does, it's a scam.
 - Don't add `addnode=` or `connect=` lines that anyone gives you. Your node finds the network on its own through the seeds built into it. A stranger's peer list is the easiest way to get you onto a fake chain.
 - Never share a seed phrase or a `wallet.dat` file with anyone, for any reason.
@@ -26,7 +26,7 @@ Our official channels are X [@soqucoin](https://x.com/soqucoin), Telegram [t.me/
 
 The chain started on 13 October 2026 and is still small, so it won't use much for a long time. Our own stagenet nodes run in about 120 MB of memory. A machine with 2 GB of RAM and 20 GB of free disk has plenty of room, and that includes a small cloud server.
 
-The current release is **2.6.1**. It schedules one consensus rule: from mainnet block **67,000**, expected about 26 November 2026, every block must carry the chain id `0x5351` in its version. Every block since block 1 already carries it, so nothing changes for a miner on a current node's templates. Every node operator must move to 2.6.0 or later before block 67,000: a node still on 2.5.x at that height would follow a block the network refuses if one appeared. Mainnet needs 2.5.1 or newer to start at all: block 1 carries the genesis migration, and only those releases know the rule for it, so an older release rejects block 1 and stops there.
+The current release is **2.7.0**. It enforces the rules of witness version 6 from mainnet block **131,000**. Three deployments carry them: `p2wsh_dilithium`, `dilithium_keyhash` and `v6_controlflow`. Block 131,000 is expected about 13 January 2027. A miner on a 2.7.0 node changes nothing. Its templates follow the new rules. Every node operator upgrades before block 131,000. From that block a node still on 2.6.x accepts spends that 2.7.0 refuses. It can follow a branch the network then abandons. A confirmation seen on that branch is undone. The [release notes](release-notes/release-notes-2.7.0.md) describe what happens then. They also say how a point release can move the height later. Mainnet needs 2.5.1 or newer to start at all: block 1 carries the genesis migration, and only those releases know the rule for it, so an older release rejects block 1 and stops there.
 
 ## Step 1: Download and check it
 
@@ -36,34 +36,49 @@ On an ARM64 machine, swap `linux-x64` for `linux-arm64` everywhere it appears be
 
 ```bash
 mkdir -p ~/soqucoin && cd ~/soqucoin
-curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.6.1/soqucoin-v2.6.1-linux-x64.tar.gz
-curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.6.1/SHA256SUMS
+curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.7.0/soqucoin-v2.7.0-linux-x64.tar.gz
+curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.7.0/SHA256SUMS
+curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.7.0/SHA256SUMS.asc
+curl -LO https://raw.githubusercontent.com/soqucoin/soqucoin/main/contrib/release-signing/release-key.asc
+gpg --import release-key.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+`gpg` must print `Good signature` and the primary key fingerprint `6CB8525003694A4A1AC8434DAAA487B347D88593`. A warning that the key isn't certified with a trusted signature is expected. The fingerprint is what you check. If `gpg` is missing, install the `gnupg` package.
+
+Then check the archive:
+
+```bash
 sha256sum --ignore-missing -c SHA256SUMS
 ```
 
-Look for `soqucoin-v2.6.1-linux-x64.tar.gz: OK`. Anything else means a bad download: delete the file and download it again. Don't run it.
+Look for `soqucoin-v2.7.0-linux-x64.tar.gz: OK`. Anything else from either check means a bad download: delete the file and download it again. Don't run it.
 
 Then unpack it. It needs no extra libraries.
 
 ```bash
-tar xzf soqucoin-v2.6.1-linux-x64.tar.gz
+tar xzf soqucoin-v2.7.0-linux-x64.tar.gz
 ```
 
 That leaves two programs in `~/soqucoin`: `soqucoind` (the node) and `soqucoin-cli` (the tool you use to talk to it).
 
 ### macOS
 
-On an Intel Mac, swap `macos-arm64` for `macos-x64` in both places.
+On an Intel Mac, swap `macos-arm64` for `macos-x64` in both places. macOS doesn't come with `gpg`. Install it with Homebrew first: `brew install gnupg`.
 
 ```bash
 mkdir -p ~/soqucoin && cd ~/soqucoin
-curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.6.1/soqucoin-v2.6.1-macos-arm64.tar.gz
-curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.6.1/SHA256SUMS
+curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.7.0/soqucoin-v2.7.0-macos-arm64.tar.gz
+curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.7.0/SHA256SUMS
+curl -LO https://github.com/soqucoin/soqucoin/releases/download/v2.7.0/SHA256SUMS.asc
+curl -LO https://raw.githubusercontent.com/soqucoin/soqucoin/main/contrib/release-signing/release-key.asc
+gpg --import release-key.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS
-tar xzf soqucoin-v2.6.1-macos-arm64.tar.gz
+tar xzf soqucoin-v2.7.0-macos-arm64.tar.gz
 ```
 
-Same check: look for `OK`. If you downloaded with a browser instead of `curl`, macOS will block the programs because they aren't notarized by Apple. Clear that with:
+Same checks as on Linux: the fingerprint, then `OK`. If you downloaded with a browser instead of `curl`, macOS will block the programs because they aren't notarized by Apple. Clear that with:
 
 ```bash
 xattr -d com.apple.quarantine soqucoind soqucoin-cli
@@ -71,14 +86,16 @@ xattr -d com.apple.quarantine soqucoind soqucoin-cli
 
 ### Windows
 
-Download `soqucoin-v2.6.1-windows-x64.zip` and `SHA256SUMS` from the [release page](https://github.com/soqucoin/soqucoin/releases/tag/v2.6.1). In PowerShell, in the folder you saved them to:
+Get these from the [release page](https://github.com/soqucoin/soqucoin/releases/tag/v2.7.0): `soqucoin-v2.7.0-windows-x64.zip`, `SHA256SUMS` and `SHA256SUMS.asc`. Save the [release key](https://raw.githubusercontent.com/soqucoin/soqucoin/main/contrib/release-signing/release-key.asc) in the same folder. The signature check needs `gpg`. Gpg4win installs it. In PowerShell, in that folder:
 
 ```powershell
-Get-FileHash .\soqucoin-v2.6.1-windows-x64.zip
+gpg --import release-key.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+Get-FileHash .\soqucoin-v2.7.0-windows-x64.zip
 Select-String windows SHA256SUMS
 ```
 
-The two long hashes have to match (PowerShell prints its hash in capitals; that's fine). Unzip it to a folder such as `C:\soqucoin`. In the steps below, use `.\soqucoind.exe` and `.\soqucoin-cli.exe` from that folder in place of `./soqucoind` and `./soqucoin-cli`, and run the node in its own window without `-daemon`.
+`gpg` must print `Good signature` and the fingerprint shown under Linux. The two long hashes have to match (PowerShell prints its hash in capitals; that's fine). Unzip it to a folder such as `C:\soqucoin`. In the steps below, use `.\soqucoind.exe` and `.\soqucoin-cli.exe` from that folder in place of `./soqucoind` and `./soqucoin-cli`, and run the node in its own window without `-daemon`.
 
 ## Step 2: Start it
 
@@ -102,15 +119,15 @@ Check you're running the right release:
 ./soqucoind -version
 ```
 
-It should print `Soqucoin Core Daemon version v2.6.1.0-` followed by the release commit (or just `v2.6.1` if you built it yourself).
+It should print `Soqucoin Core Daemon version v2.7.0.0-` followed by the release commit (or just `v2.7.0` if you built it yourself).
 
-Then check that it carries the activation height:
+Then check that it carries the activation heights:
 
 ```bash
-./soqucoin-cli getblockchaininfo | grep chainid_required_height
+./soqucoin-cli getblockchaininfo | grep -A3 activation_heights
 ```
 
-It should show `"chainid_required_height": 67000` on the line it prints. A node built from the development branch before the 2.6.0 tag prints nothing here and reports version 2.5.3, even when its blocks carry the 2.6.0 release mark: rebuild it from the `v2.6.0` tag, or install the release build.
+On mainnet it should show `activation_heights` with 131000 for each of the three deployments. A node built from the development branch before the 2.7.0 tag reports version 2.6.1. It can carry the heights all the same. That build isn't the release. Rebuild it from the `v2.7.0` tag, or install the release build.
 
 The node keeps its data and its log (`debug.log`) here:
 
@@ -123,7 +140,7 @@ The node keeps its data and its log (`debug.log`) here:
 Two things catch people who've run a node before:
 
 - **You ran stagenet.** If `soqucoin.conf` in the data folder has a `stagenet=1` line, your node is on stagenet. `getblockchaininfo` tells you which one: `"chain": "main"` is mainnet and `"chain": "stagenet"` is stagenet. Delete that line and restart.
-- **You ran a mainnet node with 2.5.0 or older.** Stop it, rename the data folder (for example to `Soqucoin.old`) and start 2.6.1 fresh. Renaming instead of deleting keeps any wallet that was in it.
+- **You ran a mainnet node with 2.5.0 or older.** Stop it, rename the data folder (for example to `Soqucoin.old`) and start 2.7.0 fresh. Renaming instead of deleting keeps any wallet that was in it.
 
 ## Step 3: What normal looks like
 
@@ -170,7 +187,7 @@ Use this on a Linux release before Ubuntu 22.04 or Debian 12, or to build the pr
 sudo apt update
 sudo apt install git build-essential libtool autotools-dev automake pkg-config bsdmainutils python3 \
   libssl-dev libevent-dev libboost-all-dev libminiupnpc-dev libzmq3-dev libsqlite3-dev libdb++-dev
-git clone --depth 1 --branch v2.6.1 https://github.com/soqucoin/soqucoin.git
+git clone --depth 1 --branch v2.7.0 https://github.com/soqucoin/soqucoin.git
 cd soqucoin
 ./autogen.sh
 ./configure --without-gui --disable-tests --disable-bench
@@ -194,7 +211,7 @@ The Linux and Windows builds come with the wallet. The macOS builds are made wit
 ## When something goes wrong
 
 **`error while loading shared libraries: libunivalue.so.0`** (or another `.so` file)
-The 2.5.1 Linux build needed libraries it did not ship. Download 2.6.1 (step 1), which needs none.
+The 2.5.1 Linux build needed libraries it did not ship. Releases from 2.5.2 on need none. Download the current release (step 1).
 
 **`error: Could not locate RPC credentials. No authentication cookie could be found...`**
 The node isn't running, or it's still starting. Wait a few seconds and try again. If it keeps happening, look at the end of `debug.log` in the data folder. Run `soqucoin-cli` as the same user that started the node.
@@ -219,7 +236,7 @@ Keep `debug.log` and tell us in the Telegram channel which release file you down
 
 ## Updates in the first weeks
 
-Release 2.6.0 pins the chain's history: a minimum chain work a node must reach before it leaves initial block download, an assumed-valid block, and checkpoints at blocks 1, 1,502 and 2,029 below which a node that holds them accepts no fork. Stay on the current release. Each release's notes name the height by which you need it to stay in sync; for 2.6.0 that height is block 67,000. If a point release moves the height, the release page and our channels carry the new height at least a week before the old one, and every node installs the point release the day it appears.
+Release 2.6.0 pins the chain's history: a minimum chain work a node must reach before it leaves initial block download, an assumed-valid block, and checkpoints at blocks 1, 1,502 and 2,029 below which a node that holds them accepts no fork. Stay on the current release. Each release's notes name the height by which you need it to stay in sync. For 2.7.0 that height is block 131,000. If a point release moves the height, the release page and our channels carry the new height at least a week before the old one, and every node installs the point release the day it appears.
 
 ## Practicing on stagenet
 
