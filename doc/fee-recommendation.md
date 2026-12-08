@@ -29,6 +29,7 @@ Soqucoin uses Dilithium signatures (~2,420 bytes) which are larger than ECDSA (~
 ## Miner Default Inclusion Policies
 
 The default minimum fee for block inclusion is **0.01 SOQ/kB**, matching the recommended fee.
+From release 2.7.0 this rate buys a place in the standard lane of a block. The lane holds 200,000 weight by default. A heavier transaction is included only at the bulk rate, 10 SOQ/kB by default. A transaction below the bulk rate may find the lane of a block full. It then waits for a later block. See [Block space: the standard lane and the bulk rate](pool-integration.md#block-space-the-standard-lane-and-the-bulk-rate).
 
 ## Relay and Mempool Policies
 
