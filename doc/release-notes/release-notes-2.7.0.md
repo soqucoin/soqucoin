@@ -44,8 +44,8 @@ What follows depends on the hash power that runs 2.7.0.
 - The finality horizon limits the way back. It applies outside initial block
   download. A node there refuses a new header that forks 288 blocks or more
   below its tip. A 2.6.x node can follow the refused branch that far. It can
-  then refuse new headers of the 2.7.0 branch. Such a node can recover only by
-  hand, as below.
+  then refuse new headers of the 2.7.0 branch. A running node in that state
+  recovers only by hand, as below.
 
 A node upgraded after it connected such a block stays on it. Blocks already
 connected are not checked again. Its operator runs `invalidateblock` on the
@@ -63,9 +63,9 @@ all of this.
 The height can move once
 ------------------------
 
-At block 121,000 the share of 2.7.0 blocks is read. The share counts the last
-1,000 blocks that carry the 2.7.0 release mark. Block 121,000 is expected about
-6 January 2027 at the rate above.
+At block 121,000 the share of 2.7.0 blocks is read. It is the share of the
+last 1,000 blocks that carry the 2.7.0 release mark. Block 121,000 is
+expected about 6 January 2027 at the rate above.
 
 Below 90 percent a point release is cut that day. It moves the height later.
 
@@ -82,7 +82,7 @@ again.
 The data directory of a 2.6.x node carries over on every network. A mainnet
 node that last ran 2.5.0 or older still needs a fresh data directory.
 `doc/node-operators.md` describes the step. The peer-to-peer protocol
-version is unchanged. The wallet file and every on-disk format are unchanged.
+version is unchanged. The wallet format and every on-disk format are unchanged.
 The upgrade is a binary replacement. It needs no reindex and no migration.
 
 The node now refuses to start on some block assembly settings (see "Block
@@ -188,11 +188,11 @@ A template now fills a standard lane and takes the rest at a bulk rate.
   refuses a bulk rate below `-blockmintxfee`. A bulk rate or floor above
   10,000 SOQ per kB is refused too.
 
-The wallet builds no transaction heavier than half the default lane, 100,000
-weight. Over that bound it chooses its coins again, largest first. A send still
-over the bound is refused with `Transaction too large`. Send it in smaller
-parts. Before, a send of about 52 inputs or more waited in the mempool. It
-stayed there until it expired.
+A default 2.7.0 template takes a transaction heavier than the lane only at
+the bulk rate. The wallet builds no transaction heavier than half the default
+lane, 100,000 weight. Over that bound it chooses its coins again, largest
+first. A send still over the bound is refused with `Transaction too large`.
+Send it in smaller parts.
 
 `doc/pool-integration.md` describes both settings for a pool. The exchange
 integration guide states the effect on a withdrawal and on a consolidation.
@@ -280,9 +280,10 @@ The archive's line must read OK.
 - `doc/ECDSA_ELIMINATION.md` states that the `secp256k1` library was removed.
 - Stale comments and documents now match the code. The README and the desktop
   icons carry the new brand assets.
-- The two channel specifications carry a status banner. They are historical.
-- `INSTALL.md`, `README.md` and `doc/node-operators.md` name 2.7.0 once its
-  archives are published.
+- `doc/specifications/STAGE_5_L2_SPECIFICATION.md` is the channel
+  specification. A status banner at its top marks the document historical.
+  `doc/specifications/CONSENSUS_COST_SPEC.md` is the cost specification. It
+  carries a status banner at its channel subsection and at its CTV row.
 
 Known limitations
 -----------------
