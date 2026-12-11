@@ -8,8 +8,9 @@ and how to build from source.
 
 ## Release downloads
 
-The current release, 2.6.1, on the [release page](https://github.com/soqucoin/soqucoin/releases)
-ships five archives and a `SHA256SUMS` file. Each archive holds two programs at
+The current release is 2.7.0. Its [release page](https://github.com/soqucoin/soqucoin/releases)
+ships five archives and two check files: `SHA256SUMS` and its signature
+`SHA256SUMS.asc`. Each archive holds two programs at
 the top level: `soqucoind`, the node, and `soqucoin-cli`, the command line tool
 you use to talk to it (`.exe` on Windows). There's no graphical wallet app and
 no 32-bit build. Older releases carried other archives as well, so check the
@@ -46,6 +47,30 @@ The wallet is part of a source build unless you configure with
 
 ### Checking your download
 
+From 2.7.0 on, each release carries `SHA256SUMS.asc`. It's a detached
+signature over `SHA256SUMS`, made with the Soqucoin release key. Check the
+signature first. Then check the archive.
+
+You need GnuPG (`gpg`). Most Linux systems have it. On macOS, install it with
+Homebrew: `brew install gnupg`. On Windows, Gpg4win installs it.
+
+Download `SHA256SUMS`, `SHA256SUMS.asc` and your archive into one folder.
+Import the release key and check the signature:
+
+```bash
+curl -sSLO https://raw.githubusercontent.com/soqucoin/soqucoin/main/contrib/release-signing/release-key.asc
+gpg --import release-key.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+On Windows, download `release-key.asc` from that address in a browser. Then
+run the two `gpg` lines in PowerShell.
+
+gpg must print "Good signature" and the primary key fingerprint
+`6CB8525003694A4A1AC8434DAAA487B347D88593`. A warning that the key isn't
+certified with a trusted signature is expected. The fingerprint is what you
+check.
+
 `SHA256SUMS` lists the SHA-256 hash of every archive in the release. Check the
 archive you downloaded against it before you run anything.
 
@@ -64,16 +89,18 @@ shasum -a 256 --ignore-missing -c SHA256SUMS
 Both print `OK` next to each archive that matches. On Windows, in PowerShell:
 
 ```powershell
-Get-FileHash .\soqucoin-v2.6.1-windows-x64.zip
+Get-FileHash .\soqucoin-v2.7.0-windows-x64.zip
 Select-String windows SHA256SUMS
 ```
 
 The two hashes have to match. PowerShell prints its hash in capitals, which
 doesn't matter. Use the version number of the release you downloaded in place
-of `v2.6.1`.
+of `v2.7.0`.
 
-`SHA256SUMS` isn't signed. A match tells you the archive arrived intact and is
-the same file that's on the release page. The archives and `SHA256SUMS` are
+A good signature tells you `SHA256SUMS` was signed with the release key. A
+matching hash tells you the archive is the one `SHA256SUMS` lists. Releases
+before 2.7.0 carry no signature. For those, a match only tells you the archive
+arrived intact. The archives and `SHA256SUMS` are
 built from the tagged commit by the [release workflow](.github/workflows/release.yml)
 on GitHub Actions, and the run for each tag is public in the repository's
 Actions tab. If you'd rather not trust a prebuilt binary at all, build from
@@ -116,13 +143,13 @@ sudo apt install git build-essential libtool autotools-dev automake pkg-config b
   libssl-dev libevent-dev libboost-all-dev libminiupnpc-dev libzmq3-dev libsqlite3-dev libdb++-dev
 git clone https://github.com/soqucoin/soqucoin.git
 cd soqucoin
-git checkout v2.6.1
+git checkout v2.7.0
 ./autogen.sh
 ./configure --without-gui --disable-tests --disable-bench
 make -j"$(nproc)"
 ```
 
-Use the tag of the current release in place of `v2.6.1`. The build takes a few
+Use the tag of the current release in place of `v2.7.0`. The build takes a few
 minutes on a modern machine. On a machine with less than 4 GB of memory, use
 `make -j1` so it doesn't run out. The programs end up in `src/`.
 
