@@ -2063,4 +2063,44 @@ BOOST_AUTO_TEST_CASE(the_mask_follows_each_deployment_at_its_height_on_every_tie
     versionbitscache.Clear();
 }
 
+// A spend of a version 6 output whose witness has the shape relay asks of the
+// version and whose signature does not verify. Below the height the relay rule
+// refuses it and does not score its sender, since a peer on an earlier release
+// relays such a spend. When the next block is the height that peer relays the
+// same spend, so the refusal must not score its sender there either.
+BOOST_AUTO_TEST_CASE(the_sender_of_a_spend_that_fails_the_version_is_not_scored_when_the_next_block_is_the_height)
+{
+    BOOST_REQUIRE(fRequireStandard);
+    const int A = Height() + 3;
+    V6BeginsAt begins(A);
+    const CMutableTransaction funding = Fund(0);
+    Advance({funding});
+    BOOST_REQUIRE_EQUAL(Height(), A - 2);
+
+    CMutableTransaction failing = Spend(funding, 0, SIGNED);
+    failing.vin[0].scriptWitness.stack[0][0] ^= 0x01;
+
+    // The next block is A-1.
+    {
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK_EQUAL(VerdictAs(failing, false, true, state), DORMANT);
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+    }
+    Advance();
+    BOOST_REQUIRE_EQUAL(Height(), A - 1);
+
+    // The next block is A.
+    CValidationState state;
+    int nDoS = 0;
+    const std::string verdict = VerdictAs(failing, false, true, state);
+    BOOST_CHECK_MESSAGE(verdict != ACCEPTED && verdict != MISSING_INPUTS, verdict);
+    BOOST_CHECK(state.IsInvalid(nDoS));
+    BOOST_CHECK_MESSAGE(nDoS == 0,
+        "the sender of a spend that fails the version must not be scored when the next block is the height. "
+        "The refusal: \"" << verdict << "\"; the score: " << nDoS);
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
