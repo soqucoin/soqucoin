@@ -607,4 +607,33 @@ BOOST_AUTO_TEST_CASE(a_refused_conflict_leaves_no_entry_in_the_coins_cache)
         "a refused conflict must leave the funding transaction out of the coins cache");
 }
 
+// A refund that does not signal waits after the lock height. A second
+// transaction spends the contract output by the claim branch with a witness
+// v1 output beside it, signals replacement and pays more. A third spends that
+// witness v1 output alone and pays more again. After the three, a spend of
+// the contract output still waits in the mempool.
+BOOST_AUTO_TEST_CASE(a_spend_of_the_contract_output_waits_after_the_claim_that_replaced_a_refund_is_replaced)
+{
+    Fund(1, 1);
+    const COutPoint contract(F.GetHash(), 0);
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0)}, 10 * LOW, SIGNAL, 0);
+    const RelayVerdict first = Relay(claim);
+    const CMutableTransaction plain = Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0);
+    const RelayVerdict second = Relay(plain);
+
+    bool fSpendWaits = false;
+    {
+        LOCK(mempool.cs);
+        fSpendWaits = mempool.mapNextTx.find(contract) != mempool.mapNextTx.end();
+    }
+    BOOST_CHECK_MESSAGE(fSpendWaits,
+        "a spend of the contract output must still wait in the mempool. The claim with a second input: " << first.reason
+        << "; the spend of that input alone: " << second.reason
+        << "; the refund waits: " << Pending(refund) << "; the claim waits: " << Pending(claim)
+        << "; transactions in the mempool: " << mempool.size());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
