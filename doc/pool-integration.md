@@ -4,10 +4,14 @@
 > **Algorithm**: Scrypt (compatible with LTC/DOGE infrastructure)  
 > **AuxPoW**: Yes, merge-mining with Litecoin or another Scrypt chain as the parent, valid from block 0  
 > **Signatures**: ML-DSA-44 (FIPS 204, "Dilithium"), transparent to pool operators  
-> **Last updated**: October 2026
+> **Last updated**: December 2026
 
-> **Status**: SOQ is mined at SOQUPOOL and at other pools that merge-mine it.
+> **Status**: SOQ is merge-mined on F2Pool, Litecoinpool.org, Mining-Dutch and LuxxPool.
 > Questions about a pool integration go to dev@soqu.org.
+
+> **Upgrade**: the current public release is v2.6.1. Release 2.7.0 activates
+> witness version 6 on mainnet at block 131,000 (about 12 to 13 January 2027).
+> Upgrade pool nodes to 2.7.0 before that height once it is tagged.
 
 ---
 
@@ -28,7 +32,7 @@ support Litecoin or Dogecoin.
 
 | Network | P2P port | RPC port | Address prefix | AuxPoW valid from | Strict chain ID | DNS seed |
 |---------|----------|----------|----------------|-------------------|-----------------|----------|
-| Mainnet | 33388 | 33389 | `sq1p` | block 0 | yes | `seed1.soqu.org`, `seed2.soqu.org`, `seed3.soqu.org` |
+| Mainnet | 33388 | 33389 | `sq1p` | block 0 | yes | `seed1.soqu.org`, `seed2.soqu.org`, `seed3.soqu.org`, `seed4.soqu.org` |
 | Stagenet | 28333 | 28332 | `ssq1p` | block 100 | no | `stagenet.soqu.org` |
 | Regtest | 18444 | 18332 | `sq1p` | block 20 | yes | none |
 
@@ -299,7 +303,7 @@ pool builds the Soqucoin block:
 
 | How you build the block | What to do |
 |---|---|
-| `createauxblock` (recommended; SOQUPOOL runs this way) | nothing: the node builds the whole block, commitment included |
+| `createauxblock` (recommended) | nothing: the node builds the whole block, commitment included |
 | `getblocktemplate`, starting from the node's coinbase in `coinbasetxn.data` | replace the payout output's script (the template pays a placeholder, `OP_1` followed by 32 zero bytes); keep every other output, the coinbase witness nonce and the template's transactions as given; recompute the coinbase txid and the merkle root |
 | `getblocktemplate`, building your own coinbase | copy the commitment output from `coinbasetxn.data` into your coinbase: value 0, the 36-byte script beginning `6a225041`; keep the template's transactions as given: the commitment binds the block's attested spends, so adding or dropping a transaction that spends `sq1p` outputs changes it and the block is rejected (`bad-blk-pat-commitment`), while a transaction with no attested spend leaves it unchanged; when `coinbasetxn.data` has no such output the template has no attested spends, and your coinbase must carry none (`bad-blk-pat-commitment-empty`) |
 
