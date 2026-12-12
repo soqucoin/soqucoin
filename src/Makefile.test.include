@@ -140,6 +140,7 @@ BITCOIN_TESTS =\
   test/pat_commitment_rule_tests.cpp \
   test/pat_v2_unfundable_tests.cpp \
   test/pmt_tests.cpp \
+  test/policy_fee_sum_tests.cpp \
   test/policyestimator_tests.cpp \
   test/pow_tests.cpp \
   test/prevector_tests.cpp \
