@@ -252,14 +252,23 @@ Version rolling is not supported on this chain.
   node kept that block as its tip. It could not reach the chain of most work.
   It now stops there with an error. The mempool size limit also runs on that
   path.
-- Block validation summed the fees of a block's transactions, then added the
-  subsidy, with no check that the sum fits the amount type. `MAX_MONEY` bounds
-  one transaction and the supply has no cap. A block whose fees do not fit is
-  now refused with `bad-blk-fees-overflow`. One whose fees plus subsidy do not
-  fit is refused with `bad-blk-reward-overflow`. The largest amount is
+- `MAX_MONEY` bounds one transaction and the supply has no cap. Several sums
+  of amounts had no check that they fit the amount type. Block validation now
+  refuses a block whose fees do not fit. The reason is
+  `bad-blk-fees-overflow`. A block whose fees plus subsidy do not fit is
+  refused as `bad-blk-reward-overflow`. The largest amount is
   92,233,720,368.54775807 SOQ. Fewer coins than that exist below block
-  19,000,000, so no block before it can reach either refusal. The check adds
-  no limit below that amount and applies at every height.
+  19,000,000. No block before it can reach either refusal. The check adds no
+  limit below that amount and applies at every height. A coinbase is one
+  transaction and pays 20 billion SOQ at most. A mempool whose fees passed
+  that with the subsidy made every block template fail. The miner now leaves
+  out a transaction whose fee would carry the coinbase past it. The mempool
+  refuses a transaction whose inputs do not fit as
+  `bad-txns-inputvalues-outofrange`. The fee totals the mempool keeps for a
+  package stop at the largest amount. The fee delta of `prioritisetransaction`
+  is held to 20 billion SOQ either way for one transaction. `getblockstats`
+  reports the largest amount for `total_out` when a block's outputs sum past
+  it.
 
 ### Release signing
 
