@@ -31,6 +31,14 @@ version's rules. From block 131,000 it accepts a spend of a version 6 output
 that 2.7.0 refuses. It relays such a spend. A producer on 2.6.x mines it from
 its own templates. The producer needs no change to its own policy for that.
 
+A 2.7.0 node refuses such a spend when a peer sends it. The reason is
+`mandatory-script-verify-flag-failed`. The peer's ban score stays at 0, as
+below block 131,000. A 2.6.x peer that relays the spend stays connected and
+is not banned. The 2.7.0 node never relays the refused spend. It doesn't
+relay one from a whitelisted peer either. A peer that sends a block holding
+the spend is still scored. On a network where the version's height is 0, the
+refusal scores 100.
+
 What follows depends on the hash power that runs 2.7.0.
 
 - With most of the hash power on 2.7.0, the producer on 2.6.x loses each such

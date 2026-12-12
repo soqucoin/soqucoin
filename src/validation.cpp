@@ -781,6 +781,32 @@ static unsigned int NextBlockDeploymentScriptFlags()
 }
 
 /**
+ * The flags of witness version 6 that the next block runs because a height
+ * above 0 switched them on. Below that height a node of an earlier release
+ * followed this chain without the version's rules, and it relays a spend that
+ * fails them. Where the height is 0 every release that carries the version
+ * runs its rules from genesis, and nothing is returned.
+ */
+static unsigned int NextBlockFlagsBegunAboveGenesis()
+{
+    AssertLockHeld(cs_main);
+    const int nNextHeight = chainActive.Height() + 1;
+    const Consensus::Params& cons = Params().GetConsensus(nNextHeight);
+    const std::pair<Consensus::DeploymentPos, unsigned int> v6[] = {
+        {Consensus::DEPLOYMENT_P2WSH_DILITHIUM, SCRIPT_VERIFY_P2WSH_DILITHIUM},
+        {Consensus::DEPLOYMENT_DILITHIUM_KEYHASH, SCRIPT_VERIFY_DILITHIUM_KEYHASH},
+        {Consensus::DEPLOYMENT_V6_CONTROLFLOW, SCRIPT_VERIFY_V6_CONTROLFLOW},
+    };
+    unsigned int flags = 0;
+    for (const auto& d : v6) {
+        if (cons.vDeployments[d.first].nActivationHeight > 0 &&
+            Consensus::DeploymentActiveAtHeight(nNextHeight, cons, d.first))
+            flags |= d.second;
+    }
+    return flags;
+}
+
+/**
  * The relay mask of witness versions for the block after pindexPrev: bit N is
  * set when the rules of witness version N run in that block. One function for
  * every reader: the output rule, the input rule and the witness limits of
@@ -1891,6 +1917,31 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                 CheckInputs(tx, stateDummy, view, false, scriptVerifyFlags, true, txdata)) {
                 // Only the witness is missing, so the transaction itself may be fine.
                 state.SetCorruptionPossible();
+            }
+            // A scored refusal that the flags of witness version 6 alone
+            // cause, from the first tip whose next block is the version's
+            // height. A node of an earlier release relays such a spend, as
+            // it did below the height, where SpendsDormantWitnessProgram
+            // refuses it with no score. So the scripts run once more with
+            // every other flag of this check, and if they pass, the refusal
+            // keeps its code and reason and loses its score. A transaction
+            // that fails any other flag fails this run too and keeps its
+            // score. The refusal is never relayed: see the force-relay test
+            // in net_processing.cpp. A block holding such a spend is checked
+            // in ConnectBlock and keeps its score.
+            // This run stores what it verifies in the signature cache, as the
+            // first run does: an entry is one signature that verified under
+            // one key over one signature hash, whatever the flags, so a
+            // resent copy does not verify the same signatures again.
+            const unsigned int begun = NextBlockFlagsBegunAboveGenesis() & scriptVerifyFlags;
+            CValidationState stateWithoutBegun;
+            nDoS = 0;
+            if (begun != 0 && state.IsInvalid(nDoS) && nDoS > 0 &&
+                CheckInputs(tx, stateWithoutBegun, view, true, scriptVerifyFlags & ~begun, true, txdata)) {
+                CValidationState unscored;
+                unscored.DoS(0, false, state.GetRejectCode(), state.GetRejectReason(),
+                    state.CorruptionPossible(), state.GetDebugMessage());
+                state = unscored;
             }
             return false; // state filled in by CheckInputs
         }

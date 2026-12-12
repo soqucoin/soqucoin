@@ -2127,9 +2127,16 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 //
                 // Never relay transactions that we would assign a non-zero DoS
                 // score for, as we expect peers to do the same with us in that
-                // case.
+                // case. Nor one the scripts refused under a mandatory flag:
+                // such a refusal has no score only where the flags of witness
+                // version 6 alone refuse it after the version's height
+                // (AcceptToMemoryPoolWorker), and a peer of an earlier
+                // release that runs the version's rules scores it.
                 int nDoS = 0;
-                if (!state.IsInvalid(nDoS) || nDoS == 0) {
+                const std::string mandatoryFailure = "mandatory-script-verify-flag-failed";
+                const bool fMandatoryScriptFailure =
+                    state.GetRejectReason().compare(0, mandatoryFailure.size(), mandatoryFailure) == 0;
+                if ((!state.IsInvalid(nDoS) || nDoS == 0) && !fMandatoryScriptFailure) {
                     LogPrintf("Force relaying tx %s from whitelisted peer=%d\n", tx.GetHash().ToString(), pfrom->id);
                     RelayTransaction(tx, connman);
                 } else {

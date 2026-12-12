@@ -2063,4 +2063,231 @@ BOOST_AUTO_TEST_CASE(the_mask_follows_each_deployment_at_its_height_on_every_tie
     versionbitscache.Clear();
 }
 
+// A spend of a version 6 output whose witness has the shape relay asks of the
+// version and whose signature does not verify. Below the height the relay rule
+// refuses it and does not score its sender, since a peer on an earlier release
+// relays such a spend. When the next block is the height that peer relays the
+// same spend, so the refusal must not score its sender there either.
+BOOST_AUTO_TEST_CASE(the_sender_of_a_spend_that_fails_the_version_is_not_scored_when_the_next_block_is_the_height)
+{
+    BOOST_REQUIRE(fRequireStandard);
+    const int A = Height() + 3;
+    V6BeginsAt begins(A);
+    const CMutableTransaction funding = Fund(0);
+    Advance({funding});
+    BOOST_REQUIRE_EQUAL(Height(), A - 2);
+
+    CMutableTransaction failing = Spend(funding, 0, SIGNED);
+    failing.vin[0].scriptWitness.stack[0][0] ^= 0x01;
+
+    // The next block is A-1.
+    {
+        CValidationState state;
+        int nDoS = 0;
+        BOOST_CHECK_EQUAL(VerdictAs(failing, false, true, state), DORMANT);
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_EQUAL(nDoS, 0);
+    }
+    Advance();
+    BOOST_REQUIRE_EQUAL(Height(), A - 1);
+
+    // The next block is A.
+    CValidationState state;
+    int nDoS = 0;
+    const std::string verdict = VerdictAs(failing, false, true, state);
+    BOOST_CHECK_MESSAGE(verdict != ACCEPTED && verdict != MISSING_INPUTS, verdict);
+    BOOST_CHECK(state.IsInvalid(nDoS));
+    BOOST_CHECK_MESSAGE(nDoS == 0,
+        "the sender of a spend that fails the version must not be scored when the next block is the height. "
+        "The refusal: \"" << verdict << "\"; the score: " << nDoS);
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
+//! The reject reason a mandatory flag's failure carries.
+static const std::string MANDATORY_FAILURE = "mandatory-script-verify-flag-failed";
+
+static bool IsMandatoryFailure(const std::string& verdict)
+{
+    return verdict.compare(0, MANDATORY_FAILURE.size(), MANDATORY_FAILURE) == 0;
+}
+
+// From the height on, the same spend is refused with its reason and no score,
+// at every tip; the rightful spend is accepted there.
+BOOST_AUTO_TEST_CASE(the_sender_of_a_spend_that_fails_the_version_is_not_scored_at_the_height_and_above_it)
+{
+    BOOST_REQUIRE(fRequireStandard);
+    const int A = Height() + 2;
+    V6BeginsAt begins(A);
+    const CMutableTransaction funding = Fund(0, 2);
+    Advance({funding});
+    Advance();
+    BOOST_REQUIRE_EQUAL(Height(), A);
+
+    CMutableTransaction failing = Spend(funding, 0, SIGNED);
+    failing.vin[0].scriptWitness.stack[0][0] ^= 0x01;
+
+    for (int tip : {A, A + 1, A + 10}) {
+        while (Height() < tip)
+            Advance();
+        CValidationState state;
+        int nDoS = -1;
+        const std::string verdict = VerdictAs(failing, false, true, state);
+        BOOST_CHECK_MESSAGE(IsMandatoryFailure(verdict), "tip " << tip << ": " << verdict);
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_MESSAGE(nDoS == 0, "tip " << tip << ": the score " << nDoS);
+        BOOST_CHECK_EQUAL(mempool.size(), 0u);
+    }
+    BOOST_CHECK_EQUAL(Verdict(Spend(funding, 1, SIGNED)), ACCEPTED);
+}
+
+// Where the version's height is 0 no release that carries the version runs
+// without its rules, and the sender of the failing spend keeps its score.
+BOOST_AUTO_TEST_CASE(the_sender_of_a_spend_that_fails_the_version_is_scored_where_the_height_is_0)
+{
+    BOOST_REQUIRE(fRequireStandard);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE_EQUAL(Params().GetConsensus(Height() + 1).vDeployments[Consensus::DEPLOYMENT_P2WSH_DILITHIUM].nActivationHeight, 0);
+    }
+    const CMutableTransaction funding = Fund(0);
+    Advance({funding});
+
+    CMutableTransaction failing = Spend(funding, 0, SIGNED);
+    failing.vin[0].scriptWitness.stack[0][0] ^= 0x01;
+
+    CValidationState state;
+    int nDoS = -1;
+    const std::string verdict = VerdictAs(failing, false, true, state);
+    BOOST_CHECK_MESSAGE(IsMandatoryFailure(verdict), verdict);
+    BOOST_CHECK(state.IsInvalid(nDoS));
+    BOOST_CHECK_EQUAL(nDoS, 100);
+}
+
+// At the tip whose next block is the height: a spend that fails a rule in
+// force before the height keeps its score, alone and beside a spend that
+// fails the version; the failing version 6 input beside a rightful input
+// has none.
+BOOST_AUTO_TEST_CASE(a_spend_that_fails_a_rule_older_than_the_height_keeps_its_score)
+{
+    BOOST_REQUIRE(fRequireStandard);
+    const int A = Height() + 2;
+    V6BeginsAt begins(A);
+    const CMutableTransaction funding = Fund(0);
+    Advance({funding});
+    BOOST_REQUIRE_EQUAL(Height(), A - 1);
+
+    auto score = [&](const CMutableTransaction& tx, const char* name) {
+        CValidationState state;
+        int nDoS = -1;
+        const std::string verdict = VerdictAs(tx, false, true, state);
+        BOOST_CHECK_MESSAGE(IsMandatoryFailure(verdict), name << ": " << verdict);
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        return nDoS;
+    };
+
+    CMutableTransaction olderRule = SpendFixtureCoinbase(1);
+    olderRule.vin[0].scriptWitness.stack[0][0] ^= 0x01;
+    BOOST_CHECK_EQUAL(score(olderRule, "a failing spend of the fixture's key"), 100);
+
+    CMutableTransaction failingV6 = Spend(funding, 0, SIGNED);
+    failingV6.vin[0].scriptWitness.stack[0][0] ^= 0x01;
+    const CTransaction& cb = coinbaseTxns[2];
+    CMutableTransaction both;
+    both.nVersion = 2;
+    both.vin.push_back(CTxIn(COutPoint(funding.GetHash(), 0), CScript(), CTxIn::SEQUENCE_FINAL));
+    both.vin.push_back(CTxIn(COutPoint(cb.GetHash(), 0), CScript(), CTxIn::SEQUENCE_FINAL));
+    both.vout.push_back(CTxOut(funding.vout[0].nValue + cb.vout[0].nValue - FEE, coinbaseSpk));
+    both.vin[0].scriptWitness = failingV6.vin[0].scriptWitness;
+    SignInput(both, 1, coinbaseSpk, cb.vout[0].nValue);
+    BOOST_CHECK_EQUAL(score(both, "a failing version 6 input and a rightful input"), 0);
+
+    both.vin[1].scriptWitness.stack[0][0] ^= 0x01;
+    BOOST_CHECK_EQUAL(score(both, "a failing version 6 input and a failing input of the fixture's key"), 100);
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
+// The refusal that loses its score keeps the rest of the first run's verdict:
+// its code, its reason and the corruption mark, which falls on a scored script
+// refusal of a transaction with no witness. The spend of a version 6 output
+// with no witness and a scriptSig of one push: under the version's flags the
+// scripts refuse it for the missing witness; without them the output is
+// anyone-can-spend. Where relay requires standard transactions such a spend
+// is refused before the scripts run (SpendsWitnessProgramWithScriptSig), so
+// the case lifts standardness.
+BOOST_AUTO_TEST_CASE(the_unscored_refusal_keeps_the_corruption_mark_of_the_first_run)
+{
+    ScopedRequireStandard off(false);
+    const int A = Height() + 2;
+    V6BeginsAt begins(A);
+    const CMutableTransaction funding = Fund(0);
+    Advance({funding});
+    BOOST_REQUIRE_EQUAL(Height(), A - 1);
+
+    CMutableTransaction spend = Spend(funding, 0, NO_WITNESS);
+    // The push begins 0x00, as CheckTransaction asks of an input with no witness.
+    spend.vin[0].scriptSig = CScript() << valtype{0x00, 0x01};
+    BOOST_REQUIRE(!CTransaction(spend).HasWitness());
+
+    CValidationState state;
+    int nDoS = -1;
+    const std::string verdict = VerdictAs(spend, false, true, state);
+    BOOST_CHECK_EQUAL(verdict, MANDATORY_FAILURE + " (" + ScriptErrorString(SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH) + ")");
+    BOOST_CHECK(state.IsInvalid(nDoS));
+    BOOST_CHECK_EQUAL(nDoS, 0);
+    BOOST_CHECK_EQUAL(state.GetRejectCode(), REJECT_INVALID);
+    BOOST_CHECK_MESSAGE(state.CorruptionPossible(),
+        "the unscored refusal of a spend with no witness must keep the corruption mark of the first run");
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
+//! The score that the check of one block gives its sender, from the signal
+//! net_processing reads (PeerLogicValidation::BlockChecked). A receiver of
+//! validation signals with a scheduler of its own, as TipAtAcceptance is.
+struct BlockScore : public CValidationInterface {
+    const uint256 hash;
+    bool checked;
+    int nDoS;
+    CScheduler scheduler;
+
+    explicit BlockScore(const uint256& hashIn) : hash(hashIn), checked(false), nDoS(-1)
+    {
+        RegisterBackgroundSignalScheduler(scheduler);
+        RegisterValidationInterface(this);
+    }
+    ~BlockScore()
+    {
+        UnregisterValidationInterface(this);
+        UnregisterBackgroundSignalScheduler();
+    }
+
+    void BlockChecked(const CBlock& block, const CValidationState& state) override
+    {
+        if (block.GetHash() != hash)
+            return;
+        checked = true;
+        nDoS = 0;
+        state.IsInvalid(nDoS);
+    }
+};
+
+// A block at the height that holds the failing spend still scores its sender.
+BOOST_AUTO_TEST_CASE(a_block_that_holds_a_spend_that_fails_the_version_keeps_its_score)
+{
+    const int A = Height() + 2;
+    V6BeginsAt begins(A);
+    const CMutableTransaction funding = Fund(0);
+    Advance({funding});
+    BOOST_REQUIRE_EQUAL(Height(), A - 1);
+
+    CMutableTransaction failing = Spend(funding, 0, SIGNED);
+    failing.vin[0].scriptWitness.stack[0][0] ^= 0x01;
+    const CBlock block = HandBlock({failing});
+
+    BlockScore score(block.GetHash());
+    BOOST_CHECK(!Submit(block));
+    BOOST_CHECK(score.checked);
+    BOOST_CHECK_EQUAL(score.nDoS, 100);
+    BOOST_CHECK_EQUAL(Height(), A - 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
