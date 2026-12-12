@@ -1929,11 +1929,15 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             // score. The refusal is never relayed: see the force-relay test
             // in net_processing.cpp. A block holding such a spend is checked
             // in ConnectBlock and keeps its score.
+            // This run stores what it verifies in the signature cache, as the
+            // first run does: an entry is one signature that verified under
+            // one key over one signature hash, whatever the flags, so a
+            // resent copy does not verify the same signatures again.
             const unsigned int begun = NextBlockFlagsBegunAboveGenesis() & scriptVerifyFlags;
             CValidationState stateWithoutBegun;
             nDoS = 0;
             if (begun != 0 && state.IsInvalid(nDoS) && nDoS > 0 &&
-                CheckInputs(tx, stateWithoutBegun, view, true, scriptVerifyFlags & ~begun, false, txdata)) {
+                CheckInputs(tx, stateWithoutBegun, view, true, scriptVerifyFlags & ~begun, true, txdata)) {
                 CValidationState unscored;
                 unscored.DoS(0, false, state.GetRejectCode(), state.GetRejectReason(),
                     state.CorruptionPossible(), state.GetDebugMessage());
