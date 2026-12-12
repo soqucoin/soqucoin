@@ -1104,6 +1104,21 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             if (!view.HaveInputs(tx))
                 return state.Invalid(false, REJECT_DUPLICATE, "bad-txns-inputs-spent");
 
+            // The sums of input values below are made before CheckInputs
+            // range-checks them, and MAX_MONEY is not a cap on the supply, so
+            // five inputs can sum past the range of CAmount. Refuse here what
+            // Consensus::CheckTxInputs refuses, with its reason and its score.
+            // Every later sum is over a subset of these values.
+            {
+                CAmount nInputValues = 0;
+                BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+                    const CAmount nValue = view.GetOutputFor(txin).nValue;
+                    if (!MoneyRange(nValue) || !MoneyRange(nInputValues + nValue))
+                        return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputvalues-outofrange");
+                    nInputValues += nValue;
+                }
+            }
+
             // Bring the best block into scope
             view.GetBestBlock();
 
@@ -1812,7 +1827,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     pool.CalculateDescendants(it, allConflicting);
                 }
                 BOOST_FOREACH (CTxMemPool::txiter it, allConflicting) {
-                    nConflictingFees += it->GetModifiedFee();
+                    nConflictingFees = AmountSumSaturated(nConflictingFees, it->GetModifiedFee());
                     nConflictingSize += it->GetTxSize();
                 }
             } else {
@@ -1853,7 +1868,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
 
             // Finally in addition to paying more fees than the conflicts the
             // new transaction must pay for its own bandwidth.
-            CAmount nDeltaFees = nModifiedFees - nConflictingFees;
+            CAmount nDeltaFees = AmountSumSaturated(nModifiedFees, -nConflictingFees);
             if (nDeltaFees < ::incrementalRelayFee.GetFee(nSize)) {
                 return state.DoS(0, false,
                     REJECT_INSUFFICIENTFEE, "insufficient fee", false,

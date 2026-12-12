@@ -66,8 +66,11 @@ CTxMemPoolEntry::GetPriority(unsigned int currentHeight) const
 
 void CTxMemPoolEntry::UpdateFeeDelta(int64_t newFeeDelta)
 {
-    nModFeesWithDescendants += newFeeDelta - feeDelta;
-    nModFeesWithAncestors += newFeeDelta - feeDelta;
+    // Each delta is held to MAX_MONEY either way (PrioritiseTransaction), so
+    // their difference fits.
+    const CAmount nChange = newFeeDelta - feeDelta;
+    nModFeesWithDescendants = AmountSumSaturated(nModFeesWithDescendants, nChange);
+    nModFeesWithAncestors = AmountSumSaturated(nModFeesWithAncestors, nChange);
     feeDelta = newFeeDelta;
 }
 
@@ -116,7 +119,7 @@ void CTxMemPool::UpdateForDescendants(txiter updateIt, cacheMap& cachedDescendan
     BOOST_FOREACH (txiter cit, setAllDescendants) {
         if (!setExclude.count(cit->GetTx().GetHash())) {
             modifySize += cit->GetTxSize();
-            modifyFee += cit->GetModifiedFee();
+            modifyFee = AmountSumSaturated(modifyFee, cit->GetModifiedFee());
             modifyCount++;
             cachedDescendants[updateIt].insert(cit);
             // Update ancestor state for each descendant
@@ -261,7 +264,7 @@ void CTxMemPool::UpdateEntryForAncestors(txiter it, const setEntries& setAncesto
     int64_t updateSigOpsCost = 0;
     BOOST_FOREACH (txiter ancestorIt, setAncestors) {
         updateSize += ancestorIt->GetTxSize();
-        updateFee += ancestorIt->GetModifiedFee();
+        updateFee = AmountSumSaturated(updateFee, ancestorIt->GetModifiedFee());
         updateSigOpsCost += ancestorIt->GetSigOpCost();
     }
     mapTx.modify(it, update_ancestor_state(updateSize, updateFee, updateCount, updateSigOpsCost));
@@ -337,7 +340,7 @@ void CTxMemPoolEntry::UpdateDescendantState(int64_t modifySize, CAmount modifyFe
 {
     nSizeWithDescendants += modifySize;
     assert(int64_t(nSizeWithDescendants) > 0);
-    nModFeesWithDescendants += modifyFee;
+    nModFeesWithDescendants = AmountSumSaturated(nModFeesWithDescendants, modifyFee);
     nCountWithDescendants += modifyCount;
     assert(int64_t(nCountWithDescendants) > 0);
 }
@@ -346,7 +349,7 @@ void CTxMemPoolEntry::UpdateAncestorState(int64_t modifySize, CAmount modifyFee,
 {
     nSizeWithAncestors += modifySize;
     assert(int64_t(nSizeWithAncestors) > 0);
-    nModFeesWithAncestors += modifyFee;
+    nModFeesWithAncestors = AmountSumSaturated(nModFeesWithAncestors, modifyFee);
     nCountWithAncestors += modifyCount;
     assert(int64_t(nCountWithAncestors) > 0);
     nSigOpCostWithAncestors += modifySigOps;
@@ -726,14 +729,17 @@ void CTxMemPool::check(const CCoinsViewCache* pcoins) const
 
         BOOST_FOREACH (txiter ancestorIt, setAncestors) {
             nSizeCheck += ancestorIt->GetTxSize();
-            nFeesCheck += ancestorIt->GetModifiedFee();
+            nFeesCheck = AmountSumSaturated(nFeesCheck, ancestorIt->GetModifiedFee());
             nSigOpCheck += ancestorIt->GetSigOpCost();
         }
 
         assert(it->GetCountWithAncestors() == nCountCheck);
         assert(it->GetSizeWithAncestors() == nSizeCheck);
         assert(it->GetSigOpCostWithAncestors() == nSigOpCheck);
-        assert(it->GetModFeesWithAncestors() == nFeesCheck);
+        // A sum at an end is not known to be exact (AmountSumSaturated), and
+        // one that is not at an end is exact: compared when neither is at one.
+        assert(AmountSumAtEnd(nFeesCheck) || AmountSumAtEnd(it->GetModFeesWithAncestors()) ||
+               it->GetModFeesWithAncestors() == nFeesCheck);
 
         // Check children against mapNextTx
         CTxMemPool::setEntries setChildrenCheck;
@@ -949,11 +955,20 @@ bool CTxMemPool::ReadFeeEstimates(CAutoFile& filein)
 
 void CTxMemPool::PrioritiseTransaction(const uint256 hash, const std::string strHash, double dPriorityDelta, const CAmount& nFeeDelta)
 {
+    CAmount nChange = 0;
     {
         LOCK(cs);
         std::pair<double, CAmount>& deltas = mapDeltas[hash];
         deltas.first += dPriorityDelta;
-        deltas.second += nFeeDelta;
+        // The fee delta stored for one transaction is held between -MAX_MONEY
+        // and MAX_MONEY. A fee is at most MAX_MONEY, so a delta at either end
+        // already puts the transaction at that end of every order; and within
+        // them a fee plus its delta, the negation of that, and the difference
+        // of two deltas all fit a CAmount. The sums across a package have no
+        // such bound and saturate (AmountSumSaturated).
+        const CAmount nStoredBefore = deltas.second;
+        deltas.second = std::max(-MAX_MONEY, std::min(MAX_MONEY, AmountSumSaturated(nStoredBefore, nFeeDelta)));
+        nChange = deltas.second - nStoredBefore;
         txiter it = mapTx.find(hash);
         if (it != mapTx.end()) {
             mapTx.modify(it, update_fee_delta(deltas.second));
@@ -963,19 +978,19 @@ void CTxMemPool::PrioritiseTransaction(const uint256 hash, const std::string str
             std::string dummy;
             CalculateMemPoolAncestors(*it, setAncestors, nNoLimit, nNoLimit, nNoLimit, nNoLimit, dummy, false);
             BOOST_FOREACH (txiter ancestorIt, setAncestors) {
-                mapTx.modify(ancestorIt, update_descendant_state(0, nFeeDelta, 0));
+                mapTx.modify(ancestorIt, update_descendant_state(0, nChange, 0));
             }
             // Now update all descendants' modified fees with ancestors
             setEntries setDescendants;
             CalculateDescendants(it, setDescendants);
             setDescendants.erase(it);
             BOOST_FOREACH (txiter descendantIt, setDescendants) {
-                mapTx.modify(descendantIt, update_ancestor_state(0, nFeeDelta, 0, 0));
+                mapTx.modify(descendantIt, update_ancestor_state(0, nChange, 0, 0));
             }
             ++nTransactionsUpdated;
         }
     }
-    LogPrintf("PrioritiseTransaction: %s priority += %f, fee += %d\n", strHash, dPriorityDelta, FormatMoney(nFeeDelta));
+    LogPrintf("PrioritiseTransaction: %s priority += %f, fee += %d\n", strHash, dPriorityDelta, FormatMoney(nChange));
 }
 
 void CTxMemPool::ApplyDeltas(const uint256 hash, double& dPriorityDelta, CAmount& nFeeDelta) const

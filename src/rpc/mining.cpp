@@ -324,6 +324,8 @@ UniValue prioritisetransaction(const JSONRPCRequest& request)
             "3. fee_delta      (numeric, required) The fee value (in koinu) to add (or subtract, if negative).\n"
             "                  The fee is not actually paid, only the algorithm for selecting transactions into a block\n"
             "                  considers the transaction as it would have paid a higher (or lower) fee.\n"
+            "                  The deltas of one transaction add up, and their total is held between\n"
+            "                  -2000000000000000000 and 2000000000000000000 koinu (20 billion SOQ either way).\n"
             "\nResult:\n"
             "true              (boolean) Returns true\n"
             "\nExamples:\n" +
