@@ -39,6 +39,14 @@ relay one from a whitelisted peer either. A peer that sends a block holding
 the spend is still scored. On a network where the version's height is 0, the
 refusal scores 100.
 
+A 2.7.0 node counts the transactions each peer sends that the scripts
+refuse with no score. The count takes in every kind of transaction. After
+ten in one connection, the next one disconnects the peer. The peer isn't
+banned and can connect again. A whitelisted peer stays connected. So does a
+peer added with `-addnode`. A 2.6.x peer relays each spend to a node once.
+It reaches the count when it relays eleven failing spends in one
+connection.
+
 What follows depends on the hash power that runs 2.7.0.
 
 - With most of the hash power on 2.7.0, the producer on 2.6.x loses each such
