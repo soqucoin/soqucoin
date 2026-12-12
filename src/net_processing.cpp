@@ -808,11 +808,11 @@ void Misbehaving(NodeId pnode, int howmuch)
 // non-mandatory-script-verify-flag, where only a flag of relay refuses the
 // scripts (CheckInputs), and mandatory-script-verify-flag-failed at score 0,
 // where only the flags of a witness version's height refuse a spend
-// (AcceptToMemoryPoolWorker). A transaction with a witness is never recorded
-// in recentRejects, and a changed byte of its witness gives a copy a new
-// wtxid, so a peer can send such a refusal again and again, each copy at the
-// cost of its failed signature checks. Refusals that run no script (fee,
-// conflict, standardness, finality) are not counted: a peer that relays
+// (AcceptToMemoryPoolWorker). Such a refusal of a transaction with a witness
+// is never recorded in recentRejects, and a changed byte of its witness gives
+// a copy a new wtxid, so a peer can send such a refusal again and again, each
+// copy at the cost of its failed signature checks. Refusals that run no script
+// (fee, conflict, standardness, finality) are not counted: a peer that relays
 // honestly gets them.
 bool IsUnscoredScriptRefusal(const CValidationState& state)
 {
@@ -826,9 +826,9 @@ bool IsUnscoredScriptRefusal(const CValidationState& state)
            reason.compare(0, nonMandatory.size(), nonMandatory) == 0;
 }
 
-// Requires cs_main.
 void CountUnscoredScriptRefusal(CNode* pnode)
 {
+    AssertLockHeld(cs_main);
     CNodeState* state = State(pnode->GetId());
     if (state == NULL)
         return;
@@ -848,6 +848,8 @@ void CountUnscoredScriptRefusal(CNode* pnode)
         LogPrintf("Disconnecting peer=%d: more than %d transactions refused by their scripts with no score\n",
             pnode->GetId(), MAX_UNSCORED_SCRIPT_REFUSALS);
     pnode->fDisconnect = true;
+    // Its orphans would otherwise run their scripts until FinalizeNode.
+    EraseOrphansFor(pnode->GetId());
 }
 
 
@@ -1381,6 +1383,15 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 Misbehaving(fromPeer, nDos);
                 setMisbehaving.insert(fromPeer);
                 LogPrint("mempool", "   invalid orphan tx %s\n", orphanHash.ToString());
+            } else if (IsUnscoredScriptRefusal(stateDummy)) {
+                // The orphan's sender is counted, not the parent's: the
+                // parent's outputs are fixed by its txid, so the refusal is
+                // the orphan's own. A sender that has gone holds no orphans
+                // (FinalizeNode), and one already disconnecting is not found.
+                connman->ForNode(fromPeer, [](CNode* pnode) {
+                    CountUnscoredScriptRefusal(pnode);
+                    return true;
+                });
             }
 
             LogPrint("mempool", "    removed orphan tx %s\n", orphanHash.ToString());
