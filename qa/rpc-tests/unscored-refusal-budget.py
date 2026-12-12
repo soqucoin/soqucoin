@@ -27,7 +27,11 @@
 # reject for each, keeps a ban score of 0, and is disconnected after the last
 # with no ban entry; a second peer of the same node that sends BUDGET copies
 # stays connected; a whitelisted peer that sends BUDGET + 1 copies stays
-# connected and the node logs it.
+# connected and the node logs it; a peer that sends ORPHANS failing spends of
+# a parent the node has not seen is disconnected once a second peer sends the
+# parent, and the second peer stays connected; that second peer then sends
+# BUDGET + 2 spends refused as conflicts, which run no script, and stays
+# connected.
 #
 
 import hashlib
@@ -48,6 +52,8 @@ KEY = b'\x22' * 1312
 OP_CHECKDILITHIUMKEYHASH = OP_NOP7
 HEIGHT_REFUSED = CScript([hashlib.sha256(KEY).digest(), OP_CHECKDILITHIUMKEYHASH, OP_1])
 MINIMALIF_REFUSED = CScript([OP_IF, OP_1, OP_ENDIF])
+OP_TRUE_SCRIPT = CScript([OP_1])
+ORPHANS = 30
 PLAIN_OUTPUT = CScript([OP_1, b'\x11' * 32])
 VALUE = 10 * COIN
 FEE = COIN
@@ -88,6 +94,35 @@ class Copies:
         return tx
 
 
+def spend(funding, n, script, fee):
+    """A valid spend of output n of funding, of OP_1."""
+    tx = CTransaction()
+    tx.nVersion = 2
+    tx.vin.append(CTxIn(COutPoint(funding.sha256, n), b'', 0xffffffff))
+    tx.vout.append(CTxOut(funding.vout[n].nValue - fee, script))
+    witness = CTxInWitness()
+    witness.scriptWitness.stack = [bytes(OP_TRUE_SCRIPT), b'\x00' + b'\x11' * 1312]
+    tx.wit.vtxinwit = [witness]
+    tx.rehash()
+    return tx
+
+
+def orphan(parent, i):
+    """Spend i of output 0 of parent, with a signature of junk bytes."""
+    signature = bytearray(b'\x5a' * 2420)
+    signature[i] ^= 0xff
+    tx = CTransaction()
+    tx.nVersion = 2
+    tx.vin.append(CTxIn(COutPoint(parent.sha256, 0), b'', 0xffffffff))
+    tx.vout.append(CTxOut(parent.vout[0].nValue - FEE - i, PLAIN_OUTPUT))
+    witness = CTxInWitness()
+    witness.scriptWitness.stack = [bytes(signature) + b'\x01', KEY, bytes(HEIGHT_REFUSED),
+                                   b'\x00' + b'\x11' * 1312]
+    tx.wit.vtxinwit = [witness]
+    tx.rehash()
+    return tx
+
+
 class Peer(SingleNodeConnCB):
     def __init__(self):
         super().__init__()
@@ -123,16 +158,18 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
 
     def setup_network(self, split=False):
         self.is_network_split = False
-        common = ["-bind=127.0.0.1", "-par=1", "-acceptnonstdtxn=0"]
+        common = ["-bind=127.0.0.1", "-par=1", "-acceptnonstdtxn=0", "-debug=mempool", "-debug=mempoolrej"]
         common += ["-activationheight=%s:%d" % (name, HEIGHT) for name in DEPLOYMENTS]
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir,
                                  [common, common + ["-whitelist=127.0.0.1"]])
         self.attacker, self.relayer, self.whitelisted = Peer(), Peer(), Peer()
-        for peer, node in ((self.attacker, 0), (self.relayer, 0), (self.whitelisted, 1)):
+        self.orphaner, self.parent_sender = Peer(), Peer()
+        self.peers = (self.attacker, self.relayer, self.whitelisted, self.orphaner, self.parent_sender)
+        for peer, node in zip(self.peers, (0, 0, 1, 0, 0)):
             peer.add_connection(NodeConn('127.0.0.1', p2p_port(node), self.nodes[node], peer,
                                          services=NODE_NETWORK | NODE_WITNESS))
         NetworkThread().start()
-        for peer in (self.attacker, self.relayer, self.whitelisted):
+        for peer in self.peers:
             peer.wait_for_verack()
 
     def debug_log(self, i):
@@ -151,11 +188,13 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
     def run_test(self):
         node, whitelisting = self.nodes
 
-        # Block 1 funds one output of each script for each of the three peers.
+        # Block 1 funds one output of each script for each of the three peers,
+        # and output 6, of OP_1, for the parent of the orphans.
         tip = node.getblockheader(node.getbestblockhash())
         coinbase = create_coinbase(1)
         coinbase.vout = [CTxOut(VALUE, v6_output(script))
                          for script in (HEIGHT_REFUSED, MINIMALIF_REFUSED) for _ in range(3)]
+        coinbase.vout.append(CTxOut(VALUE, v6_output(OP_TRUE_SCRIPT)))
         coinbase.rehash()
         block = create_block(int(tip['hash'], 16), coinbase, max(int(time.time()), tip['mediantime'] + 1))
         block.nVersion = 4
@@ -178,14 +217,14 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
             self.attacker.sync_with_ping()
             with mininode_lock:
                 assert not self.attacker.closed, "copy %d: the peer was disconnected" % (i + 1)
-            assert_equal(self.scores(node), [0, 0])
+            assert_equal(self.scores(node), [0, 0, 0, 0])
 
         # The copy past the budget: the disconnect. Its reject may stay queued
         # when the socket closes, so none is required.
         self.attacker.send_message(msg_witness_tx(height_copies.next()))
         assert wait_until(lambda: self.attacker.closed, timeout=30), "the attacker stayed connected past the budget"
-        assert_equal(len(node.getpeerinfo()), 1)
-        assert_equal(self.scores(node), [0])
+        assert_equal(len(node.getpeerinfo()), 3)
+        assert_equal(self.scores(node), [0, 0, 0])
         assert_equal(node.listbanned(), [])
         log = self.debug_log(0)
         assert "Disconnecting peer" in log and LOG_LINE in log, "no disconnect line in the log"
@@ -199,7 +238,7 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         self.relayer.sync_with_ping()
         with mininode_lock:
             assert not self.relayer.closed, "the relayer was disconnected at the budget"
-        assert_equal(self.scores(node), [0])
+        assert_equal(self.scores(node), [0, 0, 0])
 
         # A whitelisted peer past the budget stays connected.
         whitelisted_copies = Copies(funding, 2, HEIGHT_REFUSED)
@@ -211,6 +250,46 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         assert_equal(self.scores(whitelisting), [0])
         log = self.debug_log(1)
         assert "not disconnecting whitelisted peer" in log and LOG_LINE in log, "no whitelisted line in the log"
+
+        # Orphans: ORPHANS failing spends of a parent the node has not seen,
+        # from one peer, then the parent from another. An orphan runs its
+        # scripts when the parent is accepted and is counted against the peer
+        # that sent it, not the parent's sender. The disconnect erases the
+        # sender's other orphans, so only BUDGET + 1 run.
+        parent = spend(funding, 6, v6_output(HEIGHT_REFUSED), FEE)
+        for i in range(ORPHANS):
+            self.orphaner.send_message(msg_witness_tx(orphan(parent, i)))
+        self.orphaner.sync_with_ping()
+        with mininode_lock:
+            assert_equal(self.orphaner.rejects, [])
+        before = self.debug_log(0).count(LOG_LINE)
+        self.parent_sender.send_message(msg_witness_tx(parent))
+        assert wait_until(lambda: self.orphaner.closed, timeout=60), "the orphans' sender stayed connected past the budget"
+        self.parent_sender.sync_with_ping()
+        with mininode_lock:
+            assert not self.parent_sender.closed, "the parent's sender was disconnected"
+        assert_equal(node.getrawmempool(), [parent.hash])
+        assert_equal(len(node.getpeerinfo()), 2)
+        assert_equal(self.scores(node), [0, 0])
+        assert_equal(node.listbanned(), [])
+        log = self.debug_log(0)
+        assert_equal(log.count(LOG_LINE), before + 1)
+        assert_equal(log.count("removed orphan tx"), BUDGET + 1)
+        assert "BAN THRESHOLD EXCEEDED" not in log
+
+        # A refusal that runs no script is not counted: BUDGET + 2 spends of
+        # the parent's input, each refused as a conflict, and the peer stays.
+        # The conflict's code is internal, so no reject is sent: the log is read.
+        peer_id = [p['id'] for p in node.getpeerinfo()][-1]
+        conflict_line = "from peer=%d was not accepted: txn-mempool-conflict" % peer_id
+        for i in range(BUDGET + 2):
+            self.parent_sender.send_message(msg_witness_tx(spend(funding, 6, PLAIN_OUTPUT, FEE + i + 1)))
+            self.parent_sender.sync_with_ping()
+            with mininode_lock:
+                assert not self.parent_sender.closed, "conflict %d: the peer was disconnected" % (i + 1)
+        assert_equal(self.debug_log(0).count(conflict_line), BUDGET + 2)
+        assert_equal(self.scores(node), [0, 0])
+        assert_equal(node.getrawmempool(), [parent.hash])
 
 
 if __name__ == '__main__':
