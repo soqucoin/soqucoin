@@ -4014,6 +4014,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
         txdata.emplace_back(tx);
         if (!tx.IsCoinBase()) {
+            std::vector<CScriptCheck> vChecks;
+            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
+            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL))
+                return error("ConnectBlock(): CheckInputs on %s failed with %s",
+                    tx.GetHash().ToString(), FormatStateMessage(state));
+            control.Add(vChecks);
+
+            // The fee is summed after CheckInputs: before it, a transaction's
+            // input values are not yet range-checked and their sum can overflow.
             // SOQ-ARCH-001: Per-asset fee computation.
             // Only native SOQ (nAssetType == 0x00) contributes to miner-claimable fees.
             // USDSOQ surplus in a transaction is NOT claimable as fees — this prevents
@@ -4045,7 +4054,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     nSOQOut += txout.nValue;
                 }
             }
-            nFees += nSOQIn - nSOQOut;
+            // CheckInputs passed, so every input value and their sum are in
+            // MoneyRange and the SOQ outputs do not exceed the SOQ inputs: the
+            // term is between 0 and MAX_MONEY. The sum across the block has no
+            // such bound, since MAX_MONEY is not a supply cap.
+            const CAmount nTxFee = nSOQIn - nSOQOut;
+            if (AmountSumOverflows(nFees, nTxFee))
+                return state.DoS(100, error("ConnectBlock(): the fees of the block do not fit a CAmount"),
+                    REJECT_INVALID, "bad-blk-fees-overflow");
+            nFees += nTxFee;
 
             // DIAG-FEE: Summary if filtered fee differs from unfiltered
             if (nSOQIn != nTotalIn) {
@@ -4057,13 +4074,6 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     nTotalOut, nSOQOut,
                     nTotalIn - nTotalOut, nSOQIn - nSOQOut);
             }
-
-            std::vector<CScriptCheck> vChecks;
-            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
-            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL))
-                return error("ConnectBlock(): CheckInputs on %s failed with %s",
-                    tx.GetHash().ToString(), FormatStateMessage(state));
-            control.Add(vChecks);
 
             // PAT attestation tuple collection (skipped with fScriptChecks —
             // see the gate rationale at the batch declaration above). The
@@ -4095,7 +4105,11 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     nTimeConnect += nTime3 - nTime2;
     LogPrint("bench", "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime3 - nTime2), 0.001 * (nTime3 - nTime2) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime3 - nTime2) / (nInputs - 1), nTimeConnect * 0.000001);
 
-    CAmount blockReward = nFees + GetSoqucoinBlockSubsidy(pindex->nHeight, chainparams.GetConsensus(pindex->nHeight), hashPrevBlock);
+    const CAmount nSubsidy = GetSoqucoinBlockSubsidy(pindex->nHeight, chainparams.GetConsensus(pindex->nHeight), hashPrevBlock);
+    if (AmountSumOverflows(nFees, nSubsidy))
+        return state.DoS(100, error("ConnectBlock(): fees plus subsidy do not fit a CAmount"),
+            REJECT_INVALID, "bad-blk-reward-overflow");
+    CAmount blockReward = nFees + nSubsidy;
 
     // =========================================================================
     // Genesis-migration one-shot allocation (DL-GENESIS-MIGRATION-IMPLEMENTATION
@@ -4166,6 +4180,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     error("ConnectBlock(): migration block %d miner output pays too much (actual=%d vs limit=%d)",
                         pindex->nHeight, coinbase.vout[0].nValue, blockReward),
                     REJECT_INVALID, "bad-cb-migration-miner-value");
+            if (AmountSumOverflows(blockReward, migrationConsensus.nMigrationTotal))
+                return state.DoS(100,
+                    error("ConnectBlock(): migration block %d reward does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-blk-reward-overflow");
             blockReward += migrationConsensus.nMigrationTotal;
         }
     }
