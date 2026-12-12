@@ -5,6 +5,7 @@
 // Unit tests for denial-of-service detection/prevention code
 
 #include "chainparams.h"
+#include "crypto/sha256.h"
 #include "keystore.h"
 #include "net.h"
 #include "net_processing.h"
@@ -124,6 +125,189 @@ BOOST_AUTO_TEST_CASE(DoS_bantime)
 
     SetMockTime(nStartTime+60*60*24+1);
     BOOST_CHECK(!connman->IsBanned(addr));
+}
+
+BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_two_that_ran_the_scripts)
+{
+    CValidationState valid;
+    BOOST_CHECK(!IsUnscoredScriptRefusal(valid));
+
+    CValidationState height;
+    height.DoS(0, false, REJECT_INVALID, "mandatory-script-verify-flag-failed (Witness program hash mismatch)");
+    BOOST_CHECK(IsUnscoredScriptRefusal(height));
+
+    CValidationState relayFlag;
+    relayFlag.Invalid(false, REJECT_NONSTANDARD, "non-mandatory-script-verify-flag (OP_IF/NOTIF argument must be minimal)");
+    BOOST_CHECK(IsUnscoredScriptRefusal(relayFlag));
+
+    CValidationState scored;
+    scored.DoS(100, false, REJECT_INVALID, "mandatory-script-verify-flag-failed (Witness program hash mismatch)");
+    BOOST_CHECK(!IsUnscoredScriptRefusal(scored));
+
+    CValidationState fee;
+    fee.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool min fee not met");
+    BOOST_CHECK(!IsUnscoredScriptRefusal(fee));
+
+    CValidationState conflict;
+    conflict.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+    BOOST_CHECK(!IsUnscoredScriptRefusal(conflict));
+}
+
+BOOST_AUTO_TEST_CASE(a_peer_past_the_unscored_script_refusal_budget_is_disconnected_and_not_banned)
+{
+    std::atomic<bool> interruptDummy(false);
+    connman->ClearBanned();
+
+    CAddress addr(ip(0xa0b0c003), NODE_NONE);
+    CNode node(id++, NODE_NETWORK, 0, INVALID_SOCKET, addr, 5, 5, "", true);
+    node.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&node, *connman);
+    node.nVersion = 1;
+    node.fSuccessfullyConnected = true;
+
+    CAddress whitelistedAddr(ip(0xa0b0c004), NODE_NONE);
+    CNode whitelisted(id++, NODE_NETWORK, 0, INVALID_SOCKET, whitelistedAddr, 6, 6, "", true);
+    whitelisted.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&whitelisted, *connman);
+    whitelisted.fWhitelisted = true;
+
+    CAddress addnodeAddr(ip(0xa0b0c005), NODE_NONE);
+    CNode addnode(id++, NODE_NETWORK, 0, INVALID_SOCKET, addnodeAddr, 7, 7, "", false);
+    addnode.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&addnode, *connman);
+    addnode.fAddnode = true;
+
+    LOCK(cs_main);
+    for (int i = 0; i < MAX_UNSCORED_SCRIPT_REFUSALS; i++) {
+        CountUnscoredScriptRefusal(&node);
+        CountUnscoredScriptRefusal(&whitelisted);
+        CountUnscoredScriptRefusal(&addnode);
+    }
+    BOOST_CHECK(!node.fDisconnect);
+
+    CountUnscoredScriptRefusal(&node);
+    BOOST_CHECK(node.fDisconnect);
+    SendMessages(&node, *connman, interruptDummy);
+    BOOST_CHECK(!connman->IsBanned(addr));
+    CNodeStateStats stats;
+    BOOST_CHECK(GetNodeStateStats(node.GetId(), stats));
+    BOOST_CHECK_EQUAL(stats.nMisbehavior, 0);
+
+    for (int i = 0; i < 3; i++) {
+        CountUnscoredScriptRefusal(&whitelisted);
+        CountUnscoredScriptRefusal(&addnode);
+    }
+    BOOST_CHECK(!whitelisted.fDisconnect);
+    BOOST_CHECK(!addnode.fDisconnect);
+
+    bool fUpdateConnectionTime = false;
+    GetNodeSignals().FinalizeNode(node.GetId(), fUpdateConnectionTime);
+    GetNodeSignals().FinalizeNode(whitelisted.GetId(), fUpdateConnectionTime);
+    GetNodeSignals().FinalizeNode(addnode.GetId(), fUpdateConnectionTime);
+}
+
+static size_t OrphansFrom(NodeId peer)
+{
+    size_t n = 0;
+    for (const auto& entry : mapOrphanTransactions)
+        n += entry.second.fromPeer == peer;
+    return n;
+}
+
+// A sender that is leaving (fDisconnect set, or out of the connection
+// manager's list and not yet finalized) is not found by ForNode. Its orphans
+// must not run their scripts uncounted until FinalizeNode: the first one
+// refused by its scripts with no score erases the rest.
+BOOST_AUTO_TEST_CASE(a_leaving_senders_orphans_stop_at_its_first_unscored_script_refusal)
+{
+    std::atomic<bool> interruptDummy(false);
+
+    CAddress senderAddr(ip(0xa0b0c006), NODE_NONE);
+    CNode sender(id++, NODE_NETWORK, 0, INVALID_SOCKET, senderAddr, 8, 8, "", true);
+    sender.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&sender, *connman);
+    sender.nVersion = 1;
+    sender.fSuccessfullyConnected = true;
+    sender.fDisconnect = true;
+
+    CAddress resolverAddr(ip(0xa0b0c007), NODE_NONE);
+    CNode resolver(id++, NODE_NETWORK, 0, INVALID_SOCKET, resolverAddr, 9, 9, "", true);
+    resolver.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&resolver, *connman);
+    resolver.nVersion = 1;
+    resolver.fSuccessfullyConnected = true;
+
+    // A witness version 6 spend of OP_IF OP_1 OP_ENDIF with 0x02 as the
+    // argument of OP_IF: the mandatory flags pass it, the minimal-if rule of
+    // relay refuses it, so each orphan is a non-mandatory-script-verify-flag
+    // refusal, as in qa/rpc-tests/unscored-refusal-budget.py.
+    typedef std::vector<unsigned char> valtype;
+    const CScript script = CScript() << OP_IF << OP_1 << OP_ENDIF;
+    uint256 scriptHash;
+    CSHA256().Write(script.data(), script.size()).Finalize(scriptHash.begin());
+    const CScript v6 = CScript() << OP_6 << valtype(scriptHash.begin(), scriptHash.end());
+    valtype trailer(1313, 0x11);
+    trailer[0] = 0x00;
+    const int nOrphans = 20;
+    std::vector<CTransactionRef> orphans;
+    {
+        LOCK(cs_main);
+        for (int i = 0; i <= nOrphans; i++) {
+            uint256 txid;
+            txid.begin()[0] = 0xd0;
+            txid.begin()[1] = i;
+            CCoinsModifier c = pcoinsTip->ModifyCoins(txid);
+            c->Clear();
+            c->fCoinBase = false;
+            c->nHeight = 0;
+            c->nVersion = 2;
+            c->vout.resize(1);
+            c->vout[0].nValue = 10 * COIN;
+            c->vout[0].scriptPubKey = v6;
+
+            CMutableTransaction tx;
+            tx.nVersion = 2;
+            tx.vin.resize(1);
+            tx.vin[0].prevout = COutPoint(txid, 0);
+            tx.vin[0].scriptWitness.stack.push_back(valtype(1, 0x02));
+            tx.vin[0].scriptWitness.stack.push_back(valtype(script.begin(), script.end()));
+            tx.vin[0].scriptWitness.stack.push_back(trailer);
+            tx.vout.resize(1);
+            tx.vout[0].nValue = 9 * COIN;
+            tx.vout[0].scriptPubKey = CScript() << OP_1 << valtype(32, 0x11);
+            orphans.push_back(MakeTransactionRef(tx));
+        }
+
+        // The last one shows the kind of refusal; it is not an orphan.
+        CValidationState state;
+        bool fMissingInputs = false;
+        BOOST_CHECK(!AcceptToMemoryPool(mempool, state, orphans.back(), true, &fMissingInputs));
+        BOOST_CHECK(!fMissingInputs);
+        BOOST_CHECK_MESSAGE(IsUnscoredScriptRefusal(state), state.GetRejectReason());
+        orphans.pop_back();
+
+        for (const CTransactionRef& tx : orphans) {
+            BOOST_CHECK(AddOrphanTx(tx, sender.GetId()));
+            resolver.orphan_work_set.insert(tx->GetHash());
+        }
+    }
+    BOOST_CHECK_EQUAL(OrphansFrom(sender.GetId()), (size_t)nOrphans);
+
+    // One pass of the resolver runs one orphan; it is refused and the rest go.
+    ProcessMessages(&resolver, *connman, interruptDummy);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(OrphansFrom(sender.GetId()), (size_t)0);
+    }
+    for (int i = 0; i < nOrphans && !resolver.orphan_work_set.empty(); i++)
+        ProcessMessages(&resolver, *connman, interruptDummy);
+    BOOST_CHECK(resolver.orphan_work_set.empty());
+    BOOST_CHECK(!resolver.fDisconnect);
+    BOOST_CHECK_EQUAL(mempool.size(), (size_t)0);
+
+    bool fUpdateConnectionTime = false;
+    GetNodeSignals().FinalizeNode(sender.GetId(), fUpdateConnectionTime);
+    GetNodeSignals().FinalizeNode(resolver.GetId(), fUpdateConnectionTime);
 }
 
 CTransactionRef RandomOrphan()
