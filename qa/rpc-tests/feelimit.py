@@ -42,8 +42,10 @@ class FeeLimitTest(BitcoinTestFramework):
         outputs = { addr_to : utx['amount'] - Decimal("1.0") }
         rawtx   = self.nodes[0].createrawtransaction(inputs, outputs)
 
-        # Work out how big this transaction would be, then change the output to match
-        tx_size = count_bytes(self.nodes[0].signrawtransaction(rawtx)['hex'])
+        # Work out how big this transaction would be, then change the output to match.
+        # The relay floor prices the virtual size (GetSoqucoinMinRelayFee is given
+        # CTxMemPoolEntry::GetTxSize), which discounts the ML-DSA witness.
+        tx_size = self.nodes[0].decoderawtransaction(self.nodes[0].signrawtransaction(rawtx)['hex'])['vsize']
         fee = lower_fee_per_kb * (tx_size + 1) / Decimal("1000")
         outputs = { addr_to : utx['amount'] - fee }
         rawtx   = self.nodes[0].createrawtransaction(inputs, outputs)
