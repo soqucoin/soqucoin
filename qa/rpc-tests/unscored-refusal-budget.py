@@ -5,10 +5,11 @@
 
 #
 # The budget of a peer for transactions that the scripts refuse with no score.
-# A transaction with a witness is never recorded as refused, so a peer can send
-# a failing spend again and again, with one signature byte changed each time,
-# and each copy costs a failed signature check. Past BUDGET such refusals in
-# one connection the peer is disconnected, with no ban and no score.
+# Such a refusal of a transaction with a witness is never recorded in
+# recentRejects, so a peer can send a failing spend again and again, with one
+# signature byte changed each time, and each copy runs its scripts again. Past
+# BUDGET such refusals in one connection the peer is disconnected, with no ban
+# and no score.
 #
 # Two nodes that are not connected run with -acceptnonstdtxn=0, as mainnet
 # does, and with the three heights of witness version 6 at HEIGHT. The second
@@ -16,8 +17,10 @@
 #
 # Two kinds of refusal are counted. The spend of an output whose script is
 # <hash of the key> OP_CHECKDILITHIUMKEYHASH OP_1, with a signature of junk
-# bytes, which only the flags of the version's height refuse: one failed
-# signature check, mandatory-script-verify-flag-failed, no score. The spend of
+# bytes, which only the flags of the version's height refuse: two failed
+# signature checks, one in the run with the flags of relay and one in the run
+# without its standard-only flags, mandatory-script-verify-flag-failed, no
+# score. The spend of
 # an output whose script is OP_IF OP_1 OP_ENDIF, with 0x02 as the argument of
 # OP_IF, which only the minimal-if rule of relay refuses:
 # non-mandatory-script-verify-flag. Each copy changes one signature byte, or
@@ -31,7 +34,9 @@
 # a parent the node has not seen is disconnected once a second peer sends the
 # parent, and the second peer stays connected; that second peer then sends
 # BUDGET + 2 spends refused as conflicts, which run no script, and stays
-# connected.
+# connected; it then sends BUDGET + 3 valid spends of one output of a second
+# parent as orphans, and when another peer sends that parent one is accepted,
+# the rest are refused as conflicts, and it stays connected.
 #
 
 import hashlib
@@ -189,12 +194,12 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         node, whitelisting = self.nodes
 
         # Block 1 funds one output of each script for each of the three peers,
-        # and output 6, of OP_1, for the parent of the orphans.
+        # and outputs 6 and 7, of OP_1, for the two parents of the orphans.
         tip = node.getblockheader(node.getbestblockhash())
         coinbase = create_coinbase(1)
         coinbase.vout = [CTxOut(VALUE, v6_output(script))
                          for script in (HEIGHT_REFUSED, MINIMALIF_REFUSED) for _ in range(3)]
-        coinbase.vout.append(CTxOut(VALUE, v6_output(OP_TRUE_SCRIPT)))
+        coinbase.vout += [CTxOut(VALUE, v6_output(OP_TRUE_SCRIPT)) for _ in range(2)]
         coinbase.rehash()
         block = create_block(int(tip['hash'], 16), coinbase, max(int(time.time()), tip['mediantime'] + 1))
         block.nVersion = 4
@@ -290,6 +295,36 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         assert_equal(self.debug_log(0).count(conflict_line), BUDGET + 2)
         assert_equal(self.scores(node), [0, 0])
         assert_equal(node.getrawmempool(), [parent.hash])
+
+        # Nor at orphan resolution: the same peer sends BUDGET + 3 valid
+        # spends of one output of a second parent, as orphans; the relayer
+        # sends the parent. One is accepted and the rest are refused as
+        # conflicts, which run no script, and the peer stays connected.
+        second = spend(funding, 7, v6_output(OP_TRUE_SCRIPT), FEE)
+        children = [spend(second, 0, PLAIN_OUTPUT, FEE + i + 1) for i in range(BUDGET + 3)]
+        for child in children:
+            self.parent_sender.send_message(msg_witness_tx(child))
+        self.parent_sender.sync_with_ping()
+        log = self.debug_log(0)
+        removed, lines = log.count("removed orphan tx"), log.count(LOG_LINE)
+        self.relayer.send_message(msg_witness_tx(second))
+        assert wait_until(lambda: self.parent_sender.closed or
+                          self.debug_log(0).count("removed orphan tx") >= removed + BUDGET + 2, timeout=60), \
+            "the conflicting orphans were not all resolved"
+        with mininode_lock:
+            assert not self.parent_sender.closed, "the orphans refused as conflicts disconnected their sender"
+        self.relayer.sync_with_ping()
+        self.parent_sender.sync_with_ping()
+        with mininode_lock:
+            assert not self.relayer.closed
+        log = self.debug_log(0)
+        assert_equal(log.count("removed orphan tx"), removed + BUDGET + 2)
+        assert_equal(log.count(LOG_LINE), lines)
+        pool = node.getrawmempool()
+        assert_equal(len(pool), 3)
+        assert parent.hash in pool and second.hash in pool
+        assert_equal(len([c for c in children if c.hash in pool]), 1)
+        assert_equal(self.scores(node), [0, 0])
 
 
 if __name__ == '__main__':
