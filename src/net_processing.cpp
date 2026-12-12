@@ -1386,12 +1386,16 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
             } else if (IsUnscoredScriptRefusal(stateDummy)) {
                 // The orphan's sender is counted, not the parent's: the
                 // parent's outputs are fixed by its txid, so the refusal is
-                // the orphan's own. A sender that has gone holds no orphans
-                // (FinalizeNode), and one already disconnecting is not found.
-                connman->ForNode(fromPeer, [](CNode* pnode) {
-                    CountUnscoredScriptRefusal(pnode);
-                    return true;
-                });
+                // the orphan's own. ForNode does not find a sender that is
+                // leaving (fDisconnect set, or out of vNodes and not yet
+                // finalized); FinalizeNode would erase its orphans, so they
+                // are erased now, before they run their scripts uncounted.
+                if (!connman->ForNode(fromPeer, [](CNode* pnode) {
+                        CountUnscoredScriptRefusal(pnode);
+                        return true;
+                    })) {
+                    EraseOrphansFor(fromPeer);
+                }
             }
 
             LogPrint("mempool", "    removed orphan tx %s\n", orphanHash.ToString());
