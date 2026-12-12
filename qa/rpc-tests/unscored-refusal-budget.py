@@ -180,8 +180,9 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
                 assert not self.attacker.closed, "copy %d: the peer was disconnected" % (i + 1)
             assert_equal(self.scores(node), [0, 0])
 
-        # The copy past the budget: a reject, then the disconnect.
-        self.attacker.send_copy(height_copies.next(), MANDATORY)
+        # The copy past the budget: the disconnect. Its reject may stay queued
+        # when the socket closes, so none is required.
+        self.attacker.send_message(msg_witness_tx(height_copies.next()))
         assert wait_until(lambda: self.attacker.closed, timeout=30), "the attacker stayed connected past the budget"
         assert_equal(len(node.getpeerinfo()), 1)
         assert_equal(self.scores(node), [0])
