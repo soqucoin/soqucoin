@@ -2206,6 +2206,40 @@ BOOST_AUTO_TEST_CASE(a_spend_that_fails_a_rule_older_than_the_height_keeps_its_s
     BOOST_CHECK_EQUAL(mempool.size(), 0u);
 }
 
+// The refusal that loses its score keeps the rest of the first run's verdict:
+// its code, its reason and the corruption mark, which falls on a scored script
+// refusal of a transaction with no witness. The spend of a version 6 output
+// with no witness and a scriptSig of one push: under the version's flags the
+// scripts refuse it for the missing witness; without them the output is
+// anyone-can-spend. Where relay requires standard transactions such a spend
+// is refused before the scripts run (SpendsWitnessProgramWithScriptSig), so
+// the case lifts standardness.
+BOOST_AUTO_TEST_CASE(the_unscored_refusal_keeps_the_corruption_mark_of_the_first_run)
+{
+    ScopedRequireStandard off(false);
+    const int A = Height() + 2;
+    V6BeginsAt begins(A);
+    const CMutableTransaction funding = Fund(0);
+    Advance({funding});
+    BOOST_REQUIRE_EQUAL(Height(), A - 1);
+
+    CMutableTransaction spend = Spend(funding, 0, NO_WITNESS);
+    // The push begins 0x00, as CheckTransaction asks of an input with no witness.
+    spend.vin[0].scriptSig = CScript() << valtype{0x00, 0x01};
+    BOOST_REQUIRE(!CTransaction(spend).HasWitness());
+
+    CValidationState state;
+    int nDoS = -1;
+    const std::string verdict = VerdictAs(spend, false, true, state);
+    BOOST_CHECK_EQUAL(verdict, MANDATORY_FAILURE + " (" + ScriptErrorString(SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH) + ")");
+    BOOST_CHECK(state.IsInvalid(nDoS));
+    BOOST_CHECK_EQUAL(nDoS, 0);
+    BOOST_CHECK_EQUAL(state.GetRejectCode(), REJECT_INVALID);
+    BOOST_CHECK_MESSAGE(state.CorruptionPossible(),
+        "the unscored refusal of a spend with no witness must keep the corruption mark of the first run");
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
 //! The score that the check of one block gives its sender, from the signal
 //! net_processing reads (PeerLogicValidation::BlockChecked). A receiver of
 //! validation signals with a scheduler of its own, as TipAtAcceptance is.
