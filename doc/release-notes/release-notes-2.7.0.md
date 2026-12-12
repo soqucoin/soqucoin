@@ -252,6 +252,14 @@ Version rolling is not supported on this chain.
   node kept that block as its tip. It could not reach the chain of most work.
   It now stops there with an error. The mempool size limit also runs on that
   path.
+- Block validation summed the fees of a block's transactions, then added the
+  subsidy, with no check that the sum fits the amount type. `MAX_MONEY` bounds
+  one transaction and the supply has no cap. A block whose fees do not fit is
+  now refused with `bad-blk-fees-overflow`. One whose fees plus subsidy do not
+  fit is refused with `bad-blk-reward-overflow`. The largest amount is
+  92,233,720,368.54775807 SOQ. Fewer coins than that exist below block
+  19,000,000, so no block before it can reach either refusal. The check adds
+  no limit below that amount and applies at every height.
 
 ### Release signing
 
