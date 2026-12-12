@@ -126,6 +126,85 @@ BOOST_AUTO_TEST_CASE(DoS_bantime)
     BOOST_CHECK(!connman->IsBanned(addr));
 }
 
+BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_two_that_ran_the_scripts)
+{
+    CValidationState valid;
+    BOOST_CHECK(!IsUnscoredScriptRefusal(valid));
+
+    CValidationState height;
+    height.DoS(0, false, REJECT_INVALID, "mandatory-script-verify-flag-failed (Witness program hash mismatch)");
+    BOOST_CHECK(IsUnscoredScriptRefusal(height));
+
+    CValidationState relayFlag;
+    relayFlag.Invalid(false, REJECT_NONSTANDARD, "non-mandatory-script-verify-flag (OP_IF/NOTIF argument must be minimal)");
+    BOOST_CHECK(IsUnscoredScriptRefusal(relayFlag));
+
+    CValidationState scored;
+    scored.DoS(100, false, REJECT_INVALID, "mandatory-script-verify-flag-failed (Witness program hash mismatch)");
+    BOOST_CHECK(!IsUnscoredScriptRefusal(scored));
+
+    CValidationState fee;
+    fee.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool min fee not met");
+    BOOST_CHECK(!IsUnscoredScriptRefusal(fee));
+
+    CValidationState conflict;
+    conflict.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+    BOOST_CHECK(!IsUnscoredScriptRefusal(conflict));
+}
+
+BOOST_AUTO_TEST_CASE(a_peer_past_the_unscored_script_refusal_budget_is_disconnected_and_not_banned)
+{
+    std::atomic<bool> interruptDummy(false);
+    connman->ClearBanned();
+
+    CAddress addr(ip(0xa0b0c003), NODE_NONE);
+    CNode node(id++, NODE_NETWORK, 0, INVALID_SOCKET, addr, 5, 5, "", true);
+    node.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&node, *connman);
+    node.nVersion = 1;
+    node.fSuccessfullyConnected = true;
+
+    CAddress whitelistedAddr(ip(0xa0b0c004), NODE_NONE);
+    CNode whitelisted(id++, NODE_NETWORK, 0, INVALID_SOCKET, whitelistedAddr, 6, 6, "", true);
+    whitelisted.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&whitelisted, *connman);
+    whitelisted.fWhitelisted = true;
+
+    CAddress addnodeAddr(ip(0xa0b0c005), NODE_NONE);
+    CNode addnode(id++, NODE_NETWORK, 0, INVALID_SOCKET, addnodeAddr, 7, 7, "", false);
+    addnode.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&addnode, *connman);
+    addnode.fAddnode = true;
+
+    LOCK(cs_main);
+    for (int i = 0; i < MAX_UNSCORED_SCRIPT_REFUSALS; i++) {
+        CountUnscoredScriptRefusal(&node);
+        CountUnscoredScriptRefusal(&whitelisted);
+        CountUnscoredScriptRefusal(&addnode);
+    }
+    BOOST_CHECK(!node.fDisconnect);
+
+    CountUnscoredScriptRefusal(&node);
+    BOOST_CHECK(node.fDisconnect);
+    SendMessages(&node, *connman, interruptDummy);
+    BOOST_CHECK(!connman->IsBanned(addr));
+    CNodeStateStats stats;
+    BOOST_CHECK(GetNodeStateStats(node.GetId(), stats));
+    BOOST_CHECK_EQUAL(stats.nMisbehavior, 0);
+
+    for (int i = 0; i < 3; i++) {
+        CountUnscoredScriptRefusal(&whitelisted);
+        CountUnscoredScriptRefusal(&addnode);
+    }
+    BOOST_CHECK(!whitelisted.fDisconnect);
+    BOOST_CHECK(!addnode.fDisconnect);
+
+    bool fUpdateConnectionTime = false;
+    GetNodeSignals().FinalizeNode(node.GetId(), fUpdateConnectionTime);
+    GetNodeSignals().FinalizeNode(whitelisted.GetId(), fUpdateConnectionTime);
+    GetNodeSignals().FinalizeNode(addnode.GetId(), fUpdateConnectionTime);
+}
+
 CTransactionRef RandomOrphan()
 {
     std::map<uint256, COrphanTx>::iterator it;

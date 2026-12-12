@@ -177,6 +177,9 @@ struct CNodeState {
     int nMisbehavior;
     //! Whether this peer should be disconnected and banned (unless whitelisted).
     bool fShouldBan;
+    //! Transactions from this peer that the scripts refused with no score, held
+    //! at MAX_UNSCORED_SCRIPT_REFUSALS + 1 once past it.
+    int nUnscoredScriptRefusals;
     //! String name of this peer (debugging/logging purposes).
     const std::string name;
     //! List of asynchronously-determined block rejections to notify this peer about.
@@ -231,6 +234,7 @@ struct CNodeState {
         fCurrentlyConnected = false;
         nMisbehavior = 0;
         fShouldBan = false;
+        nUnscoredScriptRefusals = 0;
         pindexBestKnownBlock = NULL;
         hashLastUnknownBlock.SetNull();
         pindexLastCommonBlock = NULL;
@@ -798,6 +802,52 @@ void Misbehaving(NodeId pnode, int howmuch)
         state->fShouldBan = true;
     } else
         LogPrintf("%s: %s peer=%d (%d -> %d)\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
+}
+
+// The two refusals that ran the scripts and carry no score:
+// non-mandatory-script-verify-flag, where only a flag of relay refuses the
+// scripts (CheckInputs), and mandatory-script-verify-flag-failed at score 0,
+// where only the flags of a witness version's height refuse a spend
+// (AcceptToMemoryPoolWorker). A transaction with a witness is never recorded
+// in recentRejects, and a changed byte of its witness gives a copy a new
+// wtxid, so a peer can send such a refusal again and again, each copy at the
+// cost of its failed signature checks. Refusals that run no script (fee,
+// conflict, standardness, finality) are not counted: a peer that relays
+// honestly gets them.
+bool IsUnscoredScriptRefusal(const CValidationState& state)
+{
+    int nDoS = 0;
+    if (!state.IsInvalid(nDoS) || nDoS != 0)
+        return false;
+    const std::string& reason = state.GetRejectReason();
+    static const std::string mandatory = "mandatory-script-verify-flag-failed";
+    static const std::string nonMandatory = "non-mandatory-script-verify-flag";
+    return reason.compare(0, mandatory.size(), mandatory) == 0 ||
+           reason.compare(0, nonMandatory.size(), nonMandatory) == 0;
+}
+
+// Requires cs_main.
+void CountUnscoredScriptRefusal(CNode* pnode)
+{
+    CNodeState* state = State(pnode->GetId());
+    if (state == NULL)
+        return;
+    if (state->nUnscoredScriptRefusals < MAX_UNSCORED_SCRIPT_REFUSALS) {
+        state->nUnscoredScriptRefusals++;
+        return;
+    }
+    const bool fFirst = state->nUnscoredScriptRefusals == MAX_UNSCORED_SCRIPT_REFUSALS;
+    state->nUnscoredScriptRefusals = MAX_UNSCORED_SCRIPT_REFUSALS + 1;
+    if (pnode->fWhitelisted || pnode->fAddnode) {
+        if (fFirst)
+            LogPrintf("Warning: not disconnecting %s peer %s: more than %d transactions refused by their scripts with no score\n",
+                pnode->fWhitelisted ? "whitelisted" : "addnoded", pnode->addr.ToString(), MAX_UNSCORED_SCRIPT_REFUSALS);
+        return;
+    }
+    if (fFirst)
+        LogPrintf("Disconnecting peer=%d: more than %d transactions refused by their scripts with no score\n",
+            pnode->GetId(), MAX_UNSCORED_SCRIPT_REFUSALS);
+    pnode->fDisconnect = true;
 }
 
 
@@ -2159,6 +2209,8 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                                    state.GetRejectReason().substr(0, MAX_REJECT_MESSAGE_LENGTH), inv.hash));
             if (nDoS > 0) {
                 Misbehaving(pfrom->GetId(), nDoS);
+            } else if (IsUnscoredScriptRefusal(state)) {
+                CountUnscoredScriptRefusal(pfrom);
             }
         }
     }
