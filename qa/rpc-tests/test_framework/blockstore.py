@@ -80,7 +80,7 @@ class BlockStore(object):
     def add_block(self, block):
         block.calc_sha256()
         try:
-            self.blockDB[repr(block.sha256)] = bytes(block.serialize())
+            self.blockDB[repr(block.sha256)] = bytes(block.serialize(with_witness=True))
         except TypeError as e:
             print("Unexpected error: ", sys.exc_info()[0], e.args)
         self.currentBlock = block.sha256
@@ -94,7 +94,9 @@ class BlockStore(object):
     def get_blocks(self, inv):
         responses = []
         for i in inv:
-            if (i.type == 2): # MSG_BLOCK
+            # Blocks and transactions are stored with their witness, which a
+            # node asks for once the peer advertises NODE_WITNESS.
+            if (i.type & ~MSG_WITNESS_FLAG) == 2: # MSG_BLOCK
                 data = self.get(i.hash)
                 if data is not None:
                     # Use msg_generic to avoid re-serialization
@@ -150,14 +152,14 @@ class TxStore(object):
     def add_transaction(self, tx):
         tx.calc_sha256()
         try:
-            self.txDB[repr(tx.sha256)] = bytes(tx.serialize())
+            self.txDB[repr(tx.sha256)] = bytes(tx.serialize_with_witness())
         except TypeError as e:
             print("Unexpected error: ", sys.exc_info()[0], e.args)
 
     def get_transactions(self, inv):
         responses = []
         for i in inv:
-            if (i.type == 1): # MSG_TX
+            if (i.type & ~MSG_WITNESS_FLAG) == 1: # MSG_TX
                 tx = self.get(i.hash)
                 if tx is not None:
                     responses.append(msg_generic(b"tx", tx))
