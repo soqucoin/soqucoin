@@ -19,8 +19,9 @@
 # failing spend gets a reject, stays connected and keeps a ban score of 0; at
 # HEIGHT - 1 a peer that sends a spend of a witness v1 output with a witness
 # that fails is disconnected; the whitelisting node refuses the failing spend
-# from a whitelisted peer and does not relay it; the rightful spend is accepted
-# at HEIGHT.
+# from a whitelisted peer, does not force-relay it and announces it to no other
+# peer, while a rightful spend sent after it is announced; the rightful spend
+# is accepted at HEIGHT.
 #
 
 import hashlib
@@ -82,6 +83,21 @@ class Peer(SingleNodeConnCB):
         assert wait_until(lambda: self.rejects or self.closed, timeout=60), "the node gave no answer"
 
 
+class Listener(SingleNodeConnCB):
+    """A peer that records the transaction ids announced to it."""
+    def __init__(self):
+        super().__init__()
+        self.announced = set()
+
+    def on_inv(self, conn, message):
+        for i in message.inv:
+            if i.type & 0x7fffffff == 1:
+                self.announced.add(i.hash)
+
+    def wait_for_verack(self):
+        assert wait_until(lambda: self.verack_received, timeout=30)
+
+
 class V6HeightRelayScoreTest(BitcoinTestFramework):
     def __init__(self):
         super().__init__()
@@ -95,14 +111,15 @@ class V6HeightRelayScoreTest(BitcoinTestFramework):
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir,
                                  [common, common + ["-whitelist=127.0.0.1"]])
         self.below, self.at, self.above, self.older = Peer(), Peer(), Peer(), Peer()
-        self.whitelisted = Peer()
+        self.whitelisted, self.listener = Peer(), Listener()
         for peer in (self.below, self.at, self.above, self.older):
             peer.add_connection(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], peer,
                                          services=NODE_NETWORK | NODE_WITNESS))
-        self.whitelisted.add_connection(NodeConn('127.0.0.1', p2p_port(1), self.nodes[1], self.whitelisted,
-                                                 services=NODE_NETWORK | NODE_WITNESS))
+        for peer in (self.whitelisted, self.listener):
+            peer.add_connection(NodeConn('127.0.0.1', p2p_port(1), self.nodes[1], peer,
+                                         services=NODE_NETWORK | NODE_WITNESS))
         NetworkThread().start()
-        for peer in (self.below, self.at, self.above, self.older, self.whitelisted):
+        for peer in (self.below, self.at, self.above, self.older, self.whitelisted, self.listener):
             peer.wait_for_verack()
 
     def debug_log(self, i):
@@ -151,6 +168,7 @@ class V6HeightRelayScoreTest(BitcoinTestFramework):
 
         failing = spend(funding, 0, [OTHER, TRAILER])
         rightful = spend(funding, 1, [COMMITTED, TRAILER])
+        relayed = spend(funding, 2, [COMMITTED, TRAILER])
         older = spend(funding, 4, V1_WITNESS)
 
         # Tip HEIGHT - 2: the next block is below the height.
@@ -168,6 +186,17 @@ class V6HeightRelayScoreTest(BitcoinTestFramework):
         assert "Not relaying invalid transaction %s from whitelisted peer" % failing.hash in log
         assert "Force relaying tx %s" % failing.hash not in log
         assert_equal(whitelisting.getrawmempool(), [])
+        # The listener, a second whitelisted peer, is announced the rightful
+        # spend sent after it and never the failing one. A node announces only
+        # what its mempool holds (SendMessages), so this holds with or without
+        # the force-relay test; the log lines above are what show that test.
+        self.whitelisted.send_message(msg_witness_tx(relayed))
+        assert wait_until(lambda: relayed.sha256 in self.listener.announced, timeout=60), \
+            "the rightful spend was not announced to the listener"
+        self.listener.sync_with_ping()
+        with mininode_lock:
+            assert failing.sha256 not in self.listener.announced, "the failing spend was announced"
+        assert_equal(whitelisting.getrawmempool(), [relayed.hash])
 
         self.older.send_and_wait(older)
         assert wait_until(lambda: self.older.closed, timeout=30), "the sender of the failing v1 spend stayed connected"
