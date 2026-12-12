@@ -9,6 +9,7 @@
 
 #include "serialize.h"
 
+#include <limits>
 #include <stdlib.h>
 #include <string>
 
@@ -83,6 +84,17 @@ static_assert(MAX_MONEY <= 4611686018427387903LL,
               "the check read an already-overflowed total");
 
 inline bool MoneyRange(const CAmount& nValue) { return (nValue >= 0 && nValue <= MAX_MONEY); }
+
+/**
+ * Whether a + b is not representable as a CAmount. MoneyRange bounds one
+ * transaction; a sum across transactions has no bound but this one, since the
+ * supply is not capped. Evaluates no overflowing expression for any operands.
+ */
+inline bool AmountSumOverflows(const CAmount a, const CAmount b)
+{
+    return (b > 0 && a > std::numeric_limits<CAmount>::max() - b) ||
+           (b < 0 && a < std::numeric_limits<CAmount>::min() - b);
+}
 
 /**
  * Fee rate in satoshis per kilobyte: CAmount / kB
