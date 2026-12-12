@@ -94,12 +94,15 @@ class BlockStore(object):
     def get_blocks(self, inv):
         responses = []
         for i in inv:
-            # Blocks and transactions are stored with their witness, which a
-            # node asks for once the peer advertises NODE_WITNESS.
+            # Blocks and transactions are stored with their witness; a request
+            # without the witness flag is answered without it.
             if (i.type & ~MSG_WITNESS_FLAG) == 2: # MSG_BLOCK
                 data = self.get(i.hash)
                 if data is not None:
-                    # Use msg_generic to avoid re-serialization
+                    if not i.type & MSG_WITNESS_FLAG:
+                        block = CBlock()
+                        block.deserialize(BytesIO(data))
+                        data = block.serialize()
                     responses.append(msg_generic(b"block", data))
         return responses
 
@@ -162,5 +165,9 @@ class TxStore(object):
             if (i.type & ~MSG_WITNESS_FLAG) == 1: # MSG_TX
                 tx = self.get(i.hash)
                 if tx is not None:
+                    if not i.type & MSG_WITNESS_FLAG:
+                        stripped = CTransaction()
+                        stripped.deserialize(BytesIO(tx))
+                        tx = stripped.serialize()
                     responses.append(msg_generic(b"tx", tx))
         return responses
