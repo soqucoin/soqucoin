@@ -44,8 +44,11 @@ refuse with no score. The count takes in every kind of transaction. After
 ten in one connection, the next one disconnects the peer. The peer isn't
 banned and can connect again. A whitelisted peer stays connected. So does a
 peer added with `-addnode`. A 2.6.x peer relays each spend to a node once.
-It reaches the count when it relays eleven failing spends in one
-connection.
+The node runs the scripts of a refused spend once. It counts the spend
+against the peer it got it from first. Until the next block, it drops the
+same bytes from another peer before the scripts run. It doesn't count
+them. A whitelisted peer's copy still runs. A 2.6.x peer reaches the count
+when it delivers eleven failing spends ahead of other peers.
 
 What follows depends on the hash power that runs 2.7.0.
 

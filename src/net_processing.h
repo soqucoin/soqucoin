@@ -22,6 +22,9 @@ static const int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
  *  scripts refuse with no score. The next one disconnects the peer, with no
  *  ban, unless it is whitelisted or added with -addnode. */
 static const int MAX_UNSCORED_SCRIPT_REFUSALS = 10;
+/** The most wtxids of such refusals kept until the tip changes; the oldest go
+ *  first. */
+static const size_t MAX_SCRIPT_REFUSALS_RECORDED = 10000;
 /** Default number of orphan+recently-replaced txn to keep around for block reconstruction */
 static const unsigned int DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN = 100;
 /** Headers download timeout expressed in microseconds

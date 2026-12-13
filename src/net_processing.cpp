@@ -33,6 +33,8 @@
 #include "validationinterface.h"
 
 #include <array>
+#include <deque>
+#include <unordered_set>
 #include <boost/thread.hpp>
 
 #if defined(NDEBUG)
@@ -123,6 +125,22 @@ namespace {
      */
     std::unique_ptr<CRollingBloomFilter> recentRejects;
     uint256 hashRecentRejectsChainTip;
+
+    /**
+     * The wtxids of transactions with a witness that the scripts refused with
+     * no score (IsUnscoredScriptRefusal) at the tip hashScriptRefusalsChainTip,
+     * the oldest first in vScriptRefusalsOrder. recentRejects takes no
+     * transaction with a witness and a transaction is announced by its txid,
+     * so without this record the same bytes are fetched and run again from
+     * each peer that announced them, and counted against each. Exact, so only
+     * the bytes refused are dropped. The verdict of the scripts on a copy
+     * depends on its bytes, the outputs it spends and the flags, and the
+     * flags depend on the tip: reset when the tip changes. At most
+     * MAX_SCRIPT_REFUSALS_RECORDED entries, about 1 MB. Protected by cs_main.
+     */
+    std::unordered_set<uint256, SaltedTxidHasher> setScriptRefusals;
+    std::deque<uint256> vScriptRefusalsOrder;
+    uint256 hashScriptRefusalsChainTip;
 
     /** Blocks that are in flight, and that are in the queue to be downloaded. Protected by cs_main. */
     struct QueuedBlock {
@@ -852,6 +870,45 @@ void CountUnscoredScriptRefusal(CNode* pnode)
     EraseOrphansFor(pnode->GetId());
 }
 
+static void ResetScriptRefusalsAtNewTip()
+{
+    AssertLockHeld(cs_main);
+    const uint256& tip = chainActive.Tip()->GetBlockHash();
+    if (tip != hashScriptRefusalsChainTip) {
+        hashScriptRefusalsChainTip = tip;
+        setScriptRefusals.clear();
+        vScriptRefusalsOrder.clear();
+    }
+}
+
+// Whether the scripts refused these bytes with no score at this tip.
+static bool IsRecordedScriptRefusal(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    if (!tx.HasWitness())
+        return false;
+    ResetScriptRefusalsAtNewTip();
+    return setScriptRefusals.count(tx.GetWitnessHash()) != 0;
+}
+
+// Records a transaction the scripts refused with no score. One with no
+// witness goes to recentRejects by its txid instead.
+static void RecordScriptRefusal(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    if (!tx.HasWitness())
+        return;
+    ResetScriptRefusalsAtNewTip();
+    const uint256 wtxid = tx.GetWitnessHash();
+    if (!setScriptRefusals.insert(wtxid).second)
+        return;
+    vScriptRefusalsOrder.push_back(wtxid);
+    if (vScriptRefusalsOrder.size() > MAX_SCRIPT_REFUSALS_RECORDED) {
+        setScriptRefusals.erase(vScriptRefusalsOrder.front());
+        vScriptRefusalsOrder.pop_front();
+    }
+}
+
 
 // Soqucoin -  1.14 specific fix: do not request headers from a peer we are
 //             already requesting headers from, unless forced.
@@ -1359,6 +1416,14 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
 
         if (setMisbehaving.count(fromPeer)) continue;
 
+        // Bytes the scripts refused at this tip: erased before the scripts
+        // run, and the sender is not counted.
+        if (IsRecordedScriptRefusal(orphanTx)) {
+            LogPrint("mempool", "   orphan tx %s dropped: the scripts refused these bytes at this tip\n", orphanHash.ToString());
+            EraseOrphanTx(orphanHash);
+            continue;
+        }
+
         if (AcceptToMemoryPool(mempool, stateDummy, porphanTx, true, &fMissingInputs2, &removed_txn)) {
             LogPrint("mempool", "   accepted orphan tx %s\n", orphanHash.ToString());
             RelayTransaction(orphanTx, *connman);
@@ -1384,6 +1449,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 setMisbehaving.insert(fromPeer);
                 LogPrint("mempool", "   invalid orphan tx %s\n", orphanHash.ToString());
             } else if (IsUnscoredScriptRefusal(stateDummy)) {
+                RecordScriptRefusal(orphanTx);
                 // The orphan's sender is counted, not the parent's: the
                 // parent's outputs are fixed by its txid, so the refusal is
                 // the orphan's own. ForNode does not find a sender that is
@@ -2102,6 +2168,17 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // Mark the tx as received
         g_txrequest.ReceivedResponse(pfrom->GetId(), inv.hash);
 
+        // The same bytes the scripts refused at this tip, from any peer but a
+        // whitelisted one, are dropped before the scripts and not counted. A
+        // whitelisted peer's copy runs, so -whitelistforcerelay acts as it
+        // did. The txid is not forgotten: another peer may hold a valid
+        // witness for it.
+        if (!pfrom->fWhitelisted && IsRecordedScriptRefusal(tx)) {
+            LogPrint("mempool", "%s from peer=%d dropped: the scripts refused these bytes at this tip\n",
+                tx.GetWitnessHash().ToString(), pfrom->id);
+            return true;
+        }
+
         std::list<CTransactionRef> lRemovedTxn;
 
         if (!AlreadyHave(inv) && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
@@ -2225,6 +2302,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             if (nDoS > 0) {
                 Misbehaving(pfrom->GetId(), nDoS);
             } else if (IsUnscoredScriptRefusal(state)) {
+                RecordScriptRefusal(tx);
                 CountUnscoredScriptRefusal(pfrom);
             }
         }
