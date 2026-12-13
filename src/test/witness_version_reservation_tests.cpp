@@ -397,6 +397,16 @@ BOOST_AUTO_TEST_CASE(the_definition_of_a_v2_output_of_any_encoding)
     for (const NamedScript& e : ScriptsThatAreNotV2Outputs())
         BOOST_CHECK_MESSAGE(!e.script.IsWitnessV2OutputOfAnyEncoding(), e.name);
     BOOST_CHECK(!CScript().IsWitnessV2OutputOfAnyEncoding());
+
+    // Relay: no encoding is standard, with every version's bit set in the
+    // mask, so where standardness is required only a block can hold one.
+    WitnessVersionMask every = 0;
+    for (int v = 0; v <= 16; v++)
+        every |= WitnessVersionBit(v);
+    txnouttype type;
+    BOOST_CHECK(!IsStandard(Spk(OP_2), type, every));
+    for (const NamedScript& e : NonCanonicalV2Outputs())
+        BOOST_CHECK_MESSAGE(!IsStandard(e.script, type, every), e.name << " must not be standard");
 }
 
 // A script that starts with OP_2 and is not OP_2 with one push of 2 to 40
