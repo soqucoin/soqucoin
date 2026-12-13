@@ -267,10 +267,14 @@ class SendHeadersTest(BitcoinTestFramework):
         self.p2p_connections = [inv_node, test_node]
 
         connections = []
-        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], inv_node))
-        # Set nServices to 0 for test_node, so no block download will occur outside of
-        # direct fetching
-        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node, services=0))
+        # Regtest has SegWit active from genesis, so the node fetches blocks
+        # only from peers that offer NODE_WITNESS.
+        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], inv_node,
+                                    services=NODE_NETWORK | NODE_WITNESS))
+        # Leave NODE_NETWORK unset for test_node, so no block download will occur
+        # outside of direct fetching
+        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node,
+                                    services=NODE_WITNESS))
         inv_node.add_connection(connections[0])
         test_node.add_connection(connections[1])
 
