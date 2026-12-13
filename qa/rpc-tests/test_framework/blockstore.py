@@ -80,7 +80,12 @@ class BlockStore(object):
     def add_block(self, block):
         block.calc_sha256()
         try:
-            self.blockDB[repr(block.sha256)] = bytes(block.serialize(with_witness=True))
+            # Only a block that carries a witness is asked for the witness
+            # serialization, so a subclass with its own serialize() still works.
+            if any(not tx.wit.is_null() for tx in block.vtx):
+                self.blockDB[repr(block.sha256)] = bytes(block.serialize(with_witness=True))
+            else:
+                self.blockDB[repr(block.sha256)] = bytes(block.serialize())
         except TypeError as e:
             print("Unexpected error: ", sys.exc_info()[0], e.args)
         self.currentBlock = block.sha256
