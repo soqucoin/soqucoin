@@ -23,6 +23,16 @@
 #    message, keeps the peer and gives it no score.
 # 5. The peer restarted at the default lane reloads its mempool and drops the
 #    transaction under the bulk rate; the one at the bulk rate stays.
+# 6. The plain sendrawtransaction call, with no second argument, so the
+#    default -maxtxfee is its fee ceiling: one shor under the bulk rate is
+#    refused with "66: bulk fee not met", at the bulk rate with
+#    "256: absurdly-high-fee"; the same transaction with allowhighfees is
+#    accepted.
+# 7. A node with its wallet at the lowest lane the wallet allows (100,000):
+#    a send the wallet would need 26 coins of 10 for is refused by the
+#    wallet's bound, with no txid and nothing in the mempool; a send of 24 of
+#    them is accepted and is in the mempool. Neither logs a transaction that
+#    cannot be broadcast.
 #
 
 import time
@@ -49,6 +59,10 @@ SHOR = Decimal("0.00000001")
 INPUTS = 60
 COIN_VALUE = 50
 REFUSAL = "66: bulk fee not met"
+HIGH_FEE = "256: absurdly-high-fee"
+WALLET_LANE = ["-blocklaneweight=100000"]
+WALLET_REFUSAL = "Transaction too large: it is heavier than the wallet builds in one transaction."
+UNBROADCAST = "Transaction cannot be broadcast immediately"
 
 
 class LaneBulkRateRelayTest(BitcoinTestFramework):
@@ -56,10 +70,11 @@ class LaneBulkRateRelayTest(BitcoinTestFramework):
     def __init__(self):
         super().__init__()
         self.setup_clean_chain = True
-        self.num_nodes = 2
+        self.num_nodes = 3
 
     def setup_network(self):
-        self.nodes = start_nodes(self.num_nodes, self.options.tmpdir, [[], OPEN_LANE])
+        # Node 2 starts for case 7 only.
+        self.nodes = start_nodes(2, self.options.tmpdir, [[], OPEN_LANE])
         connect_nodes_bi(self.nodes, 0, 1)
         self.is_network_split = False
         self.sync_all()
@@ -83,23 +98,31 @@ class LaneBulkRateRelayTest(BitcoinTestFramework):
         assert decoded["vsize"] == vsize
         return tx, decoded["txid"], vsize
 
-    def send(self, node, tx):
+    def send(self, node, tx, allowhighfees=True):
         """None when the node accepts tx, else the error message. The bulk
         rate's fee on a transaction heavier than the lane is over the default
-        -maxtxfee, so the high fee is allowed."""
+        -maxtxfee, so the high fee is allowed unless allowhighfees is False,
+        which makes the plain call with no second argument."""
         try:
-            node.sendrawtransaction(tx, True)
+            if allowhighfees:
+                node.sendrawtransaction(tx, True)
+            else:
+                node.sendrawtransaction(tx)
             return None
         except JSONRPCException as e:
             return e.error["message"]
 
-    def mempool_imports(self, n):
-        """How many mempool imports node n's debug.log records."""
+    def log_lines(self, n, text):
+        """How many lines of node n's debug.log hold text."""
         try:
             with open(log_filename(self.options.tmpdir, n, "debug.log"), encoding="utf-8") as f:
-                return sum(1 for line in f if "Imported mempool transactions from disk" in line)
+                return sum(1 for line in f if text in line)
         except FileNotFoundError:
             return 0
+
+    def mempool_imports(self, n):
+        """How many mempool imports node n's debug.log records."""
+        return self.log_lines(n, "Imported mempool transactions from disk")
 
     def run_test(self):
         failures = []
@@ -107,7 +130,7 @@ class LaneBulkRateRelayTest(BitcoinTestFramework):
         n0.generate(101)
         self.sync_all()
         sets = []
-        for _ in range(4):
+        for _ in range(5):
             addrs = [n0.getnewaddress() for _ in range(INPUTS)]
             n0.sendmany("", {a: COIN_VALUE for a in addrs})
             sets.append(addrs)
@@ -196,6 +219,48 @@ class LaneBulkRateRelayTest(BitcoinTestFramework):
                 failures.append("5. restarted at the default lane, the peer dropped the transaction at the bulk rate")
         else:
             failures.append("5. the open peer does not hold both transactions before the restart")
+
+        # 6. The plain call: the default -maxtxfee is the fee ceiling.
+        plain_under, _, _ = self.at_rate(n0, coins[4], 1)
+        error = self.send(n0, plain_under, allowhighfees=False)
+        if error != REFUSAL:
+            failures.append("6. plain call, under the bulk rate: %r" % error)
+        plain_at, plain_at_id, _ = self.at_rate(n0, coins[4], 0)
+        error = self.send(n0, plain_at, allowhighfees=False)
+        if error != HIGH_FEE:
+            failures.append("6. plain call, at the bulk rate: %r" % error)
+        error = self.send(n0, plain_at)
+        if error is not None:
+            failures.append("6. at the bulk rate with allowhighfees: refused with %r" % error)
+        elif plain_at_id not in n0.getrawmempool():
+            failures.append("6. at the bulk rate with allowhighfees: not in the mempool")
+
+        # 7. A wallet at the lowest lane it allows.
+        self.nodes.append(start_node(2, self.options.tmpdir, WALLET_LANE))
+        n2 = self.nodes[2]
+        connect_nodes_bi(self.nodes, 0, 2)
+        n0.sendmany("", {n2.getnewaddress(): 10 for _ in range(26)})
+        n0.generate(1)
+        sync_blocks([n0, n2])
+        payee = n0.getnewaddress()
+        try:
+            built = n2.sendtoaddress(payee, 255)
+            failures.append("7. 26 coins at lane 100,000: the wallet returned %s" % built)
+        except JSONRPCException as e:
+            if WALLET_REFUSAL not in e.error["message"]:
+                failures.append("7. 26 coins at lane 100,000: refused with %r" % e.error["message"])
+        if n2.getrawmempool() != []:
+            failures.append("7. 26 coins at lane 100,000: the mempool holds %s" % n2.getrawmempool())
+        sent = n2.sendtoaddress(payee, 235)
+        if sent not in n2.getrawmempool():
+            failures.append("7. 24 coins at lane 100,000: %s is not in the mempool" % sent)
+        else:
+            inputs = len(n2.decoderawtransaction(n2.gettransaction(sent)["hex"])["vin"])
+            weight = 4 * n2.getrawmempool(True)[sent]["size"]
+            if weight > 100000 or inputs < 24:
+                failures.append("7. 24 coins at lane 100,000: %d inputs, lane weight %d" % (inputs, weight))
+        if self.log_lines(2, UNBROADCAST):
+            failures.append("7. the wallet logged a transaction that cannot be broadcast")
 
         assert not failures, "\n".join(failures)
 
