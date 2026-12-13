@@ -17,6 +17,24 @@ import struct
 # no rule assigns (12 to 16) is anyone-can-spend by consensus (VerifyScript).
 ANYONE_CAN_SPEND = CScript([OP_12, b'\x00' * 32])
 
+# Witness version 11 (VerifyScript, src/script/interpreter.cpp:2521), which
+# regtest runs from height 0 (src/chainparams.cpp:1139-1141). The program is the
+# SHA-256 of the committed item, the sub-version byte 0xc0 followed by a script;
+# the witness is the committed item and the one-byte trailer 0x00. Every
+# OP_CHECKDILITHIUMKEYHASH in the script is counted as a witness sigop at a cost
+# of one, in every branch (CountWitnessSigOps, :1557-1566), and one in a branch
+# not taken does not run.
+OP_CHECKDILITHIUMKEYHASH = OP_NOP7
+
+def v11_untaken_checks(count):
+    return CScript([OP_0, OP_IF] + [OP_CHECKDILITHIUMKEYHASH] * count + [OP_ENDIF, OP_1])
+
+def v11_committed(script):
+    return b'\xc0' + bytes(script)
+
+def v11_output(script):
+    return CScript([OP_11, sha256(v11_committed(script))])
+
 # MAX_BLOCK_WEIGHT (src/consensus/consensus.h:15).
 MAX_BLOCK_WEIGHT = 4000000
 
@@ -372,7 +390,8 @@ class FullBlockTest(ComparisonTestFramework):
 
         # Test that a block with too many checksigs is rejected
         too_many_checksigs = CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS + 1))
-        block(16, spend=out[6], script=too_many_checksigs)
+        b16 = block(16, spend=out[6], script=too_many_checksigs)
+        assert_equal(get_legacy_sigopcount_block(b16), MAX_BLOCK_SIGOPS + 1)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
 
 
@@ -531,11 +550,13 @@ class FullBlockTest(ComparisonTestFramework):
         tip(33)
         lots_of_checksigs = CScript([OP_CHECKSIGVERIFY] * MAX_BLOCK_SIGOPS)
         b35 = block(35, spend=out[10], script=lots_of_checksigs)
+        assert_equal(get_legacy_sigopcount_block(b35), MAX_BLOCK_SIGOPS)
         yield accepted()
         save_spendable_output()
 
         too_many_checksigs = CScript([OP_CHECKSIGVERIFY] * (MAX_BLOCK_SIGOPS + 1))
-        block(36, spend=out[11], script=too_many_checksigs)
+        b36 = block(36, spend=out[11], script=too_many_checksigs)
+        assert_equal(get_legacy_sigopcount_block(b36), MAX_BLOCK_SIGOPS + 1)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
 
 
@@ -560,23 +581,60 @@ class FullBlockTest(ComparisonTestFramework):
         block(38, spend=txout_b37)
         yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
-        # b39 extends the chain. The inherited P2SH sigop cases (b39's P2SH outputs,
-        # b40 and b41 spending them) do not apply: VerifyScript refuses every
-        # P2SH spend (src/script/interpreter.cpp:2156).
+        # Witness sigops in the cumulative count of ConnectBlock
+        # (src/validation.cpp:4010-4013). CheckBlock counts legacy sigops alone,
+        # against the same limit, so only sigops it does not see reach this check.
+        # The inherited test used P2SH, which VerifyScript refuses
+        # (src/script/interpreter.cpp:2156); witness version 11 is used here.
         #
-        #   13 (4) -> b15 (5) -> b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11)
+        #   13 (4) -> b15 (5) -> b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11) -> b41 (12)
+        #                                                                                        \-> b40 (12)
         #
+        # b39 creates two version-11 outputs whose scripts hold four and five
+        # key-hash checks in a branch not taken.
         tip(35)
-        block(39, spend=out[11])
+        b39 = block(39)
+        four_checks = v11_untaken_checks(4)
+        five_checks = v11_untaken_checks(5)
+        tx = create_tx(out[11].tx, out[11].n, utxo_cost(v11_output(four_checks)), v11_output(four_checks))
+        tx.vout.append(CTxOut(utxo_cost(v11_output(five_checks)), v11_output(five_checks)))
+        tx.rehash()
+        b39 = update_block(39, [tx])
         yield accepted()
         save_spendable_output()
 
-        # Extend b39 to create a constant base again
+        # One transaction spends out[12] to 19,999 legacy sigops (a cost of
+        # 79,996) and one of b39's version-11 outputs. b40 spends the five-check
+        # output, a cost of 80,001, and is refused; b41 spends the four-check
+        # output, a cost of 80,000, MAX_BLOCK_SIGOPS_COST, and is accepted. Spending
+        # out[12] in the same transaction takes b41's transaction out of the
+        # mempool when b42 spends out[12] on the other branch.
+        def witness_sigop_block(number, n, script):
+            tip(39)
+            block(number)
+            tx = create_tx(out[12].tx, out[12].n, 0, CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS - 1)))
+            tx.vin.append(CTxIn(COutPoint(b39.vtx[1].sha256, n), b''))
+            tx.wit.vtxinwit.append(CTxInWitness())
+            tx.wit.vtxinwit[1].scriptWitness.stack = [v11_committed(script), b'\x00']
+            tx.rehash()
+            b = update_block(number, [tx])
+            assert_equal(get_legacy_sigopcount_block(b), MAX_BLOCK_SIGOPS - 1)
+            return b
+
+        witness_sigop_block(40, 1, five_checks)
+        yield rejected(RejectResult(16, b'bad-blk-sigops'))
+
+        witness_sigop_block(41, 0, four_checks)
+        yield accepted()
+
+        # Fork off b39 to create a constant base again
         #
         # b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11) -> b42 (12) -> b43 (13)
+        #                                                                  \-> b41 (12)
         #
+        tip(39)
         block(42, spend=out[12])
-        yield accepted()
+        yield rejected()
         save_spendable_output()
 
         block(43, spend=out[13])
@@ -1071,6 +1129,7 @@ class FullBlockTest(ComparisonTestFramework):
         a[MAX_BLOCK_SIGOPS+5] = 0xff
         tx = create_tx(out[22].tx, 0, 1, CScript(a))
         b74 = update_block(74, [tx])
+        assert_equal(get_legacy_sigopcount_block(b74), MAX_BLOCK_SIGOPS + 1)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
 
         tip(72)
@@ -1084,6 +1143,7 @@ class FullBlockTest(ComparisonTestFramework):
         a[MAX_BLOCK_SIGOPS+4] = 0xff
         tx = create_tx(out[22].tx, 0, 1, CScript(a))
         b75 = update_block(75, [tx])
+        assert_equal(get_legacy_sigopcount_block(b75), MAX_BLOCK_SIGOPS)
         yield accepted()
         save_spendable_output()
 
@@ -1095,6 +1155,7 @@ class FullBlockTest(ComparisonTestFramework):
         a[MAX_BLOCK_SIGOPS] = 0x4e # PUSHDATA4, but leave the following bytes as just checksigs
         tx = create_tx(out[23].tx, 0, 1, CScript(a))
         b76 = update_block(76, [tx])
+        assert_equal(get_legacy_sigopcount_block(b76), MAX_BLOCK_SIGOPS)
         yield accepted()
         save_spendable_output()
 
@@ -1105,16 +1166,14 @@ class FullBlockTest(ComparisonTestFramework):
         #
         #    b78 creates a tx, which is spent in b79. After b82, both should be in mempool
         #
-        #    The tx'es must be unsigned and pass the node's mempool policy.  It is unsigned for the
-        #    rather obscure reason that the Python signature code does not distinguish between
-        #    Low-S and High-S values (whereas the bitcoin code has custom code which does so);
-        #    as a result of which, the odds are 50% that the python code will use the right
-        #    value and the transaction will be accepted into the mempool. Until we modify the
-        #    test framework to support low-S signing, we are out of luck.
-        #
-        #    To get around this issue, we construct transactions which are not signed and which
-        #    spend to a version-12 witness program.  If the standard-ness rules change, this test
-        #    would need to be updated.
+        #    The tx'es must pass the node's mempool checks when the reorganisation returns them.
+        #    They spend version-12 outputs, which VerifyScript passes under any flags
+        #    (src/script/interpreter.cpp:2609), with a witness item that begins 0x00
+        #    (CTransaction::HasDilithiumSignatures). Regtest does not require standard
+        #    transactions (src/chainparams.cpp:1213), so the policy that refuses a version-12
+        #    output while no rule assigns that version (IsStandard, src/policy/policy.cpp:85)
+        #    does not apply. If regtest required standard transactions, this test would need
+        #    to be updated.
         #
         tip(76)
         block(77)
