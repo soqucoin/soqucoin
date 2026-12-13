@@ -4223,13 +4223,27 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     // confirmed would be spendable by anybody, and DEPLOYMENT_CHECKPATAGG is
     // ALWAYS_ACTIVE, so unfundability is the control and it must not depend on
     // a deployment. Ruled 2026-08-31; bead pat-v2-anyone-can-spend-ae6u.
+    //
+    // That rule reads the 34-byte form, the one form a spend can name. From
+    // the height of the witness version 6 deployments a v2 output is refused
+    // in every encoding: OP_2 and one push of 2 to 40 bytes, whatever opcode
+    // writes the push (CScript::IsWitnessV2OutputOfAnyEncoding). VerifyScript
+    // classifies an output by the 34-byte form alone, so another encoding of
+    // v2 connected below that height and no spend of it verifies. The wider
+    // rule keeps the creation side from depending on how the spend side reads
+    // a script. It takes its height from an existing deployment and adds no
+    // constant; the 34-byte rule reads no height, as before. A script that
+    // starts with OP_2 and is not of that form, a bare multisig among them,
+    // is not a v2 output. Bead 1soz.
     // =========================================================================
+    const bool fAnyV2Encoding = Consensus::DeploymentActiveAtHeight(pindex->nHeight, consensus, WITNESS_V6_DEPLOYMENTS[0]);
     for (unsigned int i = 0; i < block.vtx.size(); i++) {
         const CTransaction& tx = *(block.vtx[i]);
         for (const auto& txout : tx.vout) {
             const CScript& spk = txout.scriptPubKey;
             // The one shape every Soqucoin witness version uses: OP_N <32>.
-            if (spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) {
+            if ((spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) ||
+                (fAnyV2Encoding && spk.IsWitnessV2OutputOfAnyEncoding())) {
                 return state.DoS(100,
                     error("ConnectBlock(): witness v2 output in block %d — PAT is not an output type",
                           pindex->nHeight),

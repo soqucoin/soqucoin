@@ -348,6 +348,57 @@ BOOST_AUTO_TEST_CASE(a_v2_output_of_any_encoding_is_refused_from_the_v6_height)
             e.name << " must be refused at H + 1");
 }
 
+// The definition itself, over every version opcode, every push opcode and
+// every push length from 0 to 80: true for OP_2 with one push of 2 to 40
+// bytes and for nothing else. With a direct push it agrees with
+// IsWitnessProgram at version 2.
+BOOST_AUTO_TEST_CASE(the_definition_of_a_v2_output_of_any_encoding)
+{
+    std::vector<opcodetype> versions = { OP_0, OP_1NEGATE, OP_RETURN, OP_DUP };
+    for (int n = 1; n <= 16; n++)
+        versions.push_back(CScript::EncodeOP_N(n));
+    const V2Push pushes[] = { DIRECT, PUSHDATA1, PUSHDATA2, PUSHDATA4 };
+    int nTrue = 0;
+    for (opcodetype version : versions) {
+        for (V2Push how : pushes) {
+            for (size_t n = 0; n <= 80; n++) {
+                if (how == DIRECT && n > 75)
+                    continue; // 76 and above are the PUSHDATA opcodes
+                const CScript s = OnePush(version, n, how);
+                const bool expected = version == OP_2 && n >= 2 && n <= 40;
+                BOOST_CHECK_MESSAGE(s.IsWitnessV2OutputOfAnyEncoding() == expected,
+                    "version opcode " << (int)version << ", push kind " << (int)how << ", " << n << " bytes");
+                nTrue += expected;
+                if (how == DIRECT) {
+                    int v = -1;
+                    std::vector<unsigned char> program;
+                    const bool fProgramV2 = s.IsWitnessProgram(v, program) && v == 2;
+                    BOOST_CHECK_EQUAL(s.IsWitnessV2OutputOfAnyEncoding(), fProgramV2);
+                }
+                // One byte short: the push runs past the end of the script.
+                if (n > 0) {
+                    const CScript cut(s.begin(), s.end() - 1);
+                    BOOST_CHECK_MESSAGE(!cut.IsWitnessV2OutputOfAnyEncoding(),
+                        "a truncated push, version opcode " << (int)version << ", " << n << " bytes");
+                }
+                // One opcode after the push.
+                CScript more = s;
+                more << OP_1;
+                BOOST_CHECK_MESSAGE(!more.IsWitnessV2OutputOfAnyEncoding(),
+                    "a push and one more opcode, version opcode " << (int)version << ", " << n << " bytes");
+            }
+        }
+    }
+    BOOST_CHECK_EQUAL(nTrue, 4 * 39);
+
+    BOOST_CHECK(Spk(OP_2).IsWitnessV2OutputOfAnyEncoding());
+    for (const NamedScript& e : NonCanonicalV2Outputs())
+        BOOST_CHECK_MESSAGE(e.script.IsWitnessV2OutputOfAnyEncoding(), e.name);
+    for (const NamedScript& e : ScriptsThatAreNotV2Outputs())
+        BOOST_CHECK_MESSAGE(!e.script.IsWitnessV2OutputOfAnyEncoding(), e.name);
+    BOOST_CHECK(!CScript().IsWitnessV2OutputOfAnyEncoding());
+}
+
 // A script that starts with OP_2 and is not OP_2 with one push of 2 to 40
 // bytes is no witness version 2 output: a bare 2-of-n multisig, a push
 // outside the witness program lengths, a push followed by anything. The rule

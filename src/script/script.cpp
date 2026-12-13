@@ -236,6 +236,25 @@ bool CScript::IsWitnessProgram(int& version, std::vector<unsigned char>& program
     return false;
 }
 
+bool CScript::IsWitnessV2OutputOfAnyEncoding() const
+{
+    if (this->size() < 4 || (*this)[0] != OP_2) {
+        return false;
+    }
+    const_iterator pc = this->begin() + 1;
+    opcodetype opcode;
+    std::vector<unsigned char> program;
+    // False for a push that runs past the end of the script.
+    if (!GetOp(pc, opcode, program)) {
+        return false;
+    }
+    // A data push, and the last thing in the script.
+    if (opcode > OP_PUSHDATA4 || pc != this->end()) {
+        return false;
+    }
+    return program.size() >= 2 && program.size() <= 40;
+}
+
 bool CScript::IsPushOnly(const_iterator pc) const
 {
     while (pc < end())
