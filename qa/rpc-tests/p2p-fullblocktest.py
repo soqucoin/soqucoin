@@ -8,10 +8,36 @@ from test_framework.test_framework import ComparisonTestFramework
 from test_framework.util import *
 from test_framework.comptool import TestManager, TestInstance, RejectResult
 from test_framework.blocktools import *
+from test_framework.mininode import CTxInWitness
 import time
-from test_framework.key import CECKey
 from test_framework.script import *
 import struct
+
+# An output a test can spend without a signature: a witness program of a version
+# no rule assigns (12 to 16) is anyone-can-spend by consensus (VerifyScript).
+ANYONE_CAN_SPEND = CScript([OP_12, b'\x00' * 32])
+
+# MAX_BLOCK_WEIGHT (src/consensus/consensus.h:15).
+MAX_BLOCK_WEIGHT = 4000000
+
+# UTXO_COST_PER_BYTE (src/consensus/consensus.h:68): an output holds at least
+# this many satoshis per byte of its serialization (ConnectBlock,
+# bad-txns-output-below-utxo-cost). An unspendable script, one that begins
+# OP_RETURN or is longer than 10,000 bytes (CScript::IsUnspendable), is exempt.
+UTXO_COST_PER_BYTE = 6500
+
+def utxo_cost(script):
+    script = bytes(script)
+    if (len(script) > 0 and script[0] == OP_RETURN) or len(script) > MAX_SCRIPT_SIZE:
+        return 0
+    return UTXO_COST_PER_BYTE * len(CTxOut(0, script).serialize())
+
+def block_weight(block):
+    return 3 * len(block.serialize()) + len(block.serialize(with_witness=True))
+
+def is_witness_commitment(txout):
+    script = bytes(txout.scriptPubKey)
+    return len(script) >= 38 and script[0] == OP_RETURN and script[2:6] == WITNESS_COMMITMENT_HEADER
 
 class PreviousSpendableOutput(object):
     def __init__(self, tx = CTransaction(), n = -1):
@@ -57,9 +83,7 @@ class FullBlockTest(ComparisonTestFramework):
         super().__init__()
         self.num_nodes = 1
         self.block_heights = {}
-        self.coinbase_key = CECKey()
-        self.coinbase_key.set_secretbytes(b"horsebattery")
-        self.coinbase_pubkey = self.coinbase_key.get_pubkey()
+        self.spend_count = 0
         self.tip = None
         self.blocks = {}
 
@@ -77,28 +101,49 @@ class FullBlockTest(ComparisonTestFramework):
         [ tx.rehash() for tx in tx_list ]
         block.vtx.extend(tx_list)
 
-    # this is a little handier to use than the version in blocktools.py
-    def create_tx(self, spend_tx, n, value, script=CScript([OP_TRUE])):
-        tx = create_transaction(spend_tx, n, b"", value, script)
-        return tx
-
-    # sign a transaction, using the key we know about
-    # this signs input 0 in tx, which is assumed to be spending output n in spend_tx
-    def sign_tx(self, tx, spend_tx, n):
-        scriptPubKey = bytearray(spend_tx.vout[n].scriptPubKey)
-        if (scriptPubKey[0] == OP_TRUE):  # an anyone-can-spend
-            tx.vin[0].scriptSig = CScript()
-            return
-        (sighash, err) = SignatureHash(spend_tx.vout[n].scriptPubKey, tx, 0, SIGHASH_ALL)
-        tx.vin[0].scriptSig = CScript([self.coinbase_key.sign(sighash) + bytes(bytearray([SIGHASH_ALL]))])
-
-    def create_and_sign_transaction(self, spend_tx, n, value, script=CScript([OP_TRUE])):
-        tx = self.create_tx(spend_tx, n, value, script)
-        self.sign_tx(tx, spend_tx, n)
+    # Every input's last witness item, or with no witness the last push of its
+    # scriptSig, must begin 0x00 (CTransaction::HasDilithiumSignatures). A
+    # version-12 output takes either, since VerifyScript reads neither. A block
+    # whose transactions carry no witness weighs four times its base size, so the
+    # base-size cases spend without one (witness=False).
+    def unlock(self, tx, witness=True, item=b'\x00'):
+        if witness:
+            for txin in tx.vin:
+                txin.scriptSig = b''
+            tx.wit.vtxinwit = [CTxInWitness() for _ in tx.vin]
+            for txinwit in tx.wit.vtxinwit:
+                txinwit.scriptWitness.stack = [item]
+        else:
+            for txin in tx.vin:
+                txin.scriptSig = CScript([item])
+            tx.wit.vtxinwit = []
         tx.rehash()
+
+    # this is a little handier to use than the version in blocktools.py
+    def create_tx(self, spend_tx, n, value, script=ANYONE_CAN_SPEND, witness=True):
+        tx = create_transaction(spend_tx, n, b"", value, script)
+        self.unlock(tx, witness)
         return tx
 
-    def next_block(self, number, spend=None, additional_coinbase_value=0, script=CScript([OP_TRUE]), solve=True):
+    def create_coinbase(self, height):
+        coinbase = create_coinbase(height)
+        coinbase.vout[0].scriptPubKey = ANYONE_CAN_SPEND
+        coinbase.rehash()
+        return coinbase
+
+    # Set the merkle root, and the witness commitment when a transaction other
+    # than the coinbase carries a witness (BIP141; ContextualCheckBlock).
+    def commit(self, block):
+        coinbase = block.vtx[0]
+        coinbase.vout = [txout for txout in coinbase.vout if not is_witness_commitment(txout)]
+        coinbase.wit.vtxinwit = []
+        coinbase.rehash()
+        if any(not tx.wit.is_null() for tx in block.vtx[1:]):
+            add_witness_commitment(block)
+        else:
+            block.hashMerkleRoot = block.calc_merkle_root()
+
+    def next_block(self, number, spend=None, additional_coinbase_value=0, script=ANYONE_CAN_SPEND, solve=True, witness=True):
         if self.tip == None:
             base_block_hash = self.genesis_hash
             block_time = int(time.time())+1
@@ -107,19 +152,25 @@ class FullBlockTest(ComparisonTestFramework):
             block_time = self.tip.nTime + 1
         # First create the coinbase
         height = self.block_heights[base_block_hash] + 1
-        coinbase = create_coinbase(height, self.coinbase_pubkey)
+        coinbase = self.create_coinbase(height)
         coinbase.vout[0].nValue += additional_coinbase_value
         coinbase.rehash()
         if spend == None:
             block = create_block(base_block_hash, coinbase, block_time)
         else:
-            coinbase.vout[0].nValue += spend.tx.vout[spend.n].nValue - 1 # all but one satoshi to fees
+            value = utxo_cost(script)
+            coinbase.vout[0].nValue += spend.tx.vout[spend.n].nValue - value # all but the output's UTXO cost to fees
             coinbase.rehash()
             block = create_block(base_block_hash, coinbase, block_time)
-            tx = create_transaction(spend.tx, spend.n, b"", 1, script)  # spend 1 satoshi
-            self.sign_tx(tx, spend.tx, spend.n)
+            tx = self.create_tx(spend.tx, spend.n, value, script, witness)
+            # A sequence number of its own keeps the transaction distinct from one
+            # that spends the same output in another block; the witness is not in
+            # the txid. With nLockTime 0 and version 1 no rule reads it.
+            self.spend_count += 1
+            tx.vin[0].nSequence = self.spend_count
+            tx.rehash()
             self.add_transactions_to_block(block, [tx])
-            block.hashMerkleRoot = block.calc_merkle_root()
+            self.commit(block)
         if solve:
             block.solve()
         self.tip = block
@@ -161,7 +212,7 @@ class FullBlockTest(ComparisonTestFramework):
             block = self.blocks[block_number]
             self.add_transactions_to_block(block, new_transactions)
             old_sha256 = block.sha256
-            block.hashMerkleRoot = block.calc_merkle_root()
+            self.commit(block)
             block.solve()
             # Update the internal state just like in next_block
             self.tip = block
@@ -174,10 +225,13 @@ class FullBlockTest(ComparisonTestFramework):
         # shorthand for functions
         block = self.next_block
         create_tx = self.create_tx
-        create_and_sign_tx = self.create_and_sign_transaction
 
-        # these must be updated if consensus changes
+        # MAX_BLOCK_SIGOPS_COST / WITNESS_SCALE_FACTOR (src/consensus/consensus.h:19,
+        # src/validation.cpp:7425): legacy sigops are counted at a cost of four.
+        # The coinbase here pays a version-12 program and carries no sigop.
         MAX_BLOCK_SIGOPS = 20000
+        # the least an anyone-can-spend output can hold
+        FLOOR = utxo_cost(ANYONE_CAN_SPEND)
 
 
         # Create a new block
@@ -186,7 +240,8 @@ class FullBlockTest(ComparisonTestFramework):
         yield accepted()
 
 
-        # Now we need that block to mature so we can spend the coinbase.
+        # Now we need that block to mature so we can spend the coinbase: 60 blocks
+        # on regtest (nCoinbaseMaturity, src/chainparams.cpp:1162).
         test = TestInstance(sync_every_block=False)
         for i in range(59):
             block(5000 + i)
@@ -260,6 +315,14 @@ class FullBlockTest(ComparisonTestFramework):
         block(9, spend=out[4], additional_coinbase_value=1)
         yield rejected(RejectResult(16, b'bad-cb-amount'))
 
+        # Try to create a block with an output one satoshi below its UTXO cost
+        tip(6)
+        b9u = block("9u", spend=out[4])
+        b9u.vtx[1].vout[0].nValue -= 1
+        b9u.vtx[1].rehash()
+        update_block("9u", [])
+        yield rejected(RejectResult(16, b'bad-txns-output-below-utxo-cost'))
+
         # Create a fork that ends in a block with too much fee (the one that causes the reorg)
         #     genesis -> b1 (0) -> b2 (1) -> b5 (2) -> b6  (3)
         #                                          \-> b10 (3) -> b11 (4)
@@ -299,15 +362,16 @@ class FullBlockTest(ComparisonTestFramework):
         #                      \-> b3 (1) -> b4 (2)
 
         # Test that a block with a lot of checksigs is okay
-        lots_of_checksigs = CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS - 1))
+        lots_of_checksigs = CScript([OP_CHECKSIG] * MAX_BLOCK_SIGOPS)
         tip(13)
-        block(15, spend=out[5], script=lots_of_checksigs)
+        b15 = block(15, spend=out[5], script=lots_of_checksigs)
+        assert_equal(get_legacy_sigopcount_block(b15), MAX_BLOCK_SIGOPS)
         yield accepted()
         save_spendable_output()
 
 
         # Test that a block with too many checksigs is rejected
-        too_many_checksigs = CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS))
+        too_many_checksigs = CScript([OP_CHECKSIG] * (MAX_BLOCK_SIGOPS + 1))
         block(16, spend=out[6], script=too_many_checksigs)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
 
@@ -357,13 +421,16 @@ class FullBlockTest(ComparisonTestFramework):
         #                                          \-> b12 (3) -> b13 (4) -> b15 (5) -> b23 (6)
         #                                                                           \-> b24 (6) -> b25 (7)
         #                      \-> b3 (1) -> b4 (2)
+        # These blocks carry no witness: with one, a block of MAX_BLOCK_BASE_SIZE
+        # weighs more than MAX_BLOCK_WEIGHT (b89w below tests the weight limit).
         tip(15)
-        b23 = block(23, spend=out[6])
+        b23 = block(23, spend=out[6], witness=False)
         tx = CTransaction()
-        script_length = MAX_BLOCK_BASE_SIZE - len(b23.serialize()) - 69
+        script_length = MAX_BLOCK_BASE_SIZE - len(b23.serialize()) - 71
         script_output = CScript([b'\x00' * script_length])
         tx.vout.append(CTxOut(0, script_output))
         tx.vin.append(CTxIn(COutPoint(b23.vtx[1].sha256, 0)))
+        self.unlock(tx, witness=False)
         b23 = update_block(23, [tx])
         # Make sure the math above worked out to produce a max-sized block
         assert_equal(len(b23.serialize()), MAX_BLOCK_BASE_SIZE)
@@ -372,10 +439,12 @@ class FullBlockTest(ComparisonTestFramework):
 
         # Make the next block one byte bigger and check that it fails
         tip(15)
-        b24 = block(24, spend=out[6])
-        script_length = MAX_BLOCK_BASE_SIZE - len(b24.serialize()) - 69
+        b24 = block(24, spend=out[6], witness=False)
+        script_length = MAX_BLOCK_BASE_SIZE - len(b24.serialize()) - 71
         script_output = CScript([b'\x00' * (script_length+1)])
         tx.vout = [CTxOut(0, script_output)]
+        tx.vin = [CTxIn(COutPoint(b24.vtx[1].sha256, 0))]
+        self.unlock(tx, witness=False)
         b24 = update_block(24, [tx])
         assert_equal(len(b24.serialize()), MAX_BLOCK_BASE_SIZE+1)
         yield rejected(RejectResult(16, b'bad-blk-length'))
@@ -430,15 +499,15 @@ class FullBlockTest(ComparisonTestFramework):
         #                                         \-> b32 (9)
         #
 
-        # MULTISIG: each op code counts as 20 sigops.  To create the edge case, pack another 19 sigops at the end.
-        lots_of_multisigs = CScript([OP_CHECKMULTISIG] * ((MAX_BLOCK_SIGOPS-1) // 20) + [OP_CHECKSIG] * 19)
+        # MULTISIG: each op code counts as 20 sigops.  To create the edge case, pack another 20 sigops at the end.
+        lots_of_multisigs = CScript([OP_CHECKMULTISIG] * ((MAX_BLOCK_SIGOPS-1) // 20) + [OP_CHECKSIG] * 20)
         b31 = block(31, spend=out[8], script=lots_of_multisigs)
         assert_equal(get_legacy_sigopcount_block(b31), MAX_BLOCK_SIGOPS)
         yield accepted()
         save_spendable_output()
 
-        # this goes over the limit because the coinbase has one sigop
-        too_many_multisigs = CScript([OP_CHECKMULTISIG] * (MAX_BLOCK_SIGOPS // 20))
+        # one sigop over the limit
+        too_many_multisigs = CScript([OP_CHECKMULTISIG] * (MAX_BLOCK_SIGOPS // 20) + [OP_CHECKSIG])
         b32 = block(32, spend=out[9], script=too_many_multisigs)
         assert_equal(get_legacy_sigopcount_block(b32), MAX_BLOCK_SIGOPS + 1)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
@@ -446,24 +515,26 @@ class FullBlockTest(ComparisonTestFramework):
 
         # CHECKMULTISIGVERIFY
         tip(31)
-        lots_of_multisigs = CScript([OP_CHECKMULTISIGVERIFY] * ((MAX_BLOCK_SIGOPS-1) // 20) + [OP_CHECKSIG] * 19)
-        block(33, spend=out[9], script=lots_of_multisigs)
+        lots_of_multisigs = CScript([OP_CHECKMULTISIGVERIFY] * ((MAX_BLOCK_SIGOPS-1) // 20) + [OP_CHECKSIG] * 20)
+        b33 = block(33, spend=out[9], script=lots_of_multisigs)
+        assert_equal(get_legacy_sigopcount_block(b33), MAX_BLOCK_SIGOPS)
         yield accepted()
         save_spendable_output()
 
-        too_many_multisigs = CScript([OP_CHECKMULTISIGVERIFY] * (MAX_BLOCK_SIGOPS // 20))
-        block(34, spend=out[10], script=too_many_multisigs)
+        too_many_multisigs = CScript([OP_CHECKMULTISIGVERIFY] * (MAX_BLOCK_SIGOPS // 20) + [OP_CHECKSIG])
+        b34 = block(34, spend=out[10], script=too_many_multisigs)
+        assert_equal(get_legacy_sigopcount_block(b34), MAX_BLOCK_SIGOPS + 1)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
 
 
         # CHECKSIGVERIFY
         tip(33)
-        lots_of_checksigs = CScript([OP_CHECKSIGVERIFY] * (MAX_BLOCK_SIGOPS - 1))
+        lots_of_checksigs = CScript([OP_CHECKSIGVERIFY] * MAX_BLOCK_SIGOPS)
         b35 = block(35, spend=out[10], script=lots_of_checksigs)
         yield accepted()
         save_spendable_output()
 
-        too_many_checksigs = CScript([OP_CHECKSIGVERIFY] * (MAX_BLOCK_SIGOPS))
+        too_many_checksigs = CScript([OP_CHECKSIGVERIFY] * (MAX_BLOCK_SIGOPS + 1))
         block(36, spend=out[11], script=too_many_checksigs)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
 
@@ -480,7 +551,7 @@ class FullBlockTest(ComparisonTestFramework):
         tip(35)
         b37 = block(37, spend=out[11])
         txout_b37 = PreviousSpendableOutput(b37.vtx[1], 0)
-        tx = create_and_sign_tx(out[11].tx, out[11].n, 0)
+        tx = create_tx(out[11].tx, out[11].n, 0)
         b37 = update_block(37, [tx])
         yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
@@ -489,117 +560,23 @@ class FullBlockTest(ComparisonTestFramework):
         block(38, spend=txout_b37)
         yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
-        # Check P2SH SigOp counting
+        # b39 extends the chain. The inherited P2SH sigop cases (b39's P2SH outputs,
+        # b40 and b41 spending them) do not apply: VerifyScript refuses every
+        # P2SH spend (src/script/interpreter.cpp:2156).
         #
-        #
-        #   13 (4) -> b15 (5) -> b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11) -> b41 (12)
-        #                                                                                        \-> b40 (12)
-        #
-        # b39 - create some P2SH outputs that will require 6 sigops to spend:
-        #
-        #           redeem_script = COINBASE_PUBKEY, (OP_2DUP+OP_CHECKSIGVERIFY) * 5, OP_CHECKSIG
-        #           p2sh_script = OP_HASH160, ripemd160(sha256(script)), OP_EQUAL
+        #   13 (4) -> b15 (5) -> b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11)
         #
         tip(35)
-        b39 = block(39)
-        b39_outputs = 0
-        b39_sigops_per_output = 6
-
-        # Build the redeem script, hash it, use hash to create the p2sh script
-        redeem_script = CScript([self.coinbase_pubkey] + [OP_2DUP, OP_CHECKSIGVERIFY]*5 + [OP_CHECKSIG])
-        redeem_script_hash = hash160(redeem_script)
-        p2sh_script = CScript([OP_HASH160, redeem_script_hash, OP_EQUAL])
-
-        # Create a transaction that spends one satoshi to the p2sh_script, the rest to OP_TRUE
-        # This must be signed because it is spending a coinbase
-        spend = out[11]
-        tx = create_tx(spend.tx, spend.n, 1, p2sh_script)
-        tx.vout.append(CTxOut(spend.tx.vout[spend.n].nValue - 1, CScript([OP_TRUE])))
-        self.sign_tx(tx, spend.tx, spend.n)
-        tx.rehash()
-        b39 = update_block(39, [tx])
-        b39_outputs += 1
-
-        # Until block is full, add tx's with 1 satoshi to p2sh_script, the rest to OP_TRUE
-        tx_new = None
-        tx_last = tx
-        total_size=len(b39.serialize())
-        while(total_size < MAX_BLOCK_BASE_SIZE):
-            tx_new = create_tx(tx_last, 1, 1, p2sh_script)
-            tx_new.vout.append(CTxOut(tx_last.vout[1].nValue - 1, CScript([OP_TRUE])))
-            tx_new.rehash()
-            total_size += len(tx_new.serialize())
-            if total_size >= MAX_BLOCK_BASE_SIZE:
-                break
-            b39.vtx.append(tx_new) # add tx to block
-            tx_last = tx_new
-            b39_outputs += 1
-
-        b39 = update_block(39, [])
+        block(39, spend=out[11])
         yield accepted()
         save_spendable_output()
 
-
-        # Test sigops in P2SH redeem scripts
-        #
-        # b40 creates 3333 tx's spending the 6-sigop P2SH outputs from b39 for a total of 19998 sigops.
-        # The first tx has one sigop and then at the end we add 2 more to put us just over the max.
-        #
-        # b41 does the same, less one, so it has the maximum sigops permitted.
-        #
-        tip(39)
-        b40 = block(40, spend=out[12])
-        sigops = get_legacy_sigopcount_block(b40)
-        numTxes = (MAX_BLOCK_SIGOPS - sigops) // b39_sigops_per_output
-        assert_equal(numTxes <= b39_outputs, True)
-
-        lastOutpoint = COutPoint(b40.vtx[1].sha256, 0)
-        new_txs = []
-        for i in range(1, numTxes+1):
-            tx = CTransaction()
-            tx.vout.append(CTxOut(1, CScript([OP_TRUE])))
-            tx.vin.append(CTxIn(lastOutpoint, b''))
-            # second input is corresponding P2SH output from b39
-            tx.vin.append(CTxIn(COutPoint(b39.vtx[i].sha256, 0), b''))
-            # Note: must pass the redeem_script (not p2sh_script) to the signature hash function
-            (sighash, err) = SignatureHash(redeem_script, tx, 1, SIGHASH_ALL)
-            sig = self.coinbase_key.sign(sighash) + bytes(bytearray([SIGHASH_ALL]))
-            scriptSig = CScript([sig, redeem_script])
-
-            tx.vin[1].scriptSig = scriptSig
-            tx.rehash()
-            new_txs.append(tx)
-            lastOutpoint = COutPoint(tx.sha256, 0)
-
-        b40_sigops_to_fill = MAX_BLOCK_SIGOPS - (numTxes * b39_sigops_per_output + sigops) + 1
-        tx = CTransaction()
-        tx.vin.append(CTxIn(lastOutpoint, b''))
-        tx.vout.append(CTxOut(1, CScript([OP_CHECKSIG] * b40_sigops_to_fill)))
-        tx.rehash()
-        new_txs.append(tx)
-        update_block(40, new_txs)
-        yield rejected(RejectResult(16, b'bad-blk-sigops'))
-
-        # same as b40, but one less sigop
-        tip(39)
-        b41 = block(41, spend=None)
-        update_block(41, b40.vtx[1:-1])
-        b41_sigops_to_fill = b40_sigops_to_fill - 1
-        tx = CTransaction()
-        tx.vin.append(CTxIn(lastOutpoint, b''))
-        tx.vout.append(CTxOut(1, CScript([OP_CHECKSIG] * b41_sigops_to_fill)))
-        tx.rehash()
-        update_block(41, [tx])
-        yield accepted()
-
-        # Fork off of b39 to create a constant base again
+        # Extend b39 to create a constant base again
         #
         # b23 (6) -> b30 (7) -> b31 (8) -> b33 (9) -> b35 (10) -> b39 (11) -> b42 (12) -> b43 (13)
-        #                                                                  \-> b41 (12)
         #
-        tip(39)
         block(42, spend=out[12])
-        yield rejected()
+        yield accepted()
         save_spendable_output()
 
         block(43, spend=out[13])
@@ -615,7 +592,7 @@ class FullBlockTest(ComparisonTestFramework):
         # The next few blocks are going to be created "by hand" since they'll do funky things, such as having
         # the first transaction be non-coinbase, etc.  The purpose of b44 is to make sure this works.
         height = self.block_heights[self.tip.sha256] + 1
-        coinbase = create_coinbase(height, self.coinbase_pubkey)
+        coinbase = self.create_coinbase(height)
         b44 = CBlock()
         b44.nVersion = 0x620004
         b44.nTime = self.tip.nTime + 1
@@ -695,7 +672,7 @@ class FullBlockTest(ComparisonTestFramework):
         # A block with two coinbase txns
         tip(44)
         b51 = block(51)
-        cb2 = create_coinbase(51, self.coinbase_pubkey)
+        cb2 = self.create_coinbase(51)
         b51 = update_block(51, [cb2])
         yield rejected(RejectResult(16, b'bad-cb-multiple'))
 
@@ -761,8 +738,8 @@ class FullBlockTest(ComparisonTestFramework):
         # b57 - a good block with 2 txs, don't submit until end
         tip(55)
         b57 = block(57)
-        tx = create_and_sign_tx(out[16].tx, out[16].n, 1)
-        tx1 = create_tx(tx, 0, 1)
+        tx = create_tx(out[16].tx, out[16].n, FLOOR)
+        tx1 = create_tx(tx, 0, FLOOR)
         b57 = update_block(57, [tx, tx1])
 
         # b56 - copy b57, add a duplicate tx
@@ -777,11 +754,11 @@ class FullBlockTest(ComparisonTestFramework):
         # b57p2 - a good block with 6 tx'es, don't submit until end
         tip(55)
         b57p2 = block("57p2")
-        tx = create_and_sign_tx(out[16].tx, out[16].n, 1)
-        tx1 = create_tx(tx, 0, 1)
-        tx2 = create_tx(tx1, 0, 1)
-        tx3 = create_tx(tx2, 0, 1)
-        tx4 = create_tx(tx3, 0, 1)
+        tx = create_tx(out[16].tx, out[16].n, FLOOR)
+        tx1 = create_tx(tx, 0, FLOOR)
+        tx2 = create_tx(tx1, 0, FLOOR)
+        tx3 = create_tx(tx2, 0, FLOOR)
+        tx4 = create_tx(tx3, 0, FLOOR)
         b57p2 = update_block("57p2", [tx, tx1, tx2, tx3, tx4])
 
         # b56p2 - copy b57p2, duplicate two non-consecutive tx's
@@ -811,9 +788,9 @@ class FullBlockTest(ComparisonTestFramework):
         b58 = block(58, spend=out[17])
         tx = CTransaction()
         assert(len(out[17].tx.vout) < 42)
-        tx.vin.append(CTxIn(COutPoint(out[17].tx.sha256, 42), CScript([OP_TRUE]), 0xffffffff))
+        tx.vin.append(CTxIn(COutPoint(out[17].tx.sha256, 42), b"", 0xffffffff))
         tx.vout.append(CTxOut(0, b""))
-        tx.calc_sha256()
+        self.unlock(tx)
         b58 = update_block(58, [tx])
         yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
@@ -821,13 +798,14 @@ class FullBlockTest(ComparisonTestFramework):
         tip(57)
         print("About to construct block 59")
         b59 = block(59)
-        tx = create_and_sign_tx(out[17].tx, out[17].n, 5000001*COIN)
+        tx = create_tx(out[17].tx, out[17].n, 5000001*COIN)
         b59 = update_block(59, [tx])
         yield rejected(RejectResult(16, b'bad-txns-in-belowout'))
 
-        # reset to good chain
+        # reset to good chain; b60 and b61 carry no witness, so their coinbases
+        # carry no witness commitment and can be identical
         tip(57)
-        b60 = block(60, spend=out[17])
+        b60 = block(60, spend=out[17], witness=False)
         yield accepted()
         save_spendable_output()
 
@@ -841,7 +819,7 @@ class FullBlockTest(ComparisonTestFramework):
         # the second one should be rejected.
         #
         tip(60)
-        b61 = block(61, spend=out[18])
+        b61 = block(61, spend=out[18], witness=False)
         b61.vtx[0].vin[0].scriptSig = b60.vtx[0].vin[0].scriptSig  #equalize the coinbases
         b61.vtx[0].rehash()
         b61 = update_block(61, [])
@@ -860,9 +838,9 @@ class FullBlockTest(ComparisonTestFramework):
         tx.nLockTime = 0xffffffff  #this locktime is non-final
         assert(out[18].n < len(out[18].tx.vout))
         tx.vin.append(CTxIn(COutPoint(out[18].tx.sha256, out[18].n))) # don't set nSequence
-        tx.vout.append(CTxOut(0, CScript([OP_TRUE])))
+        tx.vout.append(CTxOut(0, ANYONE_CAN_SPEND))
         assert(tx.vin[0].nSequence < 0xffffffff)
-        tx.calc_sha256()
+        self.unlock(tx)
         b62 = update_block(62, [tx])
         yield rejected(RejectResult(16, b'bad-txns-nonfinal'))
 
@@ -896,7 +874,7 @@ class FullBlockTest(ComparisonTestFramework):
         #  b64 is a good block (same as b64 but w/ canonical varint)
         #
         tip(60)
-        regular_block = block("64a", spend=out[18])
+        regular_block = block("64a", spend=out[18], witness=False)
 
         # make it a "broken_block," with non-canonical serialization
         b64a = CBrokenBlock(regular_block)
@@ -906,10 +884,11 @@ class FullBlockTest(ComparisonTestFramework):
         tx = CTransaction()
 
         # use canonical serialization to calculate size
-        script_length = MAX_BLOCK_BASE_SIZE - len(b64a.normal_serialize()) - 69
+        script_length = MAX_BLOCK_BASE_SIZE - len(b64a.normal_serialize()) - 71
         script_output = CScript([b'\x00' * script_length])
         tx.vout.append(CTxOut(0, script_output))
         tx.vin.append(CTxIn(COutPoint(b64a.vtx[1].sha256, 0)))
+        self.unlock(tx, witness=False)
         b64a = update_block("64a", [tx])
         assert_equal(len(b64a.serialize()), MAX_BLOCK_BASE_SIZE + 8)
         yield TestInstance([[self.tip, None]])
@@ -933,8 +912,8 @@ class FullBlockTest(ComparisonTestFramework):
         #
         tip(64)
         b65 = block(65)
-        tx1 = create_and_sign_tx(out[19].tx, out[19].n, out[19].tx.vout[0].nValue)
-        tx2 = create_and_sign_tx(tx1, 0, 0)
+        tx1 = create_tx(out[19].tx, out[19].n, out[19].tx.vout[0].nValue)
+        tx2 = create_tx(tx1, 0, FLOOR)
         update_block(65, [tx1, tx2])
         yield accepted()
         save_spendable_output()
@@ -945,8 +924,8 @@ class FullBlockTest(ComparisonTestFramework):
         #                                                                                    \-> b66 (20)
         tip(65)
         b66 = block(66)
-        tx1 = create_and_sign_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue)
-        tx2 = create_and_sign_tx(tx1, 0, 1)
+        tx1 = create_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue)
+        tx2 = create_tx(tx1, 0, FLOOR)
         update_block(66, [tx2, tx1])
         yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
@@ -958,9 +937,9 @@ class FullBlockTest(ComparisonTestFramework):
         #
         tip(65)
         b67 = block(67)
-        tx1 = create_and_sign_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue)
-        tx2 = create_and_sign_tx(tx1, 0, 1)
-        tx3 = create_and_sign_tx(tx1, 0, 2)
+        tx1 = create_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue)
+        tx2 = create_tx(tx1, 0, FLOOR)
+        tx3 = create_tx(tx1, 0, FLOOR + 1)
         update_block(67, [tx1, tx2, tx3])
         yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
@@ -978,13 +957,13 @@ class FullBlockTest(ComparisonTestFramework):
         #
         tip(65)
         b68 = block(68, additional_coinbase_value=10)
-        tx = create_and_sign_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue-9)
+        tx = create_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue-9)
         update_block(68, [tx])
         yield rejected(RejectResult(16, b'bad-cb-amount'))
 
         tip(65)
         b69 = block(69, additional_coinbase_value=10)
-        tx = create_and_sign_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue-10)
+        tx = create_tx(out[20].tx, out[20].n, out[20].tx.vout[0].nValue-10)
         update_block(69, [tx])
         yield accepted()
         save_spendable_output()
@@ -1001,6 +980,7 @@ class FullBlockTest(ComparisonTestFramework):
         tx = CTransaction()
         tx.vin.append(CTxIn(COutPoint(bogus_tx.sha256, 0), b"", 0xffffffff))
         tx.vout.append(CTxOut(1, b""))
+        self.unlock(tx)
         update_block(70, [tx])
         yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
@@ -1015,8 +995,8 @@ class FullBlockTest(ComparisonTestFramework):
         #
         tip(69)
         b72 = block(72)
-        tx1 = create_and_sign_tx(out[21].tx, out[21].n, 2)
-        tx2 = create_and_sign_tx(tx1, 0, 1)
+        tx1 = create_tx(out[21].tx, out[21].n, FLOOR + 1)
+        tx2 = create_tx(tx1, 0, FLOOR)
         b72 = update_block(72, [tx1, tx2])  # now tip is 72
         b71 = copy.deepcopy(b72)
         b71.vtx.append(tx2)   # add duplicate tx2
@@ -1043,27 +1023,27 @@ class FullBlockTest(ComparisonTestFramework):
         # b73 - tx with excessive sigops that are placed after an excessively large script element.
         #       The purpose of the test is to make sure those sigops are counted.
         #
-        #       script is a bytearray of size 20,526
+        #       script is a bytearray of size 20,527
         #
-        #       bytearray[0-19,998]     : OP_CHECKSIG
-        #       bytearray[19,999]       : OP_PUSHDATA4
-        #       bytearray[20,000-20,003]: 521  (max_script_element_size+1, in little-endian format)
-        #       bytearray[20,004-20,525]: unread data (script_element)
+        #       bytearray[0-19,999]     : OP_CHECKSIG
+        #       bytearray[20,000]       : OP_PUSHDATA4
+        #       bytearray[20,001-20,004]: 521  (max_script_element_size+1, in little-endian format)
+        #       bytearray[20,005-20,525]: unread data (script_element)
         #       bytearray[20,526]       : OP_CHECKSIG (this puts us over the limit)
         #
         tip(72)
         b73 = block(73)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 1 + 5 + 1
+        size = MAX_BLOCK_SIGOPS + MAX_SCRIPT_ELEMENT_SIZE + 1 + 5 + 1
         a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS - 1] = int("4e",16) # OP_PUSHDATA4
+        a[MAX_BLOCK_SIGOPS] = int("4e",16) # OP_PUSHDATA4
 
         element_size = MAX_SCRIPT_ELEMENT_SIZE + 1
-        a[MAX_BLOCK_SIGOPS] = element_size % 256
-        a[MAX_BLOCK_SIGOPS+1] = element_size // 256
-        a[MAX_BLOCK_SIGOPS+2] = 0
+        a[MAX_BLOCK_SIGOPS+1] = element_size % 256
+        a[MAX_BLOCK_SIGOPS+2] = element_size // 256
         a[MAX_BLOCK_SIGOPS+3] = 0
+        a[MAX_BLOCK_SIGOPS+4] = 0
 
-        tx = create_and_sign_tx(out[22].tx, 0, 1, CScript(a))
+        tx = create_tx(out[22].tx, 0, 1, CScript(a))
         b73 = update_block(73, [tx])
         assert_equal(get_legacy_sigopcount_block(b73), MAX_BLOCK_SIGOPS+1)
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
@@ -1082,27 +1062,27 @@ class FullBlockTest(ComparisonTestFramework):
         #
         tip(72)
         b74 = block(74)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 42 # total = 20,561
+        size = MAX_BLOCK_SIGOPS + MAX_SCRIPT_ELEMENT_SIZE + 42 # total = 20,562
         a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS] = 0x4e
-        a[MAX_BLOCK_SIGOPS+1] = 0xfe
-        a[MAX_BLOCK_SIGOPS+2] = 0xff
+        a[MAX_BLOCK_SIGOPS+1] = 0x4e
+        a[MAX_BLOCK_SIGOPS+2] = 0xfe
         a[MAX_BLOCK_SIGOPS+3] = 0xff
         a[MAX_BLOCK_SIGOPS+4] = 0xff
-        tx = create_and_sign_tx(out[22].tx, 0, 1, CScript(a))
+        a[MAX_BLOCK_SIGOPS+5] = 0xff
+        tx = create_tx(out[22].tx, 0, 1, CScript(a))
         b74 = update_block(74, [tx])
         yield rejected(RejectResult(16, b'bad-blk-sigops'))
 
         tip(72)
         b75 = block(75)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 42
+        size = MAX_BLOCK_SIGOPS + MAX_SCRIPT_ELEMENT_SIZE + 42
         a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS-1] = 0x4e
-        a[MAX_BLOCK_SIGOPS] = 0xff
+        a[MAX_BLOCK_SIGOPS] = 0x4e
         a[MAX_BLOCK_SIGOPS+1] = 0xff
         a[MAX_BLOCK_SIGOPS+2] = 0xff
         a[MAX_BLOCK_SIGOPS+3] = 0xff
-        tx = create_and_sign_tx(out[22].tx, 0, 1, CScript(a))
+        a[MAX_BLOCK_SIGOPS+4] = 0xff
+        tx = create_tx(out[22].tx, 0, 1, CScript(a))
         b75 = update_block(75, [tx])
         yield accepted()
         save_spendable_output()
@@ -1110,10 +1090,10 @@ class FullBlockTest(ComparisonTestFramework):
         # Check that if we push an element filled with CHECKSIGs, they are not counted
         tip(75)
         b76 = block(76)
-        size = MAX_BLOCK_SIGOPS - 1 + MAX_SCRIPT_ELEMENT_SIZE + 1 + 5
+        size = MAX_BLOCK_SIGOPS + MAX_SCRIPT_ELEMENT_SIZE + 1 + 5
         a = bytearray([OP_CHECKSIG] * size)
-        a[MAX_BLOCK_SIGOPS-1] = 0x4e # PUSHDATA4, but leave the following bytes as just checksigs
-        tx = create_and_sign_tx(out[23].tx, 0, 1, CScript(a))
+        a[MAX_BLOCK_SIGOPS] = 0x4e # PUSHDATA4, but leave the following bytes as just checksigs
+        tx = create_tx(out[23].tx, 0, 1, CScript(a))
         b76 = update_block(76, [tx])
         yield accepted()
         save_spendable_output()
@@ -1133,12 +1113,12 @@ class FullBlockTest(ComparisonTestFramework):
         #    test framework to support low-S signing, we are out of luck.
         #
         #    To get around this issue, we construct transactions which are not signed and which
-        #    spend to OP_TRUE.  If the standard-ness rules change, this test would need to be
-        #    updated.  (Perhaps to spend to a P2SH OP_TRUE script)
+        #    spend to a version-12 witness program.  If the standard-ness rules change, this test
+        #    would need to be updated.
         #
         tip(76)
         block(77)
-        tx77 = create_and_sign_tx(out[24].tx, out[24].n, 10*COIN)
+        tx77 = create_tx(out[24].tx, out[24].n, 10*COIN)
         update_block(77, [tx77])
         yield accepted()
         save_spendable_output()
@@ -1176,20 +1156,13 @@ class FullBlockTest(ComparisonTestFramework):
         assert(tx79.hash in mempool)
 
 
-        # Test invalid opcodes in dead execution paths.
+        # b83 extends the chain. The inherited case of invalid opcodes in a dead
+        # branch of a bare output script does not apply: VerifyScript refuses a
+        # bare script before evaluating it (src/script/interpreter.cpp:2156).
         #
         #  -> b81 (26) -> b82 (27) -> b83 (28)
         #
-        b83 = block(83)
-        op_codes = [OP_IF, OP_INVALIDOPCODE, OP_ELSE, OP_TRUE, OP_ENDIF]
-        script = CScript(op_codes)
-        tx1 = create_and_sign_tx(out[28].tx, out[28].n, out[28].tx.vout[0].nValue, script)
-
-        tx2 = create_and_sign_tx(tx1, 0, 0, CScript([OP_TRUE]))
-        tx2.vin[0].scriptSig = CScript([OP_FALSE])
-        tx2.rehash()
-
-        update_block(83, [tx1, tx2])
+        block(83, spend=out[28])
         yield accepted()
         save_spendable_output()
 
@@ -1202,18 +1175,16 @@ class FullBlockTest(ComparisonTestFramework):
         #
         b84 = block(84)
         tx1 = create_tx(out[29].tx, out[29].n, 0, CScript([OP_RETURN]))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx1.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx1.calc_sha256()
-        self.sign_tx(tx1, out[29].tx, out[29].n)
+        tx1.vout.append(CTxOut(FLOOR, ANYONE_CAN_SPEND))
+        tx1.vout.append(CTxOut(FLOOR, ANYONE_CAN_SPEND))
+        tx1.vout.append(CTxOut(FLOOR, ANYONE_CAN_SPEND))
+        tx1.vout.append(CTxOut(FLOOR, ANYONE_CAN_SPEND))
         tx1.rehash()
         tx2 = create_tx(tx1, 1, 0, CScript([OP_RETURN]))
         tx2.vout.append(CTxOut(0, CScript([OP_RETURN])))
         tx3 = create_tx(tx1, 2, 0, CScript([OP_RETURN]))
-        tx3.vout.append(CTxOut(0, CScript([OP_TRUE])))
-        tx4 = create_tx(tx1, 3, 0, CScript([OP_TRUE]))
+        tx3.vout.append(CTxOut(FLOOR, ANYONE_CAN_SPEND))
+        tx4 = create_tx(tx1, 3, FLOOR, ANYONE_CAN_SPEND)
         tx4.vout.append(CTxOut(0, CScript([OP_RETURN])))
         tx5 = create_tx(tx1, 4, 0, CScript([OP_RETURN]))
 
@@ -1239,9 +1210,39 @@ class FullBlockTest(ComparisonTestFramework):
 
         # trying to spend the OP_RETURN output is rejected
         block("89a", spend=out[32])
-        tx = create_tx(tx1, 0, 0, CScript([OP_TRUE]))
+        tx = create_tx(tx1, 0, 0, ANYONE_CAN_SPEND)
         update_block("89a", [tx])
         yield rejected()
+
+        # The weight limit: three times the size without witness plus the size
+        # with it, at most MAX_BLOCK_WEIGHT (ContextualCheckBlock, bad-blk-weight).
+        # b89w weighs exactly the limit; b89x weighs one unit more.
+        #
+        #  -> b88 (31) -> b89w (32)
+        #             \-> b89x (32)
+        #
+        def weight_block(number, extra_weight):
+            b = block(number, spend=out[32])
+            tx = CTransaction()
+            tx.vin.append(CTxIn(COutPoint(b.vtx[1].sha256, 0)))
+            tx.vout.append(CTxOut(0, CScript([b'\x00' * 900000])))
+            self.unlock(tx)
+            b = update_block(number, [tx])
+            # A byte of output script weighs four units and a byte of witness one.
+            short = MAX_BLOCK_WEIGHT + extra_weight - block_weight(b)
+            tx.vout[0] = CTxOut(0, CScript([b'\x00' * (900000 + short // 4)]))
+            self.unlock(tx, item=b'\x00' * (1 + short % 4))
+            b = update_block(number, [])
+            assert_equal(block_weight(b), MAX_BLOCK_WEIGHT + extra_weight)
+            return b
+
+        tip(88)
+        weight_block("89x", 1)
+        yield rejected(RejectResult(16, b'bad-blk-weight'))
+
+        tip(88)
+        weight_block("89w", 0)
+        yield accepted()
 
 
         #  Test re-org of a week's worth of blocks (1088 blocks)
@@ -1255,12 +1256,13 @@ class FullBlockTest(ComparisonTestFramework):
             test1 = TestInstance(sync_every_block=False)
             spend=out[32]
             for i in range(89, LARGE_REORG_SIZE + 89):
-                b = block(i, spend)
+                b = block(i, spend, witness=False)
                 tx = CTransaction()
-                script_length = MAX_BLOCK_BASE_SIZE - len(b.serialize()) - 69
+                script_length = MAX_BLOCK_BASE_SIZE - len(b.serialize()) - 71
                 script_output = CScript([b'\x00' * script_length])
                 tx.vout.append(CTxOut(0, script_output))
                 tx.vin.append(CTxIn(COutPoint(b.vtx[1].sha256, 0)))
+                self.unlock(tx, witness=False)
                 b = update_block(i, [tx])
                 assert_equal(len(b.serialize()), MAX_BLOCK_BASE_SIZE)
                 test1.blocks_and_transactions.append([self.tip, True])

@@ -26,6 +26,13 @@ generator that returns TestInstance objects.  See below for definition.
 
 global mininode_lock
 
+# A pushed block is read as it is serialized, so a block whose transactions
+# carry a witness is pushed with it.
+def block_message(block):
+    if any(not tx.wit.is_null() for tx in block.vtx):
+        return msg_witness_block(block)
+    return msg_block(block)
+
 class RejectResult(object):
     '''
     Outcome that expects rejection of a transaction or block.
@@ -347,7 +354,7 @@ class TestManager(object):
                                 # There was a previous request for this block hash
                                 # Most likely, we delivered a header for this block
                                 # but never had the block to respond to the getdata
-                                c.send_message(msg_block(block))
+                                c.send_message(block_message(block))
                             else:
                                 c.cb.block_request_map[block.sha256] = False
                     # Either send inv's to each node and sync, or add
@@ -359,7 +366,7 @@ class TestManager(object):
                             [ c.cb.send_inv(block) for c in self.connections ]
                             self.sync_blocks(block.sha256, 1)
                         else:
-                            [ c.send_message(msg_block(block)) for c in self.connections ]
+                            [ c.send_message(block_message(block)) for c in self.connections ]
                             [ c.cb.send_ping(self.ping_counter) for c in self.connections ]
                             self.wait_for_pings(self.ping_counter)
                             self.ping_counter += 1
