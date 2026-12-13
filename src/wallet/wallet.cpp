@@ -3835,6 +3835,14 @@ bool CWallet::ParameterInteraction()
         LogPrintf("%s: parameter interaction: -zapwallettxes=<mode> -> setting -rescan=1\n", __func__);
     }
 
+    // The mempool refuses a transaction heavier than the lane that pays less
+    // than the bulk rate; on a lane under the wallet's bound the wallet would
+    // build sends its own node does not relay. The lane's text was checked
+    // in AppInitParameterInteraction before this runs.
+    if (GetBlockLaneWeight() < MAX_WALLET_TX_LANE_WEIGHT)
+        return InitError(strprintf(_("Invalid weight for -blocklaneweight=<n>: '%s' (must be at least %u, or run with -disablewallet)"),
+            GetArg("-blocklaneweight", ""), MAX_WALLET_TX_LANE_WEIGHT));
+
     if (GetBoolArg("-sysperms", false))
         return InitError("-sysperms is not allowed in combination with enabled wallet functionality");
     if (GetArg("-prune", 0) && GetBoolArg("-rescan", false))
