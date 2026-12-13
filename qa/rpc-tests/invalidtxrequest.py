@@ -6,7 +6,21 @@
 from test_framework.test_framework import ComparisonTestFramework
 from test_framework.comptool import TestManager, TestInstance, RejectResult
 from test_framework.blocktools import *
+from test_framework.mininode import CTxInWitness
+from test_framework.script import CScript, OP_11, OP_12, OP_NOTIF, sha256
 import time
+
+# Witness version 11 (VerifyScript, src/script/interpreter.cpp), which regtest
+# runs from height 0: the program is the SHA-256 of the committed item, the
+# sub-version byte 0xc0 followed by the script; the witness is the committed
+# item and the one-byte trailer 0x00. Here the script is a lone OP_NOTIF, which
+# fails, so a spend of the output is refused by script verification.
+FAILING_SCRIPT = CScript([OP_NOTIF])
+FAILING_COMMITTED = b'\xc0' + bytes(FAILING_SCRIPT)
+FAILING_OUTPUT = CScript([OP_11, sha256(FAILING_COMMITTED)])
+
+# A witness program of a version no rule assigns (12 to 16) is anyone-can-spend.
+ANYONE_CAN_SPEND = CScript([OP_12, b'\x00' * 32])
 
 
 '''
@@ -36,10 +50,13 @@ class InvalidTxRequestTest(ComparisonTestFramework):
         self.block_time = int(time.time())+1
 
         '''
-        Create a new block with an anyone-can-spend coinbase
+        Create a new block whose coinbase pays the failing version-11 output
         '''
         height = 1
-        block = create_block(self.tip, create_coinbase(height), self.block_time)
+        coinbase = create_coinbase(height)
+        coinbase.vout[0].scriptPubKey = FAILING_OUTPUT
+        coinbase.rehash()
+        block = create_block(self.tip, coinbase, self.block_time)
         self.block_time += 1
         block.solve()
         # Save the coinbase for later
@@ -61,9 +78,11 @@ class InvalidTxRequestTest(ComparisonTestFramework):
             height += 1
         yield test
 
-        # b'\x64' is OP_NOTIF
-        # Transaction will be rejected with code 16 (REJECT_INVALID)
-        tx1 = create_transaction(self.block1.vtx[0], 0, b'\x64', 50 * COIN - 12000)
+        # The spend's script fails: rejected with code 16 (REJECT_INVALID)
+        tx1 = create_transaction(self.block1.vtx[0], 0, b'', self.block1.vtx[0].vout[0].nValue - COIN, ANYONE_CAN_SPEND)
+        tx1.wit.vtxinwit = [CTxInWitness()]
+        tx1.wit.vtxinwit[0].scriptWitness.stack = [FAILING_COMMITTED, b'\x00']
+        tx1.rehash()
         yield TestInstance([[tx1, RejectResult(16, b'mandatory-script-verify-flag-failed')]])
 
         # TODO: test further transactions...

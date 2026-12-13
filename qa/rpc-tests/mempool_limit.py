@@ -13,7 +13,10 @@ class MempoolLimitTest(BitcoinTestFramework):
 
     def setup_network(self):
         self.nodes = []
-        self.nodes.append(start_node(0, self.options.tmpdir, ["-maxmempool=5", "-spendzeroconfchange=0", "-debug"]))
+        # The transactions that fill the mempool are heavier than the standard
+        # lane and pay less than the bulk rate, which the mempool refuses at
+        # the default lane. The lane is opened as wide as the block.
+        self.nodes.append(start_node(0, self.options.tmpdir, ["-maxmempool=5", "-spendzeroconfchange=0", "-debug", "-blocklaneweight=3000000"]))
         self.is_network_split = False
         self.sync_all()
         self.relayfee = self.nodes[0].getnetworkinfo()['relayfee']

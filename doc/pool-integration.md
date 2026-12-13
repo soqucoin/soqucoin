@@ -138,6 +138,17 @@ miner's balance is settled, as the exchange guide's withdrawal engine
 without saving its key: a demonstration; mining to a printed address would leave
 the reward unspendable, since the key is gone when the program exits.
 
+From 2.7.0 the node refuses a transaction heavier than the standard lane that
+pays less than the bulk rate. `sendrawtransaction` answers `bulk fee not met`.
+The lane is 200,000 weight by default (`-blocklaneweight`,
+`DEFAULT_BLOCK_LANE_WEIGHT` in `src/policy/policy.h`). The bulk rate is 10 SOQ
+per kB by default (`-blockbulktxfee`, `DEFAULT_BLOCK_BULK_TX_FEE` in the same
+file). Split a large payout or a
+consolidation into transactions under the lane. Or pay the bulk rate. That fee
+is more than 500 SOQ. The default `-maxtxfee` is 100 SOQ
+(`DEFAULT_TRANSACTION_MAXFEE` in `src/validation.h`). Pass `allowhighfees` to `sendrawtransaction` to pay
+it.
+
 ```bash
 soqucoin-cli validateaddress <addr>      # Validate miner address (isdilithium)
 ```
