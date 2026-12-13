@@ -1210,9 +1210,11 @@ class FullBlockTest(ComparisonTestFramework):
 
         # trying to spend the OP_RETURN output is rejected
         block("89a", spend=out[32])
-        tx = create_tx(tx1, 0, 0, ANYONE_CAN_SPEND)
+        # The spend pays to OP_RETURN, which owes no UTXO cost, so the refusal is
+        # for the input alone
+        tx = create_tx(tx1, 0, 0, CScript([OP_RETURN]))
         update_block("89a", [tx])
-        yield rejected()
+        yield rejected(RejectResult(16, b'bad-txns-inputs-missingorspent'))
 
         # The weight limit: three times the size without witness plus the size
         # with it, at most MAX_BLOCK_WEIGHT (ContextualCheckBlock, bad-blk-weight).
