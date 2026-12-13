@@ -225,7 +225,7 @@ testScriptsExt = [
     'getblocktemplate_longpoll.py',
     'p2p-timeouts.py',
     # vv Tests less than 60s vv
-    # 'bip9-softforks.py',  # no BIP9 signalling here: deployments activate by height (src/miner.cpp:181-189)
+    # 'bip9-softforks.py',  # drives CSV by BIP9 signalling: always active on the live networks, never active on regtest (src/chainparams.cpp:274-276, :1034-1036; bead 9wz1e)
     'p2p-feefilter.py',
     'rpcbind_test.py',
     # vv Tests less than 30s vv
