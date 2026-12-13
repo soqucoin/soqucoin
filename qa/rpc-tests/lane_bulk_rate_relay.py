@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Soqucoin developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#
+# A transaction heavier than the standard lane that pays under the bulk rate.
+#
+# A default template takes a transaction that pays less than -blockbulktxfee
+# only while the lane (-blocklaneweight, counted as four times the virtual
+# size) has room for the whole of it, so it never takes one heavier than the
+# lane. The mempool refuses such a transaction at acceptance, with the
+# node's own two settings, so its sender is told at broadcast:
+#
+# 1. sendrawtransaction refuses one that pays one shor under the bulk rate
+#    with "66: bulk fee not met".
+# 2. The same inputs at the bulk rate are accepted, relayed and taken by a
+#    default template.
+# 3. A fee delta (prioritisetransaction) that brings the refused transaction
+#    to the bulk rate lets it in.
+# 4. A peer that opened its lane (-blocklaneweight=3000000) accepts one under
+#    the bulk rate and relays it. The default node refuses it with a reject
+#    message, keeps the peer and gives it no score.
+# 5. The peer restarted at the default lane reloads its mempool and drops the
+#    transaction under the bulk rate; the one at the bulk rate stays.
+#
+
+import time
+from decimal import Decimal
+
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import (
+    JSONRPCException,
+    connect_nodes_bi,
+    start_node,
+    start_nodes,
+    stop_node,
+    sync_blocks,
+    sync_mempools,
+)
+
+LANE = 200000
+OPEN_LANE = ["-blocklaneweight=3000000"]
+# The bulk rate, 10 per kB of virtual size, is one shor (1e-8) a virtual byte
+# times 10^6, so its fee for a size is the size times 0.01.
+BULK_PER_VBYTE = Decimal("0.01")
+SHOR = Decimal("0.00000001")
+INPUTS = 60
+COIN_VALUE = 50
+REFUSAL = "66: bulk fee not met"
+
+
+class LaneBulkRateRelayTest(BitcoinTestFramework):
+
+    def __init__(self):
+        super().__init__()
+        self.setup_clean_chain = True
+        self.num_nodes = 2
+
+    def setup_network(self):
+        self.nodes = start_nodes(self.num_nodes, self.options.tmpdir, [[], OPEN_LANE])
+        connect_nodes_bi(self.nodes, 0, 1)
+        self.is_network_split = False
+        self.sync_all()
+
+    def heavy(self, node, coins, fee):
+        """Signs a spend of coins into one output that pays fee."""
+        total = sum(c["amount"] for c in coins)
+        raw = node.createrawtransaction([{"txid": c["txid"], "vout": c["vout"]} for c in coins],
+                                        {node.getnewaddress(): total - fee})
+        signed = node.signrawtransaction(raw)
+        assert signed["complete"]
+        return signed["hex"]
+
+    def at_rate(self, node, coins, below):
+        """A spend of coins heavier than the lane that pays the bulk rate for
+        its virtual size less `below` shors. Returns (hex, txid, vsize)."""
+        vsize = node.decoderawtransaction(self.heavy(node, coins, Decimal(1)))["vsize"]
+        assert 4 * vsize > LANE, "the case's transaction is not heavier than the lane: %d" % vsize
+        tx = self.heavy(node, coins, vsize * BULK_PER_VBYTE - below * SHOR)
+        decoded = node.decoderawtransaction(tx)
+        assert decoded["vsize"] == vsize
+        return tx, decoded["txid"], vsize
+
+    def send(self, node, tx):
+        """None when the node accepts tx, else the error message. The bulk
+        rate's fee on a transaction heavier than the lane is over the default
+        -maxtxfee, so the high fee is allowed."""
+        try:
+            node.sendrawtransaction(tx, True)
+            return None
+        except JSONRPCException as e:
+            return e.error["message"]
+
+    def run_test(self):
+        failures = []
+        n0, n1 = self.nodes
+        n0.generate(101)
+        self.sync_all()
+        sets = []
+        for _ in range(4):
+            addrs = [n0.getnewaddress() for _ in range(INPUTS)]
+            n0.sendmany("", {a: COIN_VALUE for a in addrs})
+            sets.append(addrs)
+        n0.generate(1)
+        self.sync_all()
+        unspent = n0.listunspent()
+        coins = [[u for u in unspent if u["address"] in set(addrs) and u["amount"] == COIN_VALUE] for addrs in sets]
+        for c in coins:
+            assert len(c) == INPUTS
+
+        # 1. One shor under the bulk rate, at broadcast.
+        under, under_id, vsize = self.at_rate(n0, coins[0], 1)
+        error = self.send(n0, under)
+        if error is None:
+            failures.append("1. under the bulk rate at %d vbytes: accepted" % vsize)
+        elif error != REFUSAL:
+            failures.append("1. under the bulk rate: refused with %r" % error)
+
+        # 2. The bulk rate.
+        at, at_id, _ = self.at_rate(n0, coins[1], 0)
+        error = self.send(n0, at)
+        if error is not None:
+            failures.append("2. at the bulk rate: refused with %r" % error)
+        else:
+            sync_mempools(self.nodes)
+
+        # 3. A fee delta of one shor brings case 1 to the bulk rate.
+        if under_id not in n0.getrawmempool():
+            n0.prioritisetransaction(under_id, 0, 1)
+            error = self.send(n0, under)
+            if error is not None:
+                failures.append("3. under the bulk rate with a delta of one shor: refused with %r" % error)
+        # A default template takes both: the block mined from it holds them.
+        mined = n0.getblock(n0.generate(1)[0])["tx"]
+        if at_id not in mined:
+            failures.append("2. at the bulk rate: left out of a default template")
+        if under_id not in mined:
+            failures.append("3. with the delta: left out of a default template")
+        sync_blocks(self.nodes)
+
+        # 4. A peer with an open lane relays one under the bulk rate.
+        relayed, relayed_id, _ = self.at_rate(n0, coins[2], 1)
+        peers_before = len(n0.getpeerinfo())
+        rejects_before = sum(p["bytesrecv_per_msg"].get("reject", 0) for p in n1.getpeerinfo())
+        error = self.send(n1, relayed)
+        if error is not None:
+            failures.append("4. the open peer refused it: %r" % error)
+        else:
+            deadline = time.time() + 30
+            while (time.time() < deadline and relayed_id not in n0.getrawmempool() and
+                   sum(p["bytesrecv_per_msg"].get("reject", 0) for p in n1.getpeerinfo()) == rejects_before):
+                time.sleep(0.25)
+            if relayed_id in n0.getrawmempool():
+                failures.append("4. relayed under the bulk rate: the default node accepted it")
+            elif sum(p["bytesrecv_per_msg"].get("reject", 0) for p in n1.getpeerinfo()) == rejects_before:
+                failures.append("4. relayed under the bulk rate: no reject message came back")
+            peers = n0.getpeerinfo()
+            if len(peers) != peers_before:
+                failures.append("4. the default node has %d connections after the refusal, %d before"
+                                % (len(peers), peers_before))
+            scores = [p["banscore"] for p in peers if p["banscore"] != 0]
+            if scores:
+                failures.append("4. the default node scored the peer: %s" % scores)
+
+        # 5. The peer restarted at the default lane.
+        kept, kept_id, _ = self.at_rate(n0, coins[3], 0)
+        error = self.send(n1, kept)
+        if error is not None:
+            failures.append("5. the open peer refused one at the bulk rate: %r" % error)
+        if relayed_id in n1.getrawmempool() and kept_id in n1.getrawmempool():
+            stop_node(n1, 1)
+            self.nodes[1] = start_node(1, self.options.tmpdir)
+            n1 = self.nodes[1]
+            held = n1.getrawmempool()
+            if relayed_id in held:
+                failures.append("5. restarted at the default lane, the peer kept the transaction under the bulk rate")
+            if kept_id not in held:
+                failures.append("5. restarted at the default lane, the peer dropped the transaction at the bulk rate")
+        else:
+            failures.append("5. the open peer does not hold both transactions before the restart")
+
+        assert not failures, "\n".join(failures)
+
+
+if __name__ == '__main__':
+    LaneBulkRateRelayTest().main()
