@@ -12,7 +12,11 @@
 # -noblockbulktxfee included), on a -blockbulktxfee below the floor
 # (-blockmintxfee, or its default when unset), on a -blockmintxfee above the
 # default bulk rate with -blockbulktxfee unset, and on a -blockbulktxfee or
-# -blockmintxfee above 10,000 per kB. It starts on a lane of 0, a lane as
+# -blockmintxfee above 10,000 per kB. With its wallet enabled it refuses a
+# lane under 100,000, the heaviest transaction the wallet builds, with an
+# error that names -disablewallet, and a -bytespersigop above 20 the same
+# way. It starts on a lane of 0 without the wallet, a lane of 100,000 with
+# it, -bytespersigop at 20 with it and at 21 without it, a lane as
 # wide as the block or wider, a bulk rate at or above the floor, an empty
 # -blockmintxfee, a lowered floor with the bulk rate unset, a floor at the
 # default bulk rate with the bulk rate unset, and either rate at 10,000 per
@@ -29,6 +33,10 @@ from test_framework.util import *
 # texts its error must hold. A floor above the default bulk rate names both
 # options and the default, 10 per kB.
 FLOOR_ABOVE_DEFAULT_BULK = ("-blockmintxfee", "-blockbulktxfee", "10.00")
+# A lane under the wallet's bound with the wallet enabled names the bound and
+# -disablewallet.
+UNDER_WALLET_BOUND = ("-blocklaneweight", "100000", "-disablewallet")
+OVER_DEFAULT_SIGOP_BYTES = ("-bytespersigop", "20", "-disablewallet")
 
 REFUSED = [
     (["-blocklaneweight="], "-blocklaneweight"),
@@ -47,10 +55,17 @@ REFUSED = [
     (["-blockmintxfee=10000.00000001"], "-blockmintxfee"),
     (["-blockmintxfee=10000"], FLOOR_ABOVE_DEFAULT_BULK),
     (["-blockmintxfee=10.00000001"], FLOOR_ABOVE_DEFAULT_BULK),
+    (["-blocklaneweight=0"], UNDER_WALLET_BOUND),
+    (["-blocklaneweight=99999"], UNDER_WALLET_BOUND),
+    (["-bytespersigop=21"], OVER_DEFAULT_SIGOP_BYTES),
+    (["-bytespersigop=4200"], OVER_DEFAULT_SIGOP_BYTES),
 ]
 
 ACCEPTED = [
-    ["-blocklaneweight=0"],
+    ["-blocklaneweight=0", "-disablewallet"],
+    ["-blocklaneweight=100000"],
+    ["-bytespersigop=20"],
+    ["-bytespersigop=21", "-disablewallet"],
     ["-blocklaneweight=3000000"],
     ["-blocklaneweight=99999999999999999999"],
     ["-blockbulktxfee=0.01"],

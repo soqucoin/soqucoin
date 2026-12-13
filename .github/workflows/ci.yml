@@ -159,7 +159,7 @@ jobs:
             invalidblockrequest.py p2p-acceptblock.py getblockstats.py p2p-fullblocktest.py \
             getblocktemplate_proposals.py feelimit.py sendheaders.py \
             unscored-refusal-budget.py privacy-rpc-deployment-gate.py \
-            block_lane_options.py v6-height-relay-score.py
+            block_lane_options.py v6-height-relay-score.py lane_bulk_rate_relay.py
 
   # ============================================
   # Linux ARM64 (cross-compile)

@@ -19,6 +19,11 @@
 //   it, they answer one step above the lowest rate taken while the block
 //   still had room, and never less than the bulk rate.
 //
+//   The mempool's rule. The mempool refuses a transaction heavier than the
+//   lane that pays less than the bulk rate, which no template takes alone,
+//   with the same two settings and the modified fee. A parent so refused is
+//   refused though its child would pay the bulk rate for the two.
+//
 // Neither lane is a rule on blocks. The cases read the template
 // CreateNewBlock returns, which TestBlockValidity has checked. Each case
 // states, from what it built, the transactions the template must hold; none
@@ -223,15 +228,42 @@ struct LaneSetup : public DilithiumChainSetup {
         return MakeTx(ins, {2 * FAN_VALUE - rate.GetFee(nSize)});
     }
 
-    //! Sends the transaction to the mempool, which must accept it and hold it
-    //! at the virtual size the cases compute.
-    void Send(const CMutableTransaction& tx)
+    //! Offers the transaction to the mempool under the settings the case
+    //! set. True when the mempool accepts it.
+    bool Offer(const CMutableTransaction& tx, CValidationState& state, bool* pfMissingInputs = nullptr)
     {
         LOCK(cs_main);
-        CValidationState state;
         bool fMissingInputs = false;
-        BOOST_REQUIRE_MESSAGE(AcceptToMemoryPool(mempool, state, MakeTransactionRef(tx), false, &fMissingInputs, nullptr, true, 0),
-            "the mempool refused a transaction of the case: " << state.GetRejectReason());
+        const bool fAccepted = AcceptToMemoryPool(mempool, state, MakeTransactionRef(tx), false, &fMissingInputs, nullptr, true, 0);
+        if (pfMissingInputs)
+            *pfMissingInputs = fMissingInputs;
+        return fAccepted;
+    }
+    bool Offer(const CMutableTransaction& tx)
+    {
+        CValidationState state;
+        return Offer(tx, state);
+    }
+
+    static void SetLane(uint64_t nWeight) { ForceSetArg("-blocklaneweight", strprintf("%u", nWeight)); }
+
+    //! Sends the transaction to the mempool, which must accept it and hold it
+    //! at the virtual size the cases compute. The cases are about block
+    //! assembly, so the lane is opened for the acceptance alone: the mempool
+    //! refuses a transaction heavier than the lane under the bulk rate, and
+    //! still holds one whose fee delta was lowered after it was accepted.
+    void Send(const CMutableTransaction& tx)
+    {
+        const bool fLaneSet = IsArgSet("-blocklaneweight");
+        const std::string strLane = GetArg("-blocklaneweight", "");
+        SetLane(MAX_BLOCK_WEIGHT);
+        CValidationState state;
+        const bool fAccepted = Offer(tx, state);
+        if (fLaneSet)
+            ForceSetArg("-blocklaneweight", strLane);
+        else
+            UnsetArg("-blocklaneweight");
+        BOOST_REQUIRE_MESSAGE(fAccepted, "the mempool refused a transaction of the case: " << state.GetRejectReason());
         LOCK(mempool.cs);
         CTxMemPool::txiter it = mempool.mapTx.find(tx.GetHash());
         BOOST_REQUIRE(it != mempool.mapTx.end());
@@ -1498,6 +1530,86 @@ BOOST_AUTO_TEST_CASE(a_block_full_by_bytes_answers_one_step_above_its_lowest_rat
     BOOST_REQUIRE(::GetSerializeSize(claim, SER_NETWORK, PROTOCOL_VERSION) <= LANE_ESTIMATE_WEIGHT);
     Send(claim);
     BOOST_CHECK(Build().Holds(claim));
+}
+
+// The rule at its edges, with the lane set about one spend of the fan: the
+// lane one weight unit under the spend, at it and over it; the fee one shor
+// under the bulk rate, at it and over it; a fee delta of one shor; a lane as
+// wide as the block; the bulk rate lowered to the floor. The refusal is a fee
+// refusal with no score.
+BOOST_AUTO_TEST_CASE(the_mempool_refuses_a_transaction_heavier_than_the_lane_under_the_bulk_rate)
+{
+    const CMutableTransaction under = SpendFan(0, bulkRate, 0, -1);
+    const CMutableTransaction at = SpendFan(0, bulkRate);
+    const CMutableTransaction over = SpendFan(0, bulkRate, 0, 1);
+    const uint64_t nWeight = LaneWeight(at);
+    BOOST_REQUIRE_EQUAL(LaneWeight(under), nWeight);
+    BOOST_REQUIRE_EQUAL(LaneWeight(over), nWeight);
+    BOOST_REQUIRE_EQUAL(FAN_VALUE - at.vout[0].nValue, bulkRate.GetFee(VSize(at)));
+
+    SetLane(nWeight - 1);
+    CValidationState state;
+    BOOST_CHECK(!Offer(under, state));
+    int nDoS = -1;
+    BOOST_CHECK(state.IsInvalid(nDoS));
+    BOOST_CHECK_EQUAL(nDoS, 0);
+    BOOST_CHECK_EQUAL(state.GetRejectCode(), REJECT_INSUFFICIENTFEE);
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bulk fee not met");
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+    BOOST_CHECK(Offer(at));
+    Remove(at);
+    BOOST_CHECK(Offer(over));
+    Remove(over);
+
+    SetLane(nWeight);
+    BOOST_CHECK(Offer(under));
+    Remove(under);
+    SetLane(nWeight + 1);
+    BOOST_CHECK(Offer(under));
+    Remove(under);
+
+    // The delta is set before the transaction arrives, as prioritisetransaction allows.
+    SetLane(nWeight - 1);
+    Prioritise(under, 1);
+    BOOST_CHECK(Offer(under));
+    Remove(under);
+    ClearDeltas();
+
+    const CMutableTransaction low = SpendFan(0, floorRate);
+    BOOST_CHECK(!Offer(low));
+    SetLane(MAX_BLOCK_WEIGHT);
+    BOOST_CHECK(Offer(low));
+    Remove(low);
+    SetLane(nWeight - 1);
+    ForceSetArg("-blockbulktxfee", FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE));
+    BOOST_CHECK(Offer(low));
+    BOOST_CHECK_EQUAL(mempool.size(), 1u);
+}
+
+// A parent heavier than the lane at a low rate is refused, and its child,
+// which pays the bulk rate for the two, finds no parent: the template's path
+// for that package (a_package_pays_the_bulk_rate_for_the_whole_of_it) is not
+// reached through this mempool.
+BOOST_AUTO_TEST_CASE(a_parent_heavier_than_the_lane_is_refused_though_its_child_would_pay_for_both)
+{
+    const CFeeRate low(2 * DEFAULT_BLOCK_MIN_TX_FEE);
+    const CMutableTransaction parent = SpendFan(0, low);
+    const CAmount parentFee = FAN_VALUE - parent.vout[0].nValue;
+    const COutPoint parentOut(parent.GetHash(), 0);
+    SetLane(LaneWeight(parent) / 2);
+    const CMutableTransaction alone = Spend(parentOut, parent.vout[0].nValue, bulkRate);
+    const uint64_t nBoth = VSize(parent) + VSize(alone);
+    const CMutableTransaction child = SpendWithFee(parentOut, parent.vout[0].nValue, bulkRate.GetFee(nBoth) - parentFee);
+    BOOST_REQUIRE_EQUAL(VSize(child), VSize(alone));
+
+    CValidationState state;
+    BOOST_CHECK(!Offer(parent, state));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bulk fee not met");
+    bool fMissingInputs = false;
+    CValidationState childState;
+    BOOST_CHECK(!Offer(child, childState, &fMissingInputs));
+    BOOST_CHECK(fMissingInputs);
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

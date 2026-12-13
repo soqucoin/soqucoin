@@ -86,23 +86,6 @@ static CFeeRate BlockMinFeeRateFromArgs()
     return CFeeRate(DEFAULT_BLOCK_MIN_TX_FEE);
 }
 
-//! -blockbulktxfee, the rate outside the standard lane. It is read apart from
-//! -blockmintxfee, so a node that lowers its floor keeps the default bulk rate.
-static CFeeRate BlockBulkFeeRateFromArgs()
-{
-    if (IsArgSet("-blockbulktxfee")) {
-        CAmount n = 0;
-        if (ParseMoney(GetArg("-blockbulktxfee", ""), n))
-            return CFeeRate(n);
-    }
-    return CFeeRate(DEFAULT_BLOCK_BULK_TX_FEE);
-}
-
-static uint64_t BlockLaneWeightFromArgs()
-{
-    return (uint64_t)std::max<int64_t>(0, GetArg("-blocklaneweight", DEFAULT_BLOCK_LANE_WEIGHT));
-}
-
 BlockAssembler::BlockAssembler(const CChainParams& _chainparams)
     : chainparams(_chainparams)
 {
@@ -125,8 +108,8 @@ BlockAssembler::BlockAssembler(const CChainParams& _chainparams)
         }
     }
     blockMinFeeRate = BlockMinFeeRateFromArgs();
-    blockBulkFeeRate = BlockBulkFeeRateFromArgs();
-    nBlockLaneWeight = BlockLaneWeightFromArgs();
+    blockBulkFeeRate = GetBlockBulkFeeRate();
+    nBlockLaneWeight = GetBlockLaneWeight();
 
     // Limit weight to between 4K and MAX_BLOCK_WEIGHT-4K for sanity:
     nBlockMaxWeight = std::max((unsigned int)4000, std::min((unsigned int)(MAX_BLOCK_WEIGHT - 4000), nBlockMaxWeight));

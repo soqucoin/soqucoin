@@ -11,6 +11,7 @@
 #include "validation.h"
 #include "tinyformat.h"
 #include "util.h"
+#include "utilmoneystr.h"
 #include "utilstrencodings.h"
 
 #include <boost/foreach.hpp>
@@ -392,4 +393,19 @@ int64_t GetVirtualTransactionSize(int64_t nWeight, int64_t nSigOpCost)
 int64_t GetVirtualTransactionSize(const CTransaction& tx, int64_t nSigOpCost)
 {
     return GetVirtualTransactionSize(GetTransactionWeight(tx), nSigOpCost);
+}
+
+CFeeRate GetBlockBulkFeeRate()
+{
+    if (IsArgSet("-blockbulktxfee")) {
+        CAmount n = 0;
+        if (ParseMoney(GetArg("-blockbulktxfee", ""), n))
+            return CFeeRate(n);
+    }
+    return CFeeRate(DEFAULT_BLOCK_BULK_TX_FEE);
+}
+
+uint64_t GetBlockLaneWeight()
+{
+    return (uint64_t)std::max<int64_t>(0, GetArg("-blocklaneweight", DEFAULT_BLOCK_LANE_WEIGHT));
 }
