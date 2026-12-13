@@ -3842,6 +3842,13 @@ bool CWallet::ParameterInteraction()
     if (GetBlockLaneWeight() < MAX_WALLET_TX_LANE_WEIGHT)
         return InitError(strprintf(_("Invalid weight for -blocklaneweight=<n>: '%s' (must be at least %u, or run with -disablewallet)"),
             GetArg("-blocklaneweight", ""), MAX_WALLET_TX_LANE_WEIGHT));
+    // The wallet's bound counts the size without sigops. At the default
+    // -bytespersigop no transaction the wallet builds has a sigop-adjusted
+    // size over its size; a higher value could put one over the lane. It is
+    // read in AppInitParameterInteraction before this runs.
+    if (nBytesPerSigOp > DEFAULT_BYTES_PER_SIGOP)
+        return InitError(strprintf(_("Invalid value for -bytespersigop=<n>: '%s' (must be at most %u, or run with -disablewallet)"),
+            GetArg("-bytespersigop", ""), DEFAULT_BYTES_PER_SIGOP));
 
     if (GetBoolArg("-sysperms", false))
         return InitError("-sysperms is not allowed in combination with enabled wallet functionality");

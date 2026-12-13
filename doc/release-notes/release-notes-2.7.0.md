@@ -198,7 +198,8 @@ is required, as on mainnet and stagenet.
   lane. At the default `-maxtxfee` of 100 SOQ, `sendrawtransaction` needs
   `allowhighfees` to pay that rate. A node with its wallet enabled refuses a
   `-blocklaneweight` under 100,000 at start. The wallet builds no heavier
-  transaction. Run with `-disablewallet` for a narrower lane.
+  transaction. Run with `-disablewallet` for a narrower lane. The same node
+  refuses a `-bytespersigop` above its default of 20.
 
 Witness version 11 has rules on testnet, regtest and stagenet. On mainnet it
 stays dormant. Relay there refuses its outputs and their spends.
