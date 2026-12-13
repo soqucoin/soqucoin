@@ -32,6 +32,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     JSONRPCException,
     connect_nodes_bi,
+    log_filename,
     start_node,
     start_nodes,
     stop_node,
@@ -91,6 +92,14 @@ class LaneBulkRateRelayTest(BitcoinTestFramework):
             return None
         except JSONRPCException as e:
             return e.error["message"]
+
+    def mempool_imports(self, n):
+        """How many mempool imports node n's debug.log records."""
+        try:
+            with open(log_filename(self.options.tmpdir, n, "debug.log"), encoding="utf-8") as f:
+                return sum(1 for line in f if "Imported mempool transactions from disk" in line)
+        except FileNotFoundError:
+            return 0
 
     def run_test(self):
         failures = []
@@ -170,10 +179,18 @@ class LaneBulkRateRelayTest(BitcoinTestFramework):
             failures.append("5. the open peer refused one at the bulk rate: %r" % error)
         if relayed_id in n1.getrawmempool() and kept_id in n1.getrawmempool():
             stop_node(n1, 1)
+            imports_before = self.mempool_imports(1)
             self.nodes[1] = start_node(1, self.options.tmpdir)
             n1 = self.nodes[1]
+            # The mempool is reloaded on the import thread, which RPC does not
+            # wait for. Read it only after this start logs its import.
+            deadline = time.time() + 60
+            while time.time() < deadline and self.mempool_imports(1) == imports_before:
+                time.sleep(0.25)
             held = n1.getrawmempool()
-            if relayed_id in held:
+            if self.mempool_imports(1) == imports_before:
+                failures.append("5. the restarted peer logged no mempool import within 60 seconds")
+            elif relayed_id in held:
                 failures.append("5. restarted at the default lane, the peer kept the transaction under the bulk rate")
             if kept_id not in held:
                 failures.append("5. restarted at the default lane, the peer dropped the transaction at the bulk rate")
