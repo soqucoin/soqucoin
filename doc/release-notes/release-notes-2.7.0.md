@@ -256,6 +256,11 @@ Version rolling is not supported on this chain.
 - The decoded script of a version 6 output shows its address.
 - A refusal for an oversized push now reads `Push value size limit exceeded`.
   It read `unknown error` before.
+- `getprivacystatus` and `getdecoyoutputs` refuse with error code -1 while
+  the LATTICEBP deployment is not active. It is not scheduled on any network.
+  Before this release each call read the whole chain first.
+- `getprivacystatus` reads the deployment by height, as block validation
+  does. When it answers, `latticebp_active` is true.
 
 ### Fixes
 

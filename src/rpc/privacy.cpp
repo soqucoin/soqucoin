@@ -6,8 +6,9 @@
 // Returns random confidential (shielded) UTXOs from the chain for use as
 // ring signature decoys in SoquShield unshield transactions.
 //
-// This RPC is read-only, safe for public exposure via CF Worker allowlist.
-// No wallet access required — reads directly from the UTXO set (pcoinsTip).
+// Both read every block of the active chain under cs_main, so each answers
+// only while the LATTICEBP deployment is active at the tip and refuses before
+// its first block read otherwise. No wallet access required.
 
 #include "rpc/server.h"
 #include "validation.h"
@@ -27,6 +28,18 @@
 // Lattice-BP++ C API (for createshieldtx / createunshieldtx RPCs)
 #include "crypto/latticebp/capi.h"
 
+// Whether DEPLOYMENT_SOQUOBSCURA is active at the tip, read by height as
+// ConnectBlock reads it. The deployment is NOT_SCHEDULED on every network.
+static bool SoquObscuraActiveAtTip()
+{
+    AssertLockHeld(cs_main);
+    const int nHeight = chainActive.Height();
+    if (nHeight < 0)
+        return false;
+    return Consensus::DeploymentActiveAtHeight(nHeight, Params().GetConsensus(nHeight),
+                                               Consensus::DEPLOYMENT_SOQUOBSCURA);
+}
+
 // ===================================================================
 //  getdecoyoutputs — Fetch random confidential outputs for ring sigs
 // ===================================================================
@@ -38,6 +51,7 @@ static UniValue getdecoyoutputs(const JSONRPCRequest& request)
             "getdecoyoutputs count ( asset_type )\n"
             "\nReturns random confidential (shielded) outputs from the UTXO set\n"
             "for use as ring signature decoys in privacy transactions.\n"
+            "Refuses while the LATTICEBP deployment is not active at the tip.\n"
             "\nArguments:\n"
             "1. count        (numeric, required) Number of decoy outputs to return (1-50)\n"
             "2. asset_type   (numeric, optional, default=0) Asset type filter:\n"
@@ -92,6 +106,10 @@ static UniValue getdecoyoutputs(const JSONRPCRequest& request)
     // spends occur within 50 blocks of the output's creation.
 
     LOCK(cs_main);
+
+    if (!SoquObscuraActiveAtTip())
+        throw JSONRPCError(RPC_MISC_ERROR,
+            "LATTICEBP deployment is not active — decoy selection is not available");
 
     int tipHeight = chainActive.Height();
     if (tipHeight < 1)
@@ -276,9 +294,10 @@ static UniValue getprivacystatus(const JSONRPCRequest& request)
         throw std::runtime_error(
             "getprivacystatus\n"
             "\nReturns the current status of the privacy layer.\n"
+            "Refuses while the LATTICEBP deployment is not active at the tip.\n"
             "\nResult:\n"
             "{\n"
-            "  \"latticebp_active\": true|false,  (bool) Whether Lattice-BP++ is active (BIP9)\n"
+            "  \"latticebp_active\": true,        (bool) Lattice-BP++ is active (the RPC refuses otherwise)\n"
             "  \"latticefold_active\": true|false, (bool) Whether LatticeFold accumulation is active\n"
             "  \"confidential_utxo_count\": n,     (numeric) Number of unspent confidential outputs\n"
             "  \"soq_pool_size\": n,               (numeric) Number of SOQ confidential UTXOs\n"
@@ -290,6 +309,10 @@ static UniValue getprivacystatus(const JSONRPCRequest& request)
         );
 
     LOCK(cs_main);
+
+    if (!SoquObscuraActiveAtTip())
+        throw JSONRPCError(RPC_MISC_ERROR,
+            "LATTICEBP deployment is not active — the confidential output pool is not available");
 
     int tipHeight = chainActive.Height();
     const Consensus::Params& consensusParams = Params().GetConsensus(tipHeight);
@@ -327,13 +350,6 @@ static UniValue getprivacystatus(const JSONRPCRequest& request)
 
     UniValue result(UniValue::VOBJ);
 
-    // BIP9 status: Check if Lattice-BP++ deployment is active
-    // On stagenet: ALWAYS_ACTIVE. On mainnet: NEVER_ACTIVE (pre-audit).
-    ThresholdState latticebpState = VersionBitsTipState(
-        consensusParams,
-        Consensus::DEPLOYMENT_SOQUOBSCURA);
-    bool latticebpActive = (latticebpState == THRESHOLD_ACTIVE);
-
     // LatticeFold+ (separate from Lattice-BP++). Withdrawn from launch consensus:
     // inactive on mainnet, still ALWAYS_ACTIVE on the test networks.
     ThresholdState latticefoldState = VersionBitsTipState(
@@ -341,7 +357,8 @@ static UniValue getprivacystatus(const JSONRPCRequest& request)
         Consensus::DEPLOYMENT_LATTICEFOLD);
     bool latticefoldActive = (latticefoldState == THRESHOLD_ACTIVE);
 
-    result.pushKV("latticebp_active", latticebpActive);
+    // Active by the gate above.
+    result.pushKV("latticebp_active", true);
     result.pushKV("latticefold_active", latticefoldActive);
     result.pushKV("confidential_utxo_count", soqCount + usdsoqCount);
     result.pushKV("soq_pool_size", soqCount);

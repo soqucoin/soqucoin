@@ -81,9 +81,9 @@ class TestNode(NodeConnCB):
         [conn.send_message(r) for r in self.tx_store.get_transactions(message.inv)]
 
         for i in message.inv:
-            if i.type == 1:
+            if (i.type & ~MSG_WITNESS_FLAG) == 1:
                 self.tx_request_map[i.hash] = True
-            elif i.type == 2:
+            elif (i.type & ~MSG_WITNESS_FLAG) == 2:
                 self.block_request_map[i.hash] = True
 
     def on_inv(self, conn, message):
@@ -178,7 +178,10 @@ class TestManager(object):
             # Create a p2p connection to each node
             test_node = TestNode(self.block_store, self.tx_store)
             self.test_nodes.append(test_node)
-            self.connections.append(NodeConn('127.0.0.1', p2p_port(i), nodes[i], test_node))
+            # SegWit is always active on regtest, and a node fetches blocks only
+            # from a peer that advertises NODE_WITNESS.
+            self.connections.append(NodeConn('127.0.0.1', p2p_port(i), nodes[i], test_node,
+                                             services=NODE_NETWORK | NODE_WITNESS))
             # Make sure the TestNode (callback class) has a reference to its
             # associated NodeConn
             test_node.add_connection(self.connections[-1])
