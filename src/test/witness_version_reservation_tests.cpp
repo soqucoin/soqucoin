@@ -25,7 +25,12 @@
 // (doc/specifications/WITNESS_VERSION_FORK_CLASS.md, section 5).
 //
 // What this file pins, in order:
-//   1. only v2 is reserved; every other version is creatable while dormant;
+//   1. only v2 is reserved; every other version is creatable while dormant.
+//      The 34-byte form of a v2 output is refused at every height. From the
+//      height of the witness version 6 deployments a v2 output is refused in
+//      every encoding: OP_2 and one push of 2 to 40 bytes, whatever the push
+//      opcode. A script that starts with OP_2 and is not of that form (a bare
+//      multisig among them) is not a v2 output and connects;
 //   2. the STEAL: a dormant-version output is swept with a garbage witness and
 //      the sweep CONNECTS. Expected. It is the price of soft-forkability, and
 //      it is why (3) and (4) are the only defences;
@@ -78,6 +83,93 @@ struct ScopedRegtestWithdrawal {
         SelectParams(CBaseChainParams::REGTEST);
     }
 };
+
+//! How a script writes the length of its one push.
+enum V2Push { DIRECT, PUSHDATA1, PUSHDATA2, PUSHDATA4 };
+
+//! `version` followed by one push of `n` bytes written the given way, as raw
+//! bytes: CScript's operator<< always picks the shortest push opcode.
+CScript OnePush(opcodetype version, size_t n, V2Push how = DIRECT)
+{
+    std::vector<unsigned char> b;
+    b.push_back((unsigned char)version);
+    switch (how) {
+    case DIRECT:    b.push_back((unsigned char)n); break;
+    case PUSHDATA1: b.push_back(OP_PUSHDATA1); b.push_back((unsigned char)n); break;
+    case PUSHDATA2: b.push_back(OP_PUSHDATA2); b.push_back((unsigned char)(n & 0xff)); b.push_back((unsigned char)(n >> 8)); break;
+    case PUSHDATA4: b.push_back(OP_PUSHDATA4); b.push_back((unsigned char)(n & 0xff)); b.push_back((unsigned char)(n >> 8)); b.push_back(0); b.push_back(0); break;
+    }
+    b.insert(b.end(), n, 0x42);
+    return CScript(b.begin(), b.end());
+}
+
+//! OP_2 <key> ... OP_n OP_CHECKMULTISIG with 33-byte keys.
+CScript BareMultisig2of(int n)
+{
+    CScript s;
+    s << OP_2;
+    for (int i = 0; i < n; i++) {
+        std::vector<unsigned char> key(33, (unsigned char)(0x10 + i));
+        key[0] = 0x02;
+        s << key;
+    }
+    s << CScript::EncodeOP_N(n) << OP_CHECKMULTISIG;
+    return s;
+}
+
+//! Sets the three witness version 6 deployments to one height for a scope.
+struct ScopedWitnessV6Height {
+    ScopedRegtestActivation a, b, c;
+    explicit ScopedWitnessV6Height(int nHeight)
+        : a(WITNESS_V6_DEPLOYMENTS[0], nHeight), b(WITNESS_V6_DEPLOYMENTS[1], nHeight), c(WITNESS_V6_DEPLOYMENTS[2], nHeight) {}
+};
+
+struct NamedScript { const char* name; CScript script; };
+
+//! Every encoding of a witness version 2 output but the 34-byte one.
+std::vector<NamedScript> NonCanonicalV2Outputs()
+{
+    return {
+        { "OP_2 <20>, 22 bytes",                 OnePush(OP_2, 20) },
+        { "OP_2 <40>, 42 bytes",                 OnePush(OP_2, 40) },
+        { "OP_2 OP_PUSHDATA1 <32>, 35 bytes",    OnePush(OP_2, 32, PUSHDATA1) },
+        { "OP_2 <2>, 4 bytes",                   OnePush(OP_2, 2) },
+        { "OP_2 <31>, 33 bytes",                 OnePush(OP_2, 31) },
+        { "OP_2 <33>, 35 bytes",                 OnePush(OP_2, 33) },
+        { "OP_2 OP_PUSHDATA1 <2>",               OnePush(OP_2, 2, PUSHDATA1) },
+        { "OP_2 OP_PUSHDATA1 <40>",              OnePush(OP_2, 40, PUSHDATA1) },
+        { "OP_2 OP_PUSHDATA2 <32>",              OnePush(OP_2, 32, PUSHDATA2) },
+        { "OP_2 OP_PUSHDATA4 <32>",              OnePush(OP_2, 32, PUSHDATA4) },
+    };
+}
+
+//! Scripts that start with OP_2, or that are another version's odd encoding,
+//! and are not a witness version 2 output.
+std::vector<NamedScript> ScriptsThatAreNotV2Outputs()
+{
+    CScript pushThenMore = OnePush(OP_2, 32);
+    pushThenMore << OP_1;
+    CScript lone;
+    lone << OP_2;
+    CScript twoSmallInts;
+    twoSmallInts << OP_2 << OP_3;
+    CScript emptyPush;
+    emptyPush << OP_2 << OP_0;
+    return {
+        { "bare multisig 2-of-2",                BareMultisig2of(2) },
+        { "bare multisig 2-of-3",                BareMultisig2of(3) },
+        { "OP_2 <1>, 3 bytes",                   OnePush(OP_2, 1) },
+        { "OP_2 <41>, 43 bytes",                 OnePush(OP_2, 41) },
+        { "OP_2 OP_PUSHDATA1 <1>",               OnePush(OP_2, 1, PUSHDATA1) },
+        { "OP_2 OP_PUSHDATA1 <41>",              OnePush(OP_2, 41, PUSHDATA1) },
+        { "OP_2 <32> OP_1",                      pushThenMore },
+        { "OP_2 alone",                          lone },
+        { "OP_2 OP_3",                           twoSmallInts },
+        { "OP_2 OP_0",                           emptyPush },
+        { "OP_3 <20>, another version",          OnePush(OP_3, 20) },
+        { "OP_16 OP_PUSHDATA1 <32>",             OnePush(OP_16, 32, PUSHDATA1) },
+    };
+}
 
 //! A 0x00-prefixed blob: satisfies CheckTransaction's pubkey-prefix shape test
 //! (bad-txns-requires-dilithium) and nothing else. The point of the steal.
@@ -194,6 +286,89 @@ BOOST_AUTO_TEST_CASE(v2_output_unfundable_even_though_checkpatagg_is_active)
 
     CMutableTransaction tx = SpendTo(coinbaseTxns[0], Spk(OP_2));
     BOOST_CHECK_EQUAL(RejectReasonFor({tx}), "bad-txns-witness-version-not-active");
+}
+
+// A witness version 2 output in any other encoding. The spend classifiers of
+// VerifyScript read the 34-byte form alone, so such an output connected and no
+// spend of it could ever verify. From the height of the witness version 6
+// deployments a block that creates one is refused; below it the block
+// connects, as it did. The 34-byte form is refused on both sides of the
+// height. Bead 1soz.
+BOOST_AUTO_TEST_CASE(a_v2_output_of_any_encoding_is_refused_from_the_v6_height)
+{
+    const int H = chainActive.Height() + 2;
+    ScopedWitnessV6Height gate(H);
+    const std::vector<NamedScript> encodings = NonCanonicalV2Outputs();
+
+    // The next block is H - 1.
+    BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H - 1);
+    for (const NamedScript& e : encodings) {
+        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[0], e.script)}).empty(),
+            e.name << " must connect at H - 1");
+        BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script).empty(),
+            e.name << " in the coinbase must connect at H - 1");
+    }
+    BOOST_CHECK_EQUAL(RejectReasonFor({SpendTo(coinbaseTxns[0], Spk(OP_2))}), "bad-txns-witness-version-not-active");
+    BOOST_CHECK_EQUAL(CoinbaseRejectReason(Spk(OP_2)), "bad-txns-witness-version-not-active");
+
+    // Block H - 1 is connected with one transaction that holds the three
+    // encodings of the report after an ordinary output.
+    CMutableTransaction held = SpendTo(coinbaseTxns[0], Spk(OP_1));
+    held.vout[0].nValue -= 3 * COIN;
+    for (int i = 0; i < 3; i++)
+        held.vout.push_back(CTxOut(COIN, encodings[i].script));
+    held.vin[0].scriptWitness.SetNull();
+    SignInput(held, 0, coinbaseSpk, coinbaseTxns[0].vout[0].nValue);
+    Connect(held);
+
+    // The next block is H.
+    BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H);
+    for (const NamedScript& e : encodings) {
+        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[1], e.script)}) == "bad-txns-witness-version-not-active",
+            e.name << " must be refused at H");
+        BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script) == "bad-txns-witness-version-not-active",
+            e.name << " in the coinbase must be refused at H");
+        // As the last of three outputs.
+        CMutableTransaction last = SpendTo(coinbaseTxns[1], Spk(OP_1));
+        last.vout[0].nValue -= 2 * COIN;
+        last.vout.push_back(CTxOut(COIN, Spk(OP_1)));
+        last.vout.push_back(CTxOut(COIN, e.script));
+        last.vin[0].scriptWitness.SetNull();
+        SignInput(last, 0, coinbaseSpk, coinbaseTxns[1].vout[0].nValue);
+        BOOST_CHECK_MESSAGE(RejectReasonFor({last}) == "bad-txns-witness-version-not-active",
+            e.name << " as the last output must be refused at H");
+    }
+    BOOST_CHECK_EQUAL(RejectReasonFor({SpendTo(coinbaseTxns[1], Spk(OP_2))}), "bad-txns-witness-version-not-active");
+
+    // And at H + 1.
+    Connect(SpendTo(coinbaseTxns[1], Spk(OP_1)));
+    BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H + 1);
+    for (const NamedScript& e : encodings)
+        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[2], e.script)}) == "bad-txns-witness-version-not-active",
+            e.name << " must be refused at H + 1");
+}
+
+// A script that starts with OP_2 and is not OP_2 with one push of 2 to 40
+// bytes is no witness version 2 output: a bare 2-of-n multisig, a push
+// outside the witness program lengths, a push followed by anything. The rule
+// leaves each alone at and above the height, in a transaction and in the
+// coinbase. So it does another version's odd encodings.
+BOOST_AUTO_TEST_CASE(a_script_that_starts_with_op_2_and_is_no_v2_output_connects)
+{
+    // Regtest holds the witness version 6 deployments at height 0.
+    const int h = chainActive.Height() + 1;
+    BOOST_REQUIRE(Consensus::DeploymentActiveAtHeight(h, Params().GetConsensus(h), WITNESS_V6_DEPLOYMENTS[0]));
+    // The control: the rule is in force for this block.
+    BOOST_REQUIRE_EQUAL(RejectReasonFor({SpendTo(coinbaseTxns[0], OnePush(OP_2, 20))}), "bad-txns-witness-version-not-active");
+
+    for (const NamedScript& e : ScriptsThatAreNotV2Outputs()) {
+        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[0], e.script)}).empty(),
+            e.name << " is not a witness version 2 output and must connect");
+        BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script).empty(),
+            e.name << " in the coinbase is not a witness version 2 output and must connect");
+    }
+    // One of them connected for real.
+    Connect(SpendTo(coinbaseTxns[0], BareMultisig2of(3)));
 }
 
 // Every other version is creatable while its deployment is dormant. Each row
