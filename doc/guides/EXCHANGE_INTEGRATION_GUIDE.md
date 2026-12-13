@@ -241,6 +241,15 @@ soqucoin-cli sendrawtransaction "<signed transaction hex>"
 
 On mainnet and stagenet, from 2.5.1, a transaction enters the node's mempool only if every output is `OP_RETURN` data, a witness version 1 program or a program of a witness version whose deployment is active; `sendrawtransaction` refuses any other output layout with the reason `scriptpubkey`, so a transaction built by a generic library for another address type is refused rather than confirmed as an output nothing can spend.
 
+From 2.7.0 the node refuses a transaction heavier than 200,000 weight that pays
+less than 10 SOQ per kB. `sendrawtransaction` answers `bulk fee not met`. The
+two figures are the defaults of `-blocklaneweight` and `-blockbulktxfee`
+(`src/policy/policy.h:39` and `:42`). Split a large withdrawal or a
+consolidation into transactions under 200,000 weight. Or pay 10 SOQ per kB.
+That fee is more than 500 SOQ. The default `-maxtxfee` is 100 SOQ
+(`src/validation.h:63`). Pass `allowhighfees` to `sendrawtransaction` to pay
+it.
+
 ### 4.3 Transaction Confirmation
 
 ```bash
