@@ -3843,9 +3843,11 @@ bool CWallet::ParameterInteraction()
         return InitError(strprintf(_("Invalid weight for -blocklaneweight=<n>: '%s' (must be at least %u, or run with -disablewallet)"),
             GetArg("-blocklaneweight", ""), MAX_WALLET_TX_LANE_WEIGHT));
     // The wallet's bound counts the size without sigops. At the default
-    // -bytespersigop no transaction the wallet builds has a sigop-adjusted
-    // size over its size; a higher value could put one over the lane. It is
-    // read in AppInitParameterInteraction before this runs.
+    // -bytespersigop no transaction the wallet creates and commits has a
+    // sigop-adjusted size over its size; a higher value could put one over
+    // the lane. A raw transaction the wallet only funds may carry more
+    // sigops, and sendrawtransaction then reports the refusal to its caller.
+    // It is read in AppInitParameterInteraction before this runs.
     if (nBytesPerSigOp > DEFAULT_BYTES_PER_SIGOP)
         return InitError(strprintf(_("Invalid value for -bytespersigop=<n>: '%s' (must be at most %u, or run with -disablewallet)"),
             GetArg("-bytespersigop", ""), DEFAULT_BYTES_PER_SIGOP));
