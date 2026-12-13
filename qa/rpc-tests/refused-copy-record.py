@@ -177,7 +177,13 @@ class RefusedCopyRecordTest(BitcoinTestFramework):
             with mininode_lock:
                 assert relayer.closed == (f > BUDGET), \
                     "relayer %d, first for %d of %d spends: disconnected %s" % (i, f, SPENDS, relayer.closed)
-                assert_equal(len(relayer.rejects), f)
+                # A disconnected relayer's last rejects may stay queued when
+                # the socket closes, so it gets at most one for each first.
+                if relayer.closed:
+                    assert len(relayer.rejects) <= f, \
+                        "relayer %d: %d rejects for %d first deliveries" % (i, len(relayer.rejects), f)
+                else:
+                    assert_equal(len(relayer.rejects), f)
                 assert all(r == MANDATORY or r[1].startswith(MANDATORY[1]) for r in relayer.rejects)
         refused = self.debug_log()[log_start:].count(REFUSED_LINE)
         assert_equal(refused, SPENDS)
