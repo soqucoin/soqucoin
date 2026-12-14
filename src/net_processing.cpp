@@ -195,9 +195,12 @@ struct CNodeState {
     int nMisbehavior;
     //! Whether this peer should be disconnected and banned (unless whitelisted).
     bool fShouldBan;
-    //! Transactions from this peer that the scripts refused with no score, held
-    //! at MAX_UNSCORED_SCRIPT_REFUSALS + 1 once past it.
+    //! Transactions from this peer that the scripts refused with no score at
+    //! the tip hashUnscoredScriptRefusalsTip, held at
+    //! MAX_UNSCORED_SCRIPT_REFUSALS + 1 once past it; set to zero when the tip
+    //! changes.
     int nUnscoredScriptRefusals;
+    uint256 hashUnscoredScriptRefusalsTip;
     //! String name of this peer (debugging/logging purposes).
     const std::string name;
     //! List of asynchronously-determined block rejections to notify this peer about.
@@ -625,10 +628,42 @@ void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vector<con
 
 } // anon namespace
 
+// Sets a peer's count of refusals the scripts gave with no score to zero when
+// the tip has changed since it was last read.
+static void ResetPeerScriptRefusalsAtNewTip(CNodeState* state)
+{
+    AssertLockHeld(cs_main);
+    const uint256& tip = chainActive.Tip()->GetBlockHash();
+    if (state->hashUnscoredScriptRefusalsTip != tip) {
+        state->hashUnscoredScriptRefusalsTip = tip;
+        state->nUnscoredScriptRefusals = 0;
+    }
+}
+
+// Whether the node takes no transaction from this peer: more than
+// MAX_UNSCORED_SCRIPT_REFUSALS of its transactions were refused by their
+// scripts with no score at this tip, and it is neither whitelisted nor added
+// with -addnode. The pause ends when the tip changes.
+static bool IsPausedForScriptRefusals(const CNode* pnode)
+{
+    AssertLockHeld(cs_main);
+    CNodeState* state = State(pnode->GetId());
+    if (state == NULL || pnode->fWhitelisted || pnode->fAddnode)
+        return false;
+    ResetPeerScriptRefusalsAtNewTip(state);
+    return state->nUnscoredScriptRefusals > MAX_UNSCORED_SCRIPT_REFUSALS;
+}
+
 void AddTxAnnouncement(CNode* node, const uint256& txhash, int64_t current_time)
 {
     AssertLockHeld(cs_main); // For g_txrequest
     NodeId nodeid = node->GetId();
+
+    if (IsPausedForScriptRefusals(node)) {
+        LogPrint("net", "inv %s from peer=%d not tracked: its transactions are paused until the next block\n",
+            txhash.ToString(), nodeid);
+        return;
+    }
 
     if (!node->fWhitelisted && g_txrequest.Count(nodeid) >= MAX_PEER_TX_ANNOUNCEMENTS) {
         // Too many queued announcements from this peer
@@ -850,6 +885,7 @@ void CountUnscoredScriptRefusal(CNode* pnode)
     CNodeState* state = State(pnode->GetId());
     if (state == NULL)
         return;
+    ResetPeerScriptRefusalsAtNewTip(state);
     if (state->nUnscoredScriptRefusals < MAX_UNSCORED_SCRIPT_REFUSALS) {
         state->nUnscoredScriptRefusals++;
         return;
@@ -858,15 +894,16 @@ void CountUnscoredScriptRefusal(CNode* pnode)
     state->nUnscoredScriptRefusals = MAX_UNSCORED_SCRIPT_REFUSALS + 1;
     if (pnode->fWhitelisted || pnode->fAddnode) {
         if (fFirst)
-            LogPrintf("Warning: not disconnecting %s peer %s: more than %d transactions refused by their scripts with no score\n",
+            LogPrintf("Warning: not pausing %s peer %s: more than %d transactions refused by their scripts with no score\n",
                 pnode->fWhitelisted ? "whitelisted" : "addnoded", pnode->addr.ToString(), MAX_UNSCORED_SCRIPT_REFUSALS);
         return;
     }
     if (fFirst)
-        LogPrintf("Disconnecting peer=%d: more than %d transactions refused by their scripts with no score\n",
+        LogPrintf("Pausing transactions from peer=%d until the next block: more than %d transactions refused by their scripts with no score\n",
             pnode->GetId(), MAX_UNSCORED_SCRIPT_REFUSALS);
-    pnode->fDisconnect = true;
-    // Its orphans would otherwise run their scripts until FinalizeNode.
+    // The peer keeps its link. Its announcements would hold download slots,
+    // and its orphans would run their scripts: both go, as at a disconnect.
+    g_txrequest.DisconnectedPeer(pnode->GetId());
     EraseOrphansFor(pnode->GetId());
 }
 
@@ -2167,6 +2204,16 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
 
         // Mark the tx as received
         g_txrequest.ReceivedResponse(pfrom->GetId(), inv.hash);
+
+        // A peer past the budget of refusals the scripts gave with no score
+        // at this tip: its transaction is dropped before the scripts, with no
+        // count and no reject. The txid is not forgotten: another peer may
+        // deliver it.
+        if (IsPausedForScriptRefusals(pfrom)) {
+            LogPrint("mempool", "%s from peer=%d dropped: its transactions are paused until the next block\n",
+                tx.GetHash().ToString(), pfrom->id);
+            return true;
+        }
 
         // The same bytes the scripts refused at this tip, from any peer but a
         // whitelisted one, are dropped before the scripts and not counted. A

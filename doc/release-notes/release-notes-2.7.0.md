@@ -40,15 +40,23 @@ the spend is still scored. On a network where the version's height is 0, the
 refusal scores 100.
 
 A 2.7.0 node counts the transactions each peer sends that the scripts
-refuse with no score. The count takes in every kind of transaction. After
-ten in one connection, the next one disconnects the peer. The peer isn't
-banned and can connect again. A whitelisted peer stays connected. So does a
-peer added with `-addnode`. A 2.6.x peer relays each spend to a node once.
-The node runs the scripts of a refused spend once. It counts the spend
-against the peer it got it from first. Until the next block, it drops the
-same bytes from another peer before the scripts run. It doesn't count
-them. A whitelisted peer's copy still runs. A 2.6.x peer reaches the count
-when it delivers eleven failing spends ahead of other peers.
+refuse with no score. The count takes in every kind of transaction. It
+starts again at each block. After ten at one block, the next one pauses the
+peer. Until the next block the node takes no transaction from it. It asks
+the peer for none and drops any the peer sends. The peer keeps its
+connection. The node takes its blocks and headers as before. The peer isn't
+banned. A whitelisted peer is never paused. Nor is a peer added with
+`-addnode`.
+
+A 2.6.x peer relays each spend to a node once. The node runs the scripts on
+the same bytes once. It counts them against the peer it got them from
+first. Until the next block, it drops the same bytes from another peer
+before the scripts run. It doesn't count them. It keeps at most 10,000 such
+records. The oldest go first. A copy with another witness has other
+bytes. It runs and counts against the peer that sent it. A whitelisted
+peer's copy still runs. An orphan whose bytes are recorded is dropped from
+any peer. A 2.6.x peer is paused when it sends eleven failing spends
+at one block before other peers send the same bytes.
 
 What follows depends on the hash power that runs 2.7.0.
 
