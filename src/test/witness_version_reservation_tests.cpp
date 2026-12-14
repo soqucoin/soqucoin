@@ -30,7 +30,10 @@
 //      height of the witness version 6 deployments a v2 output is refused in
 //      every encoding: OP_2 and one push of 2 to 40 bytes, whatever the push
 //      opcode. A script that starts with OP_2 and is not of that form (a bare
-//      multisig among them) is not a v2 output and connects;
+//      multisig among them) is not a v2 output and connects. The mempool
+//      refuses a transaction with an output the next block would refuse, with
+//      the block rule's reason and no score, whether or not standardness is
+//      required, so the node's own template is never one its own rule refuses;
 //   2. the STEAL: a dormant-version output is swept with a garbage witness and
 //      the sweep CONNECTS. Expected. It is the price of soft-forkability, and
 //      it is why (3) and (4) are the only defences;
@@ -122,6 +125,14 @@ struct ScopedWitnessV6Height {
     ScopedRegtestActivation a, b, c;
     explicit ScopedWitnessV6Height(int nHeight)
         : a(WITNESS_V6_DEPLOYMENTS[0], nHeight), b(WITNESS_V6_DEPLOYMENTS[1], nHeight), c(WITNESS_V6_DEPLOYMENTS[2], nHeight) {}
+};
+
+//! Sets fRequireStandard for a scope. The unit fixture runs with it true, as
+//! mainnet and stagenet do; testnet and regtest nodes run with it false.
+struct ScopedRequireStandard {
+    const bool previous;
+    explicit ScopedRequireStandard(bool value) : previous(fRequireStandard) { fRequireStandard = value; }
+    ~ScopedRequireStandard() { fRequireStandard = previous; }
 };
 
 struct NamedScript { const char* name; CScript script; };
@@ -229,6 +240,49 @@ struct WitnessReservationSetup : public DilithiumChainSetup {
         BOOST_REQUIRE_MESSAGE(chainActive.Height() == before + 1 &&
                               chainActive.Tip()->GetBlockHash() == b.GetHash(),
             "funding block did not connect");
+    }
+
+    // What the mempool answered to a transaction.
+    struct MempoolAnswer {
+        bool accepted;
+        std::string reason;
+        unsigned int code;
+        int score;
+    };
+
+    MempoolAnswer SendToMempool(const CMutableTransaction& tx)
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        bool fMissingInputs = false;
+        MempoolAnswer a;
+        a.accepted = AcceptToMemoryPool(mempool, state, MakeTransactionRef(tx), false, &fMissingInputs, nullptr, true, 0);
+        BOOST_REQUIRE_MESSAGE(!fMissingInputs, "the case spends an output that does not exist");
+        a.reason = state.GetRejectReason();
+        a.code = state.GetRejectCode();
+        a.score = 0;
+        state.IsInvalid(a.score);
+        return a;
+    }
+
+    // What CreateNewBlock threw for the next block, or "" when it built one.
+    std::string TemplateError()
+    {
+        try {
+            BlockAssembler(Params()).CreateNewBlock(coinbaseSpk, true);
+        } catch (const std::runtime_error& e) {
+            return e.what();
+        }
+        return std::string();
+    }
+
+    // One block further that holds no transaction but its coinbase. For an
+    // empty mempool: the coinbase claims the fees of the template.
+    void ConnectEmpty()
+    {
+        const int before = chainActive.Height();
+        CreateAndProcessBlock({}, coinbaseSpk);
+        BOOST_REQUIRE_MESSAGE(chainActive.Height() == before + 1, "an empty block did not connect");
     }
 
     // Reject reason for a block whose COINBASE pays to `spk` (empty if valid).
@@ -430,6 +484,185 @@ BOOST_AUTO_TEST_CASE(a_script_that_starts_with_op_2_and_is_no_v2_output_connects
     }
     // One of them connected for real.
     Connect(SpendTo(coinbaseTxns[0], BareMultisig2of(3)));
+}
+
+// The mempool and the creation rule. Where standardness is not required
+// (testnet, regtest) no relay rule reads an output's script, so a transaction
+// with a witness version 2 output entered the mempool, the node put it in its
+// own template, and CreateNewBlock threw at the validity check of that
+// template for as long as the transaction stayed. The mempool now refuses the
+// output the next block would refuse: the 34-byte form, and with the wider
+// rule in force (regtest holds its height at 0) every encoding. The reason is
+// the block rule's and the sender gets no score. Bead 36326.
+BOOST_AUTO_TEST_CASE(the_mempool_refuses_a_v2_output_and_the_template_is_built)
+{
+    ScopedRequireStandard off(false);
+    const int h = chainActive.Height() + 1;
+    BOOST_REQUIRE(Consensus::DeploymentActiveAtHeight(h, Params().GetConsensus(h), WITNESS_V6_DEPLOYMENTS[0]));
+
+    std::vector<NamedScript> refused = NonCanonicalV2Outputs();
+    refused.insert(refused.begin(), NamedScript{ "OP_2 <32>, 34 bytes", Spk(OP_2) });
+    for (const NamedScript& e : refused) {
+        const CMutableTransaction tx = SpendTo(coinbaseTxns[0], e.script);
+        const MempoolAnswer a = SendToMempool(tx);
+        BOOST_CHECK_MESSAGE(!a.accepted, e.name << " must be refused by the mempool");
+        BOOST_CHECK_MESSAGE(a.reason == "bad-txns-witness-version-not-active", e.name << ": reason '" << a.reason << "'");
+        BOOST_CHECK_MESSAGE(a.code == REJECT_INVALID, e.name << ": reject code " << a.code);
+        BOOST_CHECK_MESSAGE(a.score == 0, e.name << ": score " << a.score);
+        BOOST_CHECK_MESSAGE(!mempool.exists(tx.GetHash()), e.name << " must not be in the mempool");
+        const std::string error = TemplateError();
+        BOOST_CHECK_MESSAGE(error.empty(), "after " << e.name << " was sent: " << error);
+        mempool.clear();
+    }
+
+    // As the last of three outputs.
+    CMutableTransaction last = SpendTo(coinbaseTxns[0], Spk(OP_1));
+    last.vout[0].nValue -= 2 * COIN;
+    last.vout.push_back(CTxOut(COIN, Spk(OP_1)));
+    last.vout.push_back(CTxOut(COIN, OnePush(OP_2, 20)));
+    last.vin[0].scriptWitness.SetNull();
+    SignInput(last, 0, coinbaseSpk, coinbaseTxns[0].vout[0].nValue);
+    BOOST_CHECK_EQUAL(SendToMempool(last).reason, "bad-txns-witness-version-not-active");
+    mempool.clear();
+
+    // A script that is no version 2 output is not this rule's to refuse, and
+    // the block that holds it is built.
+    for (const NamedScript& e : ScriptsThatAreNotV2Outputs()) {
+        const CMutableTransaction tx = SpendTo(coinbaseTxns[0], e.script);
+        const MempoolAnswer a = SendToMempool(tx);
+        BOOST_CHECK_MESSAGE(a.accepted, e.name << " must be accepted: '" << a.reason << "'");
+        const std::string error = TemplateError();
+        BOOST_CHECK_MESSAGE(error.empty(), "with " << e.name << " in the mempool: " << error);
+        mempool.clear();
+    }
+}
+
+// The height the mempool reads is the next block's, the one ConnectBlock will
+// read for the block that would hold the transaction. With the height of the
+// wider rule ahead, another encoding is accepted while the next block is
+// below it and refused when the next block is that height, one block before
+// the tip reaches it. The 34-byte form is refused on both sides.
+BOOST_AUTO_TEST_CASE(the_mempool_reads_the_height_of_the_next_block)
+{
+    ScopedRequireStandard off(false);
+    const int H = chainActive.Height() + 3;
+    ScopedWitnessV6Height gate(H);
+    const std::vector<NamedScript> encodings = NonCanonicalV2Outputs();
+
+    for (int next = H - 2; next <= H + 1; ++next) {
+        BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, next);
+        const bool below = next < H;
+        for (const NamedScript& e : encodings) {
+            const CMutableTransaction tx = SpendTo(coinbaseTxns[0], e.script);
+            const MempoolAnswer a = SendToMempool(tx);
+            if (below) {
+                BOOST_CHECK_MESSAGE(a.accepted, e.name << " must be accepted when the next block is H" << (next - H) << ": '" << a.reason << "'");
+            } else {
+                BOOST_CHECK_MESSAGE(!a.accepted && a.reason == "bad-txns-witness-version-not-active" && a.score == 0,
+                    e.name << " must be refused when the next block is H+" << (next - H) << ": accepted " << a.accepted << ", '" << a.reason << "'");
+            }
+            const std::string error = TemplateError();
+            BOOST_CHECK_MESSAGE(error.empty(), e.name << ", next block H" << (below ? "" : "+") << (next - H) << ": " << error);
+            mempool.clear();
+            // The mempool and the block rule agree at this height.
+            BOOST_CHECK_MESSAGE(RejectReasonFor({tx}).empty() == below, e.name << ": the block rule at the same height");
+        }
+        BOOST_CHECK_EQUAL(SendToMempool(SpendTo(coinbaseTxns[0], Spk(OP_2))).reason, "bad-txns-witness-version-not-active");
+        mempool.clear();
+        ConnectEmpty();
+    }
+}
+
+// Where standardness is required (mainnet, stagenet, and this fixture as it
+// stands) the verdict is the one it was: the standardness rule refuses the
+// output first, with its own reason and code. The new rule changes nothing a
+// mainnet node answers.
+BOOST_AUTO_TEST_CASE(where_standardness_is_required_the_verdict_on_a_v2_output_is_unchanged)
+{
+    BOOST_REQUIRE_MESSAGE(fRequireStandard, "the unit fixture applies standardness, as mainnet and stagenet do");
+    std::vector<NamedScript> refused = NonCanonicalV2Outputs();
+    refused.insert(refused.begin(), NamedScript{ "OP_2 <32>, 34 bytes", Spk(OP_2) });
+    for (const NamedScript& e : refused) {
+        const MempoolAnswer a = SendToMempool(SpendTo(coinbaseTxns[0], e.script));
+        BOOST_CHECK_MESSAGE(!a.accepted && a.reason == "scriptpubkey" && a.code == REJECT_NONSTANDARD && a.score == 0,
+            e.name << ": accepted " << a.accepted << ", '" << a.reason << "', code " << a.code << ", score " << a.score);
+    }
+    BOOST_CHECK(TemplateError().empty());
+}
+
+// mempool.dat. A transaction saved with such an output is dropped when the
+// file is read: each entry goes through the mempool's rules at the tip of the
+// start. This is what an upgraded test-network node does with a file an
+// earlier release wrote. Nothing can put the output in the file under the
+// rule, so the case saves another encoding with the height of the wider rule
+// ahead of the next block, and reads the file with the height regtest holds.
+BOOST_AUTO_TEST_CASE(a_v2_output_saved_in_mempool_dat_is_dropped_at_the_reload)
+{
+    ScopedRequireStandard off(false);
+    ConnectEmpty(); // the second coinbase is mature
+    // The file is read with the limit on free transactions applied, so both
+    // pay more than the relay fee.
+    auto paying = [&](const CTransaction& cb, const CScript& spk) {
+        CMutableTransaction tx = SpendTo(cb, spk);
+        tx.vout[0].nValue = cb.vout[0].nValue - COIN;
+        tx.vin[0].scriptWitness.SetNull();
+        SignInput(tx, 0, coinbaseSpk, cb.vout[0].nValue);
+        return tx;
+    };
+    const CMutableTransaction held = paying(coinbaseTxns[0], OnePush(OP_2, 20));
+    const CMutableTransaction plain = paying(coinbaseTxns[1], Spk(OP_1));
+    {
+        ScopedWitnessV6Height ahead(chainActive.Height() + 2);
+        BOOST_REQUIRE(SendToMempool(held).accepted);
+        BOOST_REQUIRE(SendToMempool(plain).accepted);
+        DumpMempool();
+    }
+    mempool.clear();
+
+    BOOST_REQUIRE(LoadMempool());
+    BOOST_CHECK_MESSAGE(mempool.exists(plain.GetHash()), "the ordinary transaction must return from the file");
+    BOOST_CHECK_MESSAGE(!mempool.exists(held.GetHash()), "the transaction with the version 2 output must not return from the file");
+    const std::string error = TemplateError();
+    BOOST_CHECK_MESSAGE(error.empty(), "after the reload: " << error);
+    mempool.clear();
+}
+
+// A disconnected block. Its transactions go back through the mempool's rules
+// while the tip is still that block, so the height read is the block's own
+// plus one. Another encoding mined two blocks below the height returns to the
+// mempool. One mined in the last block below the height does not: the rule
+// reads the height itself there. It is lost from this node's mempool and
+// never kept against the rule.
+BOOST_AUTO_TEST_CASE(what_a_disconnected_block_returns_to_the_mempool)
+{
+    ScopedRequireStandard off(false);
+    const int H = chainActive.Height() + 3;
+    ScopedWitnessV6Height gate(H);
+
+    const CMutableTransaction early = SpendTo(coinbaseTxns[0], OnePush(OP_2, 20));
+    Connect(early);
+    const CMutableTransaction late = SpendTo(coinbaseTxns[1], OnePush(OP_2, 40));
+    Connect(late);
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), H - 1);
+
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), chainActive.Tip()));
+    }
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), H - 2);
+    BOOST_CHECK_MESSAGE(!mempool.exists(late.GetHash()), "block H - 1 was disconnected while the next block was H");
+    BOOST_CHECK(TemplateError().empty());
+
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), chainActive.Tip()));
+    }
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), H - 3);
+    BOOST_CHECK_MESSAGE(mempool.exists(early.GetHash()), "block H - 2 was disconnected while the next block was H - 1");
+    BOOST_CHECK(TemplateError().empty());
+    mempool.clear();
 }
 
 // Every other version is creatable while its deployment is dormant. Each row
