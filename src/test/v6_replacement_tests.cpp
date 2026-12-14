@@ -851,6 +851,64 @@ BOOST_AUTO_TEST_CASE(a_waiting_spend_of_the_contract_output_is_not_contested_thr
     }
 }
 
+// Two spends wait, each of one contract output and one witness v1 output. A
+// transaction arrives that spends the contract output of one and the witness
+// v1 output of the other. It takes the place of neither, since the contract
+// output of the second would be left with no spend. Both crossings are read,
+// in each order of the arriving inputs, so the verdict does not rest on which
+// of the two conflicts is read first. Where the waiting spends signal, the
+// rule refuses; where they do not, the opt-out at the witness v1 output
+// refuses, as before the rule. With one of the two waiting alone, the same
+// transaction takes its place wherever that spend can be replaced.
+BOOST_AUTO_TEST_CASE(a_transaction_that_crosses_two_waiting_spends_replaces_neither)
+{
+    Fund(2, 2);
+    struct Form {
+        Branch branch;
+        uint32_t sequence;
+        uint32_t lockTime;
+        std::string verdict;
+        std::string name;
+    };
+    const Form forms[] = {
+        {CLAIM, SIGNAL, 0, KEPT, "two claims that signal"},
+        {REFUND, SIGNAL, (uint32_t)REFUND_HEIGHT, KEPT, "two refunds that signal"},
+        {REFUND, NO_SIGNAL, (uint32_t)REFUND_HEIGHT, OPTED_OUT, "two refunds that do not signal"},
+        {CLAIM, NO_SIGNAL, 0, OPTED_OUT, "two claims that do not signal"},
+    };
+    // The contract output of one waiting spend and the witness v1 output of
+    // the other.
+    const std::vector<unsigned int> crossings[] = {{0, Plain(1)}, {Plain(1), 0}, {1, Plain(0)}, {Plain(0), 1}};
+    for (const Form& form : forms) {
+        const CMutableTransaction first = Spend(form.branch, {0, Plain(0)}, LOW, form.sequence, form.lockTime);
+        const CMutableTransaction second = Spend(form.branch, {1, Plain(1)}, LOW, form.sequence, form.lockTime);
+        Waits(first);
+        Waits(second);
+        for (const std::vector<unsigned int>& crossing : crossings) {
+            for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+                CheckRefusedWith(Spend(CLAIM, crossing, HIGH, sequence, 0), form.verdict,
+                    "a transaction that crosses " + form.name);
+                BOOST_CHECK_MESSAGE(Pending(first) && Pending(second) && SpendWaits(0) && SpendWaits(1),
+                    form.name << " must both keep their places");
+            }
+        }
+        BOOST_CHECK_EQUAL(mempool.size(), 2u);
+        mempool.clear();
+
+        // One of the two alone: the crossing transaction spends its contract
+        // output and meets no other conflict.
+        if (form.branch == CLAIM && form.sequence == NO_SIGNAL)
+            continue;
+        for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+            Waits(first);
+            CheckReplaces(Spend(CLAIM, crossings[0], HIGH, sequence, 0), first,
+                "the same transaction with one of " + form.name + " waiting alone");
+            BOOST_CHECK(SpendWaits(0));
+            mempool.clear();
+        }
+    }
+}
+
 // The contract output need not be in a block for the rule: with the funding
 // transaction in the mempool, the record of a waiting spend holds the output
 // read from it.
@@ -935,6 +993,59 @@ BOOST_AUTO_TEST_CASE(a_waiting_spend_of_two_contract_outputs_is_replaced_only_by
         BOOST_CHECK(SpendWaits(0) && SpendWaits(1));
         mempool.clear();
         Place(refund, LOW);
+    }
+}
+
+// The two rules together, on the refund that would hold its place. A payer
+// adds a second contract output to its refund; the second output of the
+// fixture stands for one that only the payer can spend, and neither rule
+// reads a script. Were that refund to wait, a claim of the first output alone
+// would be refused whatever it pays: it is placed in the mempool past
+// acceptance to show that. Acceptance takes no such refund, in either order
+// of its inputs, with a signal or without, alone or over the refunds of the
+// two outputs that wait. So the payer's refunds go as one transaction for
+// each output, and a claim of the first output alone takes the place of that
+// output's refund while the other refund stays.
+BOOST_AUTO_TEST_CASE(a_refund_with_a_second_contract_output_holds_no_place_against_a_claim)
+{
+    Fund(2);
+    const std::vector<unsigned int> orders[] = {{0, 1}, {1, 0}};
+
+    // Past acceptance: the hold.
+    for (const std::vector<unsigned int>& order : orders) {
+        const CMutableTransaction held = Spend(REFUND, order, LOW, NO_SIGNAL, REFUND_HEIGHT);
+        Place(held, LOW);
+        for (const CAmount fee : {HIGH, each / 2})
+            CheckRefusedWith(Claim(0, fee), KEPT, "a claim of the first contract output alone");
+        BOOST_CHECK(Pending(held));
+        mempool.clear();
+    }
+
+    // Through acceptance: the refund of two never waits.
+    for (const std::vector<unsigned int>& order : orders) {
+        for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+            CheckRefusedWith(Spend(REFUND, order, LOW, sequence, REFUND_HEIGHT), Bound(2),
+                "a refund with a second contract output");
+            BOOST_CHECK_MESSAGE(!SpendWaits(0) && !SpendWaits(1) && mempool.size() == 0,
+                "a refund with a second contract output must not wait");
+        }
+    }
+
+    for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+        const CMutableTransaction first = Spend(REFUND, {0}, LOW, sequence, REFUND_HEIGHT);
+        const CMutableTransaction second = Spend(REFUND, {1}, LOW, sequence, REFUND_HEIGHT);
+        Waits(first);
+        Waits(second);
+        for (const std::vector<unsigned int>& order : orders) {
+            CheckRefusedWith(Spend(REFUND, order, HIGH, sequence, REFUND_HEIGHT), Bound(2),
+                "a refund of both contract outputs over the two refunds that wait");
+            BOOST_CHECK(Pending(first) && Pending(second));
+        }
+        CheckReplaces(Claim(0, HIGH), first, "a claim of the first contract output alone");
+        BOOST_CHECK_MESSAGE(Pending(second) && SpendWaits(0) && SpendWaits(1),
+            "the refund of the second contract output must keep its place");
+        BOOST_CHECK_EQUAL(mempool.size(), 2u);
+        mempool.clear();
     }
 }
 
