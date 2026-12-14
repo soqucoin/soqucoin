@@ -121,6 +121,7 @@ testScripts = [
     'v6-replacement.py',
     'v6-height-relay-score.py',
     'unscored-refusal-budget.py',
+    'refused-copy-record.py',
     'privacy-rpc-deployment-gate.py',
     'block-version-mark.py',
     'fixed-seed-fallback.py',
