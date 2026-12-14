@@ -284,7 +284,9 @@ Version rolling is not supported on this chain.
   refused as `bad-blk-reward-overflow`. The largest amount is
   92,233,720,368.54775807 SOQ. Fewer coins than that exist below block
   19,000,000. No block before it can reach either refusal. The check adds no
-  limit below that amount and applies at every height. A coinbase is one
+  limit below that amount and applies at every height. A block's token mint
+  and burn totals get the same check on testnet, regtest and stagenet. Neither
+  token is scheduled on mainnet. A coinbase is one
   transaction and pays 20 billion SOQ at most. A mempool whose fees passed
   that with the subsidy made every block template fail. The miner now leaves
   out a transaction whose fee would carry the coinbase past it. The mempool
