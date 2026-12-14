@@ -947,20 +947,6 @@ static std::vector<COutPoint> WitnessV6Prevouts(const CTransaction& tx, const CC
 }
 
 /**
- * True when an input of the transaction signals replacement: a sequence below
- * 0xfffffffe, the test the conflict loop of AcceptToMemoryPoolWorker applies
- * to a waiting transaction.
- */
-static bool SignalsReplacement(const CTransaction& tx)
-{
-    BOOST_FOREACH (const CTxIn& txin, tx.vin) {
-        if (txin.nSequence < std::numeric_limits<unsigned int>::max() - 1)
-            return true;
-    }
-    return false;
-}
-
-/**
  * True when the output `prevout` names is a witness v6 program of 32 bytes.
  * The output is read where AcceptToMemoryPoolWorker reads the inputs of a
  * transaction (CCoinsViewMemPool): in the mempool transaction of that id, and
@@ -1115,6 +1101,13 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // transaction's inputs. No script has run, the sender is not scored,
         // and the code is the internal one of txn-mempool-conflict, so no
         // reject message is sent.
+        //
+        // A waiting spend of a v6 output with a lock time of zero is replaced
+        // by no transaction that sets a lock time. A spend with a lock time
+        // of zero takes the place of one that sets a lock time whatever
+        // either pays (see the fee rules below), and with this refusal the
+        // two do not take each other's place in turn at no cost. The same
+        // record is read, and the refusal is that of any conflict.
         if (activeWitnessVersions & WitnessVersionBit(6)) {
             std::set<COutPoint> setSpent;
             BOOST_FOREACH (const uint256& hashConflicting, setConflicts) {
@@ -1132,6 +1125,8 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     if (!setSpent.count(kept))
                         return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict-v6-spend-kept");
                 }
+                if (tx.nLockTime != 0 && itConflicting->GetTx().nLockTime == 0)
+                    return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
             }
         }
     }
@@ -1202,50 +1197,39 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             return state.DoS(0, false, REJECT_NONSTANDARD, "dormant-witness-version");
 
         // The witness v6 outputs this transaction spends, kept on its mempool
-        // entry for the conflict rule above.
+        // entry for the conflict rule above and the two rules after it here.
         const std::vector<COutPoint> vWitnessV6Prevouts = WitnessV6Prevouts(tx, view);
 
-        // A transaction that spends two or more witness v6 outputs is taken
-        // only with a lock time of zero and no replacement signal, while the
-        // v6 rules are active for the next block. That is the form that opts
-        // out of replacement, so a waiting spend of several v6 outputs is
-        // never replaced, and a waiting spend that can be replaced spends one
-        // v6 output at most: the conflict rule above then asks of its
-        // replacement that one output and no other. A refund of two contract
-        // outputs goes as one transaction for each. The rule is the
-        // mempool's alone and applies at every network setting, as the
-        // conflict rules do. No script has run and the sender is not scored.
-        if ((activeWitnessVersions & WitnessVersionBit(6)) && vWitnessV6Prevouts.size() >= 2 &&
-            (tx.nLockTime != 0 || SignalsReplacement(tx)))
-            return state.DoS(0, false, REJECT_NONSTANDARD, "v6-multi-input-replaceable", false,
-                strprintf("%u witness v6 inputs with a lock time or a replacement signal", (unsigned int)vWitnessV6Prevouts.size()));
+        // A transaction that spends a witness v6 output has that one input,
+        // while the v6 rules are active for the next block. Its only conflict
+        // in the mempool is then another spend of that output, and nothing it
+        // spends is an output of a waiting transaction that a replacement
+        // could remove from above it. A spend of two contract outputs goes as
+        // one transaction for each, and a spend pays its fee from the output
+        // it spends. The rule is the mempool's alone and applies at every
+        // network setting, as the conflict rules do: a block may hold another
+        // form. No script has run and the sender is not scored.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty() && tx.vin.size() != 1)
+            return state.DoS(0, false, REJECT_NONSTANDARD, "v6-multi-input", false,
+                strprintf("%u inputs, %u of them witness v6 outputs", (unsigned int)tx.vin.size(), (unsigned int)vWitnessV6Prevouts.size()));
 
-        // A transaction that spends a witness v6 output spends no output of
-        // a waiting transaction, unless that transaction made every witness
-        // v6 output this one spends, while the v6 rules are active for the
-        // next block. A transaction taken below another leaves the mempool
-        // when the one above it is replaced, and the conflict rule above
-        // reads the transactions a replacement conflicts with and none below
-        // them. With this rule, a waiting spend that leaves below a replaced
-        // transaction spent v6 outputs of that transaction alone, and they
-        // leave with it: after a replacement, each v6 output that a removed
-        // transaction spent is spent by the replacement or exists no longer.
-        // A spend of a v6 output in a block brings confirmed coins beside it,
-        // or none.
-        //
-        // An output of a waiting transaction carries the mempool's height in
-        // the inputs loaded above, so nothing more is read. The rule is the
-        // mempool's alone and applies at every network setting. No script
-        // has run and the sender is not scored.
-        if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty()) {
+        // No transaction is taken that spends an output of a waiting spend
+        // of a witness v6 output that sets a lock time, while the v6 rules
+        // are active for the next block. The fees of what waits below such a
+        // spend would count against a second spend that sets a lock time
+        // (the fee rules below), so nothing waits below it, and the second
+        // spend takes its place when it pays more than that one transaction.
+        // The output is spent once a block holds the transaction that made
+        // it. A spend with a lock time of zero may have transactions below
+        // it. The record on the waiting entry is read, and nothing from the
+        // chain state. No script has run and the sender is not scored.
+        if (activeWitnessVersions & WitnessVersionBit(6)) {
+            LOCK(pool.cs);
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
-                if (view.AccessCoins(tx.vin[i].prevout.hash)->nHeight != MEMPOOL_HEIGHT)
-                    continue;
-                BOOST_FOREACH (const COutPoint& prevoutV6, vWitnessV6Prevouts) {
-                    if (prevoutV6.hash != tx.vin[i].prevout.hash)
-                        return state.DoS(0, false, REJECT_NONSTANDARD, "v6-unconfirmed-input", false,
-                            strprintf("input %u spends an output of a waiting transaction that did not make each witness v6 output spent", i));
-                }
+                const CTxMemPool::txiter itParent = pool.mapTx.find(tx.vin[i].prevout.hash);
+                if (itParent != pool.mapTx.end() && itParent->GetTx().nLockTime != 0 && !itParent->GetWitnessV6Prevouts().empty())
+                    return state.DoS(0, false, REJECT_NONSTANDARD, "v6-locktime-parent", false,
+                        strprintf("input %u spends an output of a waiting spend of a witness v6 output that sets a lock time", i));
             }
         }
 
@@ -1894,6 +1878,9 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             std::set<uint256> setConflictsParents;
             const int maxDescendantsToVisit = 100;
             CTxMemPool::setEntries setIterConflicting;
+            // Set where this transaction takes a waiting spend's place
+            // without the fee comparisons (see below).
+            bool fTakesLockTimePlace = false;
             BOOST_FOREACH (const uint256& hashConflicting, setConflicts) {
                 CTxMemPool::txiter mi = pool.mapTx.find(hashConflicting);
                 if (mi == pool.mapTx.end())
@@ -1918,8 +1905,23 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                 // ignored when deciding whether or not to replace, we do
                 // require the replacement to pay more overall fees too,
                 // mitigating most cases.
+                //
+                // A spend of a witness v6 output with a lock time of zero
+                // takes the place of a waiting spend of that output that
+                // sets a lock time whatever either pays, while the v6 rules
+                // are active for the next block. The branch of a contract
+                // that needs no lock time is the one that reveals what the
+                // other party reads, so a node that holds the other branch's
+                // spend takes this one and sends it on, and its peers are
+                // sent it too. The transaction has one input (above), so the
+                // waiting spend is its only conflict. The relay floor, the
+                // mempool's minimum fee, the scripts and the limits on what
+                // a replacement removes are asked as of any transaction.
                 CFeeRate oldFeeRate(mi->GetModifiedFee(), mi->GetTxSize());
-                if (newFeeRate <= oldFeeRate) {
+                if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty() &&
+                    tx.nLockTime == 0 && mi->GetTx().nLockTime != 0) {
+                    fTakesLockTimePlace = true;
+                } else if (newFeeRate <= oldFeeRate) {
                     return state.DoS(0, false,
                         REJECT_INSUFFICIENTFEE, "insufficient fee", false,
                         strprintf("rejecting replacement %s; new feerate %s <= old feerate %s",
@@ -1976,7 +1978,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             // The replacement must pay greater fees than the transactions it
             // replaces - if we did the bandwidth used by those conflicting
             // transactions would not be paid for.
-            if (nModifiedFees < nConflictingFees) {
+            if (!fTakesLockTimePlace && nModifiedFees < nConflictingFees) {
                 return state.DoS(0, false,
                     REJECT_INSUFFICIENTFEE, "insufficient fee", false,
                     strprintf("rejecting replacement %s, less fees than conflicting txs; %s < %s",
@@ -1986,7 +1988,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             // Finally in addition to paying more fees than the conflicts the
             // new transaction must pay for its own bandwidth.
             CAmount nDeltaFees = nModifiedFees - nConflictingFees;
-            if (nDeltaFees < ::incrementalRelayFee.GetFee(nSize)) {
+            if (!fTakesLockTimePlace && nDeltaFees < ::incrementalRelayFee.GetFee(nSize)) {
                 return state.DoS(0, false,
                     REJECT_INSUFFICIENTFEE, "insufficient fee", false,
                     strprintf("rejecting replacement %s, not enough additional fees to relay; %s < %s",

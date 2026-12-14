@@ -2164,9 +2164,10 @@ BOOST_AUTO_TEST_CASE(the_sender_of_a_spend_that_fails_the_version_is_scored_wher
 }
 
 // At the tip whose next block is the height: a spend that fails a rule in
-// force before the height keeps its score, alone and beside a spend that
-// fails the version; the failing version 6 input beside a rightful input
-// has none.
+// force before the height keeps its score. A version 6 input beside a second
+// input reaches no script from that tip: the transaction is refused by the
+// rule that a spend of a version 6 output has that one input, with no score,
+// whether the second input's witness is rightful or fails.
 BOOST_AUTO_TEST_CASE(a_spend_that_fails_a_rule_older_than_the_height_keeps_its_score)
 {
     BOOST_REQUIRE(fRequireStandard);
@@ -2199,10 +2200,18 @@ BOOST_AUTO_TEST_CASE(a_spend_that_fails_a_rule_older_than_the_height_keeps_its_s
     both.vout.push_back(CTxOut(funding.vout[0].nValue + cb.vout[0].nValue - FEE, coinbaseSpk));
     both.vin[0].scriptWitness = failingV6.vin[0].scriptWitness;
     SignInput(both, 1, coinbaseSpk, cb.vout[0].nValue);
-    BOOST_CHECK_EQUAL(score(both, "a failing version 6 input and a rightful input"), 0);
+    auto refusedBeforeScripts = [&](const char* name) {
+        CValidationState state;
+        int nDoS = -1;
+        const std::string verdict = VerdictAs(both, false, true, state);
+        BOOST_CHECK_MESSAGE(verdict == "v6-multi-input", name << ": " << verdict);
+        BOOST_CHECK(state.IsInvalid(nDoS));
+        BOOST_CHECK_MESSAGE(nDoS == 0, name << ": the score " << nDoS);
+    };
+    refusedBeforeScripts("a failing version 6 input and a rightful input");
 
     both.vin[1].scriptWitness.stack[0][0] ^= 0x01;
-    BOOST_CHECK_EQUAL(score(both, "a failing version 6 input and a failing input of the fixture's key"), 100);
+    refusedBeforeScripts("a failing version 6 input and a failing input of the fixture's key");
     BOOST_CHECK_EQUAL(mempool.size(), 0u);
 }
 
