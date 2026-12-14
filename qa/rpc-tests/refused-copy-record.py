@@ -208,8 +208,8 @@ class RefusedCopyRecordTest(BitcoinTestFramework):
                 first.setdefault(txid, relayer)
         firsts = [sum(1 for r in first.values() if r is relayer) for relayer in self.relayers]
         assert_equal(sum(firsts), SPENDS)
-        assert wait_until(lambda: all(r.closed or len(r.rejects) >= f for r, f in zip(self.relayers, firsts)),
-                          timeout=60)
+        assert wait_until(lambda: all(len(r.rejects) == f for r, f in zip(self.relayers, firsts)),
+                          timeout=60), "a relayer did not get one reject per spend it delivered first"
         for relayer in self.relayers:
             relayer.sync_with_ping()
         print("first deliveries per relayer: %s" % firsts)

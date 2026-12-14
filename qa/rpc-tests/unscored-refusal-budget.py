@@ -150,7 +150,7 @@ class Peer(SingleNodeConnCB):
         with mininode_lock:
             before = len(self.rejects)
         self.send_message(msg_witness_tx(tx))
-        assert wait_until(lambda: len(self.rejects) > before or self.closed, timeout=60), "the node gave no answer"
+        assert wait_until(lambda: len(self.rejects) == before + 1, timeout=60), "the node gave no answer"
         with mininode_lock:
             assert_equal(len(self.rejects), before + 1)
             code, got = self.rejects[-1]
