@@ -39,6 +39,14 @@ relay one from a whitelisted peer either. A peer that sends a block holding
 the spend is still scored. On a network where the version's height is 0, the
 refusal scores 100.
 
+A 2.7.0 node counts the transactions each peer sends that the scripts
+refuse with no score. The count takes in every kind of transaction. After
+ten in one connection, the next one disconnects the peer. The peer isn't
+banned and can connect again. A whitelisted peer stays connected. So does a
+peer added with `-addnode`. A 2.6.x peer relays each spend to a node once.
+It reaches the count when it relays eleven failing spends in one
+connection.
+
 What follows depends on the hash power that runs 2.7.0.
 
 - With most of the hash power on 2.7.0, the producer on 2.6.x loses each such
@@ -180,6 +188,18 @@ is required, as on mainnet and stagenet.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.
+- A transaction heavier than the standard lane that pays less than the bulk
+  rate is refused with `bulk fee not met`. No default template takes it. Its
+  sender now learns at broadcast. The node reads its own `-blocklaneweight`
+  and `-blockbulktxfee`. A fee delta counts. A peer that relays one gets
+  no score. A heavy parent under the bulk rate is refused even if its child
+  would pay for both.
+  Pay the bulk rate on the transaction itself, or send it in parts under the
+  lane. At the default `-maxtxfee` of 100 SOQ, `sendrawtransaction` needs
+  `allowhighfees` to pay that rate. A node with its wallet enabled refuses a
+  `-blocklaneweight` under 100,000 at start. The wallet builds no heavier
+  transaction. Run with `-disablewallet` for a narrower lane. The same node
+  refuses a `-bytespersigop` above its default of 20.
 
 Witness version 11 has rules on testnet, regtest and stagenet. On mainnet it
 stays dormant. Relay there refuses its outputs and their spends.
@@ -239,6 +259,11 @@ Version rolling is not supported on this chain.
 - The decoded script of a version 6 output shows its address.
 - A refusal for an oversized push now reads `Push value size limit exceeded`.
   It read `unknown error` before.
+- `getprivacystatus` and `getdecoyoutputs` refuse with error code -1 while
+  the LATTICEBP deployment is not active. It is not scheduled on any network.
+  Before this release each call read the whole chain first.
+- `getprivacystatus` reads the deployment by height, as block validation
+  does. When it answers, `latticebp_active` is true.
 
 ### Fixes
 

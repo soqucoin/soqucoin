@@ -120,6 +120,8 @@ testScripts = [
     'v6-trailer-relay.py',
     'v6-replacement.py',
     'v6-height-relay-score.py',
+    'unscored-refusal-budget.py',
+    'privacy-rpc-deployment-gate.py',
     'block-version-mark.py',
     'fixed-seed-fallback.py',
     'maxconnections-addnode.py',
@@ -127,6 +129,7 @@ testScripts = [
     'mining-gate.py',
     'block_lane_options.py',
     'wallet_lane_bound.py',
+    'lane_bulk_rate_relay.py',
     'pat-commitment.py',
     'witness-prune-serving.py',
     'witness-prune-ibd.py',
@@ -146,7 +149,7 @@ testScripts = [
     'merkle_blocks.py',
     'receivedby.py',
     'abandonconflict.py',
-    # 'bip68-112-113-p2p.py',
+    # 'bip68-112-113-p2p.py',  # out until regtest's CSV deployment can activate (src/chainparams.cpp:1034-1036; bead 9wz1e)
     'rawtransactions.py',
     'reindex.py',
     'p2p-addr.py',
@@ -177,7 +180,7 @@ testScripts = [
     'p2p-mempool.py',
     'prioritise_transaction.py',
     'invalidblockrequest.py',
-    # 'invalidtxrequest.py',
+    'invalidtxrequest.py',
     # 'p2p-versionbits-warning.py',
     'preciousblock.py',
     'importprunedfunds.py',
@@ -223,14 +226,14 @@ testScriptsExt = [
     'getblocktemplate_longpoll.py',
     'p2p-timeouts.py',
     # vv Tests less than 60s vv
-    # 'bip9-softforks.py',
+    # 'bip9-softforks.py',  # drives CSV by BIP9 signalling: always active on the live networks, never active on regtest (src/chainparams.cpp:274-276, :1034-1036; bead 9wz1e)
     'p2p-feefilter.py',
     'rpcbind_test.py',
     # vv Tests less than 30s vv
-    'bip65-cltv.py',
-    # 'bip65-cltv-p2p.py',
-    # 'bipdersig-p2p.py',
-    'bipdersig.py',
+    # 'bip65-cltv.py',  # the version floors are tested at their heights by bip65-cltv-p2p.py
+    'bip65-cltv-p2p.py',
+    # 'bipdersig-p2p.py',  # no strict-DER rule here: signatures are ML-DSA-44 only (CPubKey::Verify, src/pubkey.cpp:13-25)
+    # 'bipdersig.py',  # the version floors are tested at their heights by bip65-cltv-p2p.py
     'getblocktemplate_proposals.py',
     'txn_doublespend.py',
     'txn_clone.py --mineblock',

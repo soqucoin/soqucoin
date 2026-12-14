@@ -83,12 +83,16 @@ class GetBlockTemplateProposalTest(BitcoinTestFramework):
         node = self.nodes[0]
         node.generate(1) # Mine a block to leave initial block download
         tmpl = node.getblocktemplate()
-        if 'coinbasetxn' not in tmpl:
-            rawcoinbase = encodeUNum(tmpl['height'])
-            rawcoinbase += b'\x01-'
-            hexcoinbase = b2x(rawcoinbase)
-            hexoutval = b2x(pack('<Q', tmpl['coinbasevalue']))
-            tmpl['coinbasetxn'] = {'data': '01000000' + '01' + '0000000000000000000000000000000000000000000000000000000000000000ffffffff' + ('%02x' % (len(rawcoinbase),)) + hexcoinbase + 'fffffffe' + '01' + hexoutval + '00' + '00000000'}
+        # The template's own coinbasetxn carries a witness commitment, which any
+        # transaction appended below would break before the check under test
+        # runs; build a coinbase without witness instead. Its scriptSig ends with
+        # a push that begins 0x00, so the copy test 5 makes passes
+        # CTransaction::HasDilithiumSignatures and reaches the input lookup.
+        rawcoinbase = encodeUNum(tmpl['height'])
+        rawcoinbase += b'\x01\x00'
+        hexcoinbase = b2x(rawcoinbase)
+        hexoutval = b2x(pack('<Q', tmpl['coinbasevalue']))
+        tmpl['coinbasetxn'] = {'data': '01000000' + '01' + '0000000000000000000000000000000000000000000000000000000000000000ffffffff' + ('%02x' % (len(rawcoinbase),)) + hexcoinbase + 'fffffffe' + '01' + hexoutval + '00' + '00000000'}
         txlist = list(bytearray(a2b_hex(a['data'])) for a in (tmpl['coinbasetxn'],) + tuple(tmpl['transactions']))
 
         # Test 0: Capability advertised

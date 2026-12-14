@@ -10,12 +10,18 @@
 #include "net.h"
 #include "validationinterface.h"
 
+class CValidationState;
+
 /** Default for -maxorphantx, maximum number of orphan transactions kept in memory */
 static const unsigned int DEFAULT_MAX_ORPHAN_TRANSACTIONS = 100;
 /** Expiration time for orphan transactions in seconds */
 static const int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
 /** Minimum time between orphan transactions expire time checks in seconds */
 static const int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
+/** The number of transactions a peer may send in one connection that the
+ *  scripts refuse with no score. The next one disconnects the peer, with no
+ *  ban, unless it is whitelisted or added with -addnode. */
+static const int MAX_UNSCORED_SCRIPT_REFUSALS = 10;
 /** Default number of orphan+recently-replaced txn to keep around for block reconstruction */
 static const unsigned int DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN = 100;
 /** Headers download timeout expressed in microseconds
@@ -66,6 +72,11 @@ struct CNodeStateStats {
 bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats);
 /** Increase a node's misbehavior score. */
 void Misbehaving(NodeId nodeid, int howmuch);
+/** Whether a refusal is one the scripts gave with no score. */
+bool IsUnscoredScriptRefusal(const CValidationState& state);
+/** Count a refusal the scripts gave with no score against a peer, and
+ *  disconnect it past MAX_UNSCORED_SCRIPT_REFUSALS. Requires cs_main. */
+void CountUnscoredScriptRefusal(CNode* pnode);
 
 /** Process protocol messages received from a given node */
 bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& interrupt);

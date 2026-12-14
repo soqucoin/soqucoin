@@ -308,4 +308,12 @@ extern CAmount nHardDustLimit;
 int64_t GetVirtualTransactionSize(int64_t nWeight, int64_t nSigOpCost);
 int64_t GetVirtualTransactionSize(const CTransaction& tx, int64_t nSigOpCost = 0);
 
+/** -blockbulktxfee, or its default: the rate at which block assembly takes a
+ *  transaction outside the standard lane. It is read apart from
+ *  -blockmintxfee, so a node that lowers its floor keeps the default bulk rate. */
+CFeeRate GetBlockBulkFeeRate();
+/** -blocklaneweight, or its default: the weight of the standard lane. Block
+ *  assembly and the mempool read the same value. */
+uint64_t GetBlockLaneWeight();
+
 #endif // BITCOIN_POLICY_POLICY_H
