@@ -5,9 +5,11 @@
 // Unit tests for denial-of-service detection/prevention code
 
 #include "chainparams.h"
+#include "consensus/merkle.h"
 #include "crypto/sha256.h"
 #include "hash.h"
 #include "keystore.h"
+#include "miner.h"
 #include "net.h"
 #include "net_processing.h"
 #include "netmessagemaker.h"
@@ -155,7 +157,7 @@ BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_two_that_ran_the_scripts)
     BOOST_CHECK(!IsUnscoredScriptRefusal(conflict));
 }
 
-BOOST_AUTO_TEST_CASE(a_peer_past_the_unscored_script_refusal_budget_is_disconnected_and_not_banned)
+BOOST_AUTO_TEST_CASE(a_peer_past_the_unscored_script_refusal_budget_keeps_its_link_and_is_not_banned)
 {
     std::atomic<bool> interruptDummy(false);
     connman->ClearBanned();
@@ -188,7 +190,7 @@ BOOST_AUTO_TEST_CASE(a_peer_past_the_unscored_script_refusal_budget_is_disconnec
     BOOST_CHECK(!node.fDisconnect);
 
     CountUnscoredScriptRefusal(&node);
-    BOOST_CHECK(node.fDisconnect);
+    BOOST_CHECK(!node.fDisconnect);
     SendMessages(&node, *connman, interruptDummy);
     BOOST_CHECK(!connman->IsBanned(addr));
     CNodeStateStats stats;
@@ -312,11 +314,10 @@ BOOST_AUTO_TEST_CASE(a_leaving_senders_orphans_stop_at_its_first_unscored_script
     GetNodeSignals().FinalizeNode(resolver.GetId(), fUpdateConnectionTime);
 }
 
-// Puts a tx message in the node's queue as the socket thread does, and
-// processes it.
-static void DeliverTx(CConnman& connman, CNode& node, const CTransactionRef& tx)
+// Puts a message in the node's queue as the socket thread does, and processes
+// it.
+static void DeliverMessage(CConnman& connman, CNode& node, const CSerializedNetMsg& msg)
 {
-    CSerializedNetMsg msg = CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::TX, *tx);
     uint256 hash = Hash(msg.data.data(), msg.data.data() + msg.data.size());
     CMessageHeader hdr(Params().MessageStart(), msg.command.c_str(), msg.data.size());
     memcpy(hdr.pchChecksum, hash.begin(), CMessageHeader::CHECKSUM_SIZE);
@@ -339,11 +340,21 @@ static void DeliverTx(CConnman& connman, CNode& node, const CTransactionRef& tx)
     ProcessMessages(&node, connman, interruptDummy);
 }
 
-static uint64_t RejectBytes(CNode& node)
+static void DeliverTx(CConnman& connman, CNode& node, const CTransactionRef& tx)
+{
+    DeliverMessage(connman, node, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::TX, *tx));
+}
+
+static uint64_t SentBytes(CNode& node, const std::string& command)
 {
     CNodeStats stats;
     node.copyStats(stats);
-    return stats.mapSendBytesPerMsgCmd[NetMsgType::REJECT];
+    return stats.mapSendBytesPerMsgCmd[command];
+}
+
+static uint64_t RejectBytes(CNode& node)
+{
+    return SentBytes(node, NetMsgType::REJECT);
 }
 
 // A coin of a witness version 6 output of OP_IF OP_1 OP_ENDIF, and its spend:
@@ -433,15 +444,17 @@ BOOST_AUTO_TEST_CASE(a_copy_of_bytes_the_scripts_refused_is_dropped_before_the_s
     DeliverTx(*connman, whitelisted, refused);
     BOOST_CHECK(RejectBytes(whitelisted) > 0);
 
-    // Other witnesses for the same txid run and count: the one past the
-    // budget disconnects.
+    // Other witnesses for the same txid run and count: past the budget the
+    // peer keeps its link and the next one runs no script.
     for (int i = 0; i <= MAX_UNSCORED_SCRIPT_REFUSALS; i++) {
-        BOOST_CHECK(!second.fDisconnect);
         const uint64_t before = RejectBytes(second);
         DeliverTx(*connman, second, MinimalIfSpend(coin, 0x02, 0x12 + i));
         BOOST_CHECK(RejectBytes(second) > before);
     }
-    BOOST_CHECK(second.fDisconnect);
+    BOOST_CHECK(!second.fDisconnect);
+    const uint64_t paused = RejectBytes(second);
+    DeliverTx(*connman, second, MinimalIfSpend(coin, 0x02, 0x12 + MAX_UNSCORED_SCRIPT_REFUSALS + 1));
+    BOOST_CHECK_EQUAL(RejectBytes(second), paused);
 
     // A valid witness for the refused txid is accepted.
     DeliverTx(*connman, first, valid);
@@ -514,6 +527,143 @@ BOOST_AUTO_TEST_CASE(a_recorded_orphan_is_erased_before_its_scripts_run)
     GetNodeSignals().FinalizeNode(first.GetId(), fUpdateConnectionTime);
     GetNodeSignals().FinalizeNode(sender.GetId(), fUpdateConnectionTime);
     GetNodeSignals().FinalizeNode(resolver.GetId(), fUpdateConnectionTime);
+}
+
+// Only the two refusals the budget counts are recorded. A spend the scripts
+// refuse with a score, and an overspend with a valid witness, refused with no
+// score before its scripts run, are run again when a second peer delivers the
+// same bytes, and refused again. A scored refusal bans its sender, so each
+// kind has its own two peers.
+BOOST_AUTO_TEST_CASE(only_the_two_refusals_the_budget_counts_are_recorded)
+{
+    PeerLogicValidation peerLogic(connman); // makes recentRejects, which the tx handler reads
+    const COutPoint coin(SeedMinimalIfCoin(0xe8), 0);
+    CMutableTransaction overspend(*MinimalIfSpend(coin, 0x01, 0x11));
+    overspend.vout[0].nValue = 11 * COIN;
+    const std::vector<CTransactionRef> refused{MinimalIfSpend(coin, 0x00, 0x11), MakeTransactionRef(overspend)};
+    for (size_t i = 0; i < refused.size(); i++) {
+        const CTransactionRef& tx = refused[i];
+        {
+            LOCK(cs_main);
+            CValidationState state;
+            bool fMissingInputs = false;
+            BOOST_CHECK(!AcceptToMemoryPool(mempool, state, tx, true, &fMissingInputs));
+            BOOST_CHECK(!fMissingInputs);
+            BOOST_CHECK_MESSAGE(state.IsInvalid() && !IsUnscoredScriptRefusal(state), state.GetRejectReason());
+        }
+        CNode first(id++, NODE_NETWORK, 0, INVALID_SOCKET, CAddress(ip(0xa0b0c011 + 2 * i), NODE_NONE), 19, 19, "", true);
+        CNode second(id++, NODE_NETWORK, 0, INVALID_SOCKET, CAddress(ip(0xa0b0c012 + 2 * i), NODE_NONE), 20, 20, "", true);
+        ConnectDummy(*connman, first);
+        ConnectDummy(*connman, second);
+        DeliverTx(*connman, first, tx);
+        BOOST_CHECK_MESSAGE(RejectBytes(first) > 0, "refusal " << i << ": no reject for the first peer");
+        DeliverTx(*connman, second, tx);
+        BOOST_CHECK_MESSAGE(RejectBytes(second) > 0, "refusal " << i << ": no reject for the second peer");
+        bool fUpdateConnectionTime = false;
+        GetNodeSignals().FinalizeNode(first.GetId(), fUpdateConnectionTime);
+        GetNodeSignals().FinalizeNode(second.GetId(), fUpdateConnectionTime);
+    }
+}
+
+// Mines the next block through the production miner and connects it.
+static void MineEmptyBlock()
+{
+    const CChainParams& cp = Params();
+    const int nHeight = chainActive.Height() + 1;
+    std::unique_ptr<CBlockTemplate> tmpl =
+        BlockAssembler(cp).CreateNewBlock(CScript() << OP_1 << std::vector<unsigned char>(32, 0xe7), true);
+    BOOST_REQUIRE(tmpl != nullptr);
+    CBlock block = tmpl->block;
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    while (!CheckProofOfWork(block.GetPoWHash(), block.nBits, cp.GetConsensus(nHeight)))
+        ++block.nNonce;
+    BOOST_REQUIRE(ProcessNewBlock(cp, std::make_shared<const CBlock>(block), true, nullptr));
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), nHeight);
+}
+
+// Past the budget a peer keeps its link and the node takes no transaction from
+// it until the tip changes: a junk copy with a new witness runs no script and
+// gets no reject, a valid spend is not accepted, an announcement made before
+// or during the pause is not requested, and the peer's orphans are erased. At a
+// new tip its count is zero.
+BOOST_AUTO_TEST_CASE(a_peer_past_the_budget_is_paused_until_the_tip_changes)
+{
+    PeerLogicValidation peerLogic(connman); // makes recentRejects, which the tx handler reads
+    std::atomic<bool> interruptDummy(false);
+    CNode relayer(id++, NODE_NETWORK, 0, INVALID_SOCKET, CAddress(ip(0xa0b0c015), NODE_NONE), 18, 18, "", true);
+    ConnectDummy(*connman, relayer);
+
+    const COutPoint coin(SeedMinimalIfCoin(0xe5), 0);
+    const CTransactionRef valid = MinimalIfSpend(coin, 0x01, 0x11);
+    const CSerializedNetMsg announce =
+        CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::INV, std::vector<CInv>{CInv(MSG_TX, valid->GetHash())});
+    const CTransactionRef other = MinimalIfSpend(COutPoint(SeedMinimalIfCoin(0xe9), 0), 0x01, 0x11);
+    const CSerializedNetMsg announceOther =
+        CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::INV, std::vector<CInv>{CInv(MSG_TX, other->GetHash())});
+    const int64_t now = GetTime();
+    SetMockTime(now);
+    // A block of this time ends initial block download, which tracks no
+    // announcement.
+    MineEmptyBlock();
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+    uint256 missing;
+    missing.begin()[0] = 0xe6;
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(AddOrphanTx(MinimalIfSpend(COutPoint(missing, 0), 0x01, 0x11), relayer.GetId()));
+    }
+
+    // An announcement before the pause, not yet due for a request.
+    DeliverMessage(*connman, relayer, announceOther);
+
+    // BUDGET copies with new witnesses are counted; the next one is run and
+    // trips the pause.
+    for (int i = 0; i <= MAX_UNSCORED_SCRIPT_REFUSALS; i++) {
+        const uint64_t before = RejectBytes(relayer);
+        DeliverTx(*connman, relayer, MinimalIfSpend(coin, 0x02, 0x20 + i));
+        BOOST_CHECK(RejectBytes(relayer) > before);
+    }
+    BOOST_CHECK(!relayer.fDisconnect);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(OrphansFrom(relayer.GetId()), 0U);
+    }
+
+    // Paused: a new junk copy runs no script and a valid spend is dropped.
+    const uint64_t paused = RejectBytes(relayer);
+    DeliverTx(*connman, relayer, MinimalIfSpend(coin, 0x02, 0x40));
+    DeliverTx(*connman, relayer, valid);
+    BOOST_CHECK_EQUAL(RejectBytes(relayer), paused);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(!mempool.exists(valid->GetHash()));
+    }
+
+    // Paused: neither announcement is requested once its delay has passed.
+    DeliverMessage(*connman, relayer, announce);
+    SetMockTime(now + 10);
+    const uint64_t getdata = SentBytes(relayer, NetMsgType::GETDATA);
+    SendMessages(&relayer, *connman, interruptDummy);
+    BOOST_CHECK_EQUAL(SentBytes(relayer, NetMsgType::GETDATA), getdata);
+
+    // A new tip lifts the pause: the announcement is requested and the valid
+    // spend is accepted.
+    MineEmptyBlock();
+    SetMockTime(now + 20);
+    DeliverMessage(*connman, relayer, announce);
+    SetMockTime(now + 30);
+    SendMessages(&relayer, *connman, interruptDummy);
+    BOOST_CHECK(SentBytes(relayer, NetMsgType::GETDATA) > getdata);
+    DeliverTx(*connman, relayer, valid);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(mempool.exists(valid->GetHash()));
+    }
+    BOOST_CHECK(!relayer.fDisconnect);
+    SetMockTime(0);
+
+    bool fUpdateConnectionTime = false;
+    GetNodeSignals().FinalizeNode(relayer.GetId(), fUpdateConnectionTime);
 }
 
 // The record keeps MAX_SCRIPT_REFUSALS_RECORDED wtxids and drops the oldest.

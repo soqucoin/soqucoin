@@ -8,8 +8,8 @@
 # Such a refusal of a transaction with a witness is never recorded in
 # recentRejects, so a peer can send a failing spend again and again, with one
 # signature byte changed each time, and each copy runs its scripts again. Past
-# BUDGET such refusals in one connection the peer is disconnected, with no ban
-# and no score.
+# BUDGET such refusals at one tip the node takes no transaction from the peer
+# until the tip changes and keeps its link, with no ban and no score.
 #
 # Two nodes that are not connected run with -acceptnonstdtxn=0, as mainnet
 # does, and with the three heights of witness version 6 at HEIGHT. The second
@@ -27,12 +27,14 @@
 # one byte of the trailer, which no signature covers.
 #
 # Covered: a peer that sends BUDGET + 1 such copies, of both kinds, gets a
-# reject for each, keeps a ban score of 0, and is disconnected after the last
-# with no ban entry; a second peer of the same node that sends BUDGET copies
-# stays connected; a whitelisted peer that sends BUDGET + 1 copies stays
-# connected and the node logs it; a peer that sends ORPHANS failing spends of
-# a parent the node has not seen is disconnected once a second peer sends the
-# parent, and the second peer stays connected; that second peer then sends
+# reject for each, keeps a ban score of 0, is paused after the last with no ban
+# entry and stays connected, and its next copy gets no reject and no refusal
+# line in the log; a second peer of the same node that sends BUDGET copies is
+# not paused; a whitelisted peer that sends BUDGET + 1 copies gets a reject for
+# each, is not paused, and the node logs it; a peer that sends ORPHANS failing
+# spends of a parent the node has not seen is paused once a second peer sends
+# the parent, only BUDGET + 1 of them run, and both peers stay connected; the
+# second peer then sends
 # BUDGET + 2 spends refused as conflicts, which run no script, and stays
 # connected; it then sends BUDGET + 3 valid spends of one output of a second
 # parent as orphans, and when another peer sends that parent one is accepted,
@@ -65,6 +67,7 @@ FEE = COIN
 MANDATORY = (16, b'mandatory-script-verify-flag-failed')
 NON_MANDATORY = (64, b'non-mandatory-script-verify-flag')
 LOG_LINE = "more than %d transactions refused by their scripts with no score" % BUDGET
+PAUSE_LINE = "Pausing transactions from peer=%d until the next block"
 
 
 def v6_output(script):
@@ -224,28 +227,41 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
                 assert not self.attacker.closed, "copy %d: the peer was disconnected" % (i + 1)
             assert_equal(self.scores(node), [0, 0, 0, 0])
 
-        # The copy past the budget: the disconnect. Its reject may stay queued
-        # when the socket closes, so none is required.
-        self.attacker.send_message(msg_witness_tx(height_copies.next()))
-        assert wait_until(lambda: self.attacker.closed, timeout=30), "the attacker stayed connected past the budget"
-        assert_equal(len(node.getpeerinfo()), 3)
-        assert_equal(self.scores(node), [0, 0, 0])
+        # The copy past the budget runs, is refused and pauses the attacker,
+        # which stays connected. Its next copy runs no script.
+        attacker_id = node.getpeerinfo()[0]['id']
+        self.attacker.send_copy(height_copies.next(), MANDATORY)
+        self.attacker.sync_with_ping()
+        with mininode_lock:
+            assert not self.attacker.closed, "the attacker was disconnected past the budget"
+        assert_equal(len(node.getpeerinfo()), 4)
+        assert_equal(self.scores(node), [0, 0, 0, 0])
         assert_equal(node.listbanned(), [])
         log = self.debug_log(0)
-        assert "Disconnecting peer" in log and LOG_LINE in log, "no disconnect line in the log"
+        assert (PAUSE_LINE % attacker_id) in log and LOG_LINE in log, "no pause line in the log"
         assert "BAN THRESHOLD EXCEEDED" not in log
+        refused_line = "from peer=%d was not accepted" % attacker_id
+        assert_equal(log.count(refused_line), BUDGET + 1)
+        self.attacker.send_message(msg_witness_tx(minimalif_copies.next()))
+        self.attacker.sync_with_ping()
+        with mininode_lock:
+            assert_equal(len(self.attacker.rejects), BUDGET + 1)
+            assert not self.attacker.closed
+        assert_equal(self.debug_log(0).count(refused_line), BUDGET + 1)
         assert_equal(node.getrawmempool(), [])
 
-        # A peer of the same node keeps its own count: BUDGET copies, connected.
+        # A peer of the same node keeps its own count: BUDGET copies, not paused.
+        relayer_id = node.getpeerinfo()[1]['id']
         relayer_copies = Copies(funding, 1, HEIGHT_REFUSED)
         for _ in range(BUDGET):
             self.relayer.send_copy(relayer_copies.next(), MANDATORY)
         self.relayer.sync_with_ping()
         with mininode_lock:
             assert not self.relayer.closed, "the relayer was disconnected at the budget"
-        assert_equal(self.scores(node), [0, 0, 0])
+        assert (PAUSE_LINE % relayer_id) not in self.debug_log(0), "the relayer was paused at the budget"
+        assert_equal(self.scores(node), [0, 0, 0, 0])
 
-        # A whitelisted peer past the budget stays connected.
+        # A whitelisted peer past the budget is not paused: each copy runs.
         whitelisted_copies = Copies(funding, 2, HEIGHT_REFUSED)
         for _ in range(BUDGET + 1):
             self.whitelisted.send_copy(whitelisted_copies.next(), MANDATORY)
@@ -254,28 +270,33 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
             assert not self.whitelisted.closed, "the whitelisted peer was disconnected"
         assert_equal(self.scores(whitelisting), [0])
         log = self.debug_log(1)
-        assert "not disconnecting whitelisted peer" in log and LOG_LINE in log, "no whitelisted line in the log"
+        assert "not pausing whitelisted peer" in log and LOG_LINE in log, "no whitelisted line in the log"
+        assert "Pausing transactions" not in log
 
         # Orphans: ORPHANS failing spends of a parent the node has not seen,
         # from one peer, then the parent from another. An orphan runs its
         # scripts when the parent is accepted and is counted against the peer
-        # that sent it, not the parent's sender. The disconnect erases the
-        # sender's other orphans, so only BUDGET + 1 run.
+        # that sent it, not the parent's sender. The pause erases the sender's
+        # other orphans, so only BUDGET + 1 run.
         parent = spend(funding, 6, v6_output(HEIGHT_REFUSED), FEE)
         for i in range(ORPHANS):
             self.orphaner.send_message(msg_witness_tx(orphan(parent, i)))
         self.orphaner.sync_with_ping()
         with mininode_lock:
             assert_equal(self.orphaner.rejects, [])
+        orphaner_id = node.getpeerinfo()[2]['id']
         before = self.debug_log(0).count(LOG_LINE)
         self.parent_sender.send_message(msg_witness_tx(parent))
-        assert wait_until(lambda: self.orphaner.closed, timeout=60), "the orphans' sender stayed connected past the budget"
+        assert wait_until(lambda: (PAUSE_LINE % orphaner_id) in self.debug_log(0), timeout=60), \
+            "the orphans' sender was not paused past the budget"
         self.parent_sender.sync_with_ping()
+        self.orphaner.sync_with_ping()
         with mininode_lock:
             assert not self.parent_sender.closed, "the parent's sender was disconnected"
+            assert not self.orphaner.closed, "the orphans' sender was disconnected"
         assert_equal(node.getrawmempool(), [parent.hash])
-        assert_equal(len(node.getpeerinfo()), 2)
-        assert_equal(self.scores(node), [0, 0])
+        assert_equal(len(node.getpeerinfo()), 4)
+        assert_equal(self.scores(node), [0, 0, 0, 0])
         assert_equal(node.listbanned(), [])
         log = self.debug_log(0)
         assert_equal(log.count(LOG_LINE), before + 1)
@@ -293,7 +314,7 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
             with mininode_lock:
                 assert not self.parent_sender.closed, "conflict %d: the peer was disconnected" % (i + 1)
         assert_equal(self.debug_log(0).count(conflict_line), BUDGET + 2)
-        assert_equal(self.scores(node), [0, 0])
+        assert_equal(self.scores(node), [0, 0, 0, 0])
         assert_equal(node.getrawmempool(), [parent.hash])
 
         # Nor at orphan resolution: the same peer sends BUDGET + 3 valid
@@ -324,7 +345,7 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         assert_equal(len(pool), 3)
         assert parent.hash in pool and second.hash in pool
         assert_equal(len([c for c in children if c.hash in pool]), 1)
-        assert_equal(self.scores(node), [0, 0])
+        assert_equal(self.scores(node), [0, 0, 0, 0])
 
 
 if __name__ == '__main__':
