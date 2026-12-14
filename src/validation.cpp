@@ -1692,6 +1692,22 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "insufficient priority");
         }
 
+        // Block assembly takes a transaction that pays less than the bulk rate
+        // only while the standard lane has room for the whole of it
+        // (BlockAssembler::LaneRefuses), so it never takes one heavier than
+        // the lane alone. Refuse it here, on every path, so that its sender is
+        // told at broadcast. As in the template: the weight is four times the
+        // virtual size, the fee is the modified fee, and the lane and the rate
+        // are this node's own -blocklaneweight and -blockbulktxfee. A fee
+        // refusal: no score.
+        const CFeeRate bulkRate = GetBlockBulkFeeRate();
+        const uint64_t nLaneWeight = GetBlockLaneWeight();
+        if (WITNESS_SCALE_FACTOR * (uint64_t)nSize > nLaneWeight && nModifiedFees < bulkRate.GetFee(nSize)) {
+            return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "bulk fee not met", false,
+                strprintf("%d < %d, lane weight %u over %u", nModifiedFees, bulkRate.GetFee(nSize),
+                    WITNESS_SCALE_FACTOR * (uint64_t)nSize, nLaneWeight));
+        }
+
         // Continuously rate-limit free (really, very-low-fee) transactions
         // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
         // be annoying or make others' transactions take longer to confirm.

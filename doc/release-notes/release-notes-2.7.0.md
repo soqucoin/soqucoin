@@ -213,6 +213,18 @@ is required, as on mainnet and stagenet.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.
+- A transaction heavier than the standard lane that pays less than the bulk
+  rate is refused with `bulk fee not met`. No default template takes it. Its
+  sender now learns at broadcast. The node reads its own `-blocklaneweight`
+  and `-blockbulktxfee`. A fee delta counts. A peer that relays one gets
+  no score. A heavy parent under the bulk rate is refused even if its child
+  would pay for both.
+  Pay the bulk rate on the transaction itself, or send it in parts under the
+  lane. At the default `-maxtxfee` of 100 SOQ, `sendrawtransaction` needs
+  `allowhighfees` to pay that rate. A node with its wallet enabled refuses a
+  `-blocklaneweight` under 100,000 at start. The wallet builds no heavier
+  transaction. Run with `-disablewallet` for a narrower lane. The same node
+  refuses a `-bytespersigop` above its default of 20.
 
 Witness version 11 has rules on testnet, regtest and stagenet. On mainnet it
 stays dormant. Relay there refuses its outputs and their spends.
