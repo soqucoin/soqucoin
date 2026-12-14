@@ -120,6 +120,7 @@ testScripts = [
     'v6-trailer-relay.py',
     'v6-replacement.py',
     'v6-height-relay-score.py',
+    'v2-output-mempool.py',
     'unscored-refusal-budget.py',
     'privacy-rpc-deployment-gate.py',
     'block-version-mark.py',
