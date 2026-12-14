@@ -1220,6 +1220,35 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             return state.DoS(0, false, REJECT_NONSTANDARD, "v6-multi-input-replaceable", false,
                 strprintf("%u witness v6 inputs with a lock time or a replacement signal", (unsigned int)vWitnessV6Prevouts.size()));
 
+        // A transaction that spends a witness v6 output spends no output of
+        // a waiting transaction, unless that transaction made every witness
+        // v6 output this one spends, while the v6 rules are active for the
+        // next block. A transaction taken below another leaves the mempool
+        // when the one above it is replaced, and the conflict rule above
+        // reads the transactions a replacement conflicts with and none below
+        // them. With this rule, a waiting spend that leaves below a replaced
+        // transaction spent v6 outputs of that transaction alone, and they
+        // leave with it: after a replacement, each v6 output that a removed
+        // transaction spent is spent by the replacement or exists no longer.
+        // A spend of a v6 output in a block brings confirmed coins beside it,
+        // or none.
+        //
+        // An output of a waiting transaction carries the mempool's height in
+        // the inputs loaded above, so nothing more is read. The rule is the
+        // mempool's alone and applies at every network setting. No script
+        // has run and the sender is not scored.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty()) {
+            for (unsigned int i = 0; i < tx.vin.size(); i++) {
+                if (view.AccessCoins(tx.vin[i].prevout.hash)->nHeight != MEMPOOL_HEIGHT)
+                    continue;
+                BOOST_FOREACH (const COutPoint& prevoutV6, vWitnessV6Prevouts) {
+                    if (prevoutV6.hash != tx.vin[i].prevout.hash)
+                        return state.DoS(0, false, REJECT_NONSTANDARD, "v6-unconfirmed-input", false,
+                            strprintf("input %u spends an output of a waiting transaction that did not make each witness v6 output spent", i));
+                }
+            }
+        }
+
         // A scriptSig on an input that spends a witness program. No signature
         // of such a spend covers the scriptSig and the transaction id does,
         // so a copy with bytes added there is the same payment under another

@@ -76,6 +76,10 @@ std::string Bound(unsigned int inputs)
 {
     return strprintf("v6-multi-input-replaceable, %u witness v6 inputs with a lock time or a replacement signal (code 64)", inputs);
 }
+std::string Unconfirmed(unsigned int input)
+{
+    return strprintf("v6-unconfirmed-input, input %u spends an output of a waiting transaction that did not make each witness v6 output spent (code 64)", input);
+}
 
 //! Counts what a coins cache asks of the view below it.
 struct CountingView : public CCoinsViewBacked {
@@ -268,19 +272,71 @@ struct ReplacementSetup : public DilithiumChainSetup {
                 const_cast<ReplacementSetup*>(this)->SignInput(S, i, coinbaseSpk, each);
                 continue;
             }
-            const Party& signer = branch == CLAIM ? payee : payer;
-            std::vector<valtype>& stack = S.vin[i].scriptWitness.stack;
-            stack.clear();
-            stack.push_back(signer.Sign(ws, S, i, each));
-            stack.push_back(signer.pub);
-            if (branch == CLAIM) {
-                stack.push_back(secret);
-                stack.push_back(valtype(1, 0x01));
-            } else {
-                stack.push_back(valtype());
-            }
-            stack.push_back(valtype(ws.begin(), ws.end()));
-            stack.push_back(PrefixedPubkey(signer.pub));
+            SignContract(S, i, each, branch);
+        }
+        return S;
+    }
+
+    //! Puts on input i of `S` the witness that spends a contract output of
+    //! `value` by `branch`.
+    void SignContract(CMutableTransaction& S, unsigned int i, CAmount value, Branch branch) const
+    {
+        const Party& signer = branch == CLAIM ? payee : payer;
+        std::vector<valtype>& stack = S.vin[i].scriptWitness.stack;
+        stack.clear();
+        stack.push_back(signer.Sign(ws, S, i, value));
+        stack.push_back(signer.pub);
+        if (branch == CLAIM) {
+            stack.push_back(secret);
+            stack.push_back(valtype(1, 0x01));
+        } else {
+            stack.push_back(valtype());
+        }
+        stack.push_back(valtype(ws.begin(), ws.end()));
+        stack.push_back(PrefixedPubkey(signer.pub));
+    }
+
+    //! An output to spend: where it is, what it holds, and whether it is an
+    //! output of the contract or a witness v1 output of the fixture's key.
+    struct Coin {
+        COutPoint out;
+        CAmount value;
+        bool contract;
+    };
+
+    Coin Contract(unsigned int n) const { return Coin{COutPoint(F.GetHash(), n), each, true}; }
+    Coin PlainCoin(unsigned int j) const { return Coin{COutPoint(F.GetHash(), Plain(j)), each, false}; }
+    //! Output 0 of `tx`.
+    static Coin OutputOf(const CMutableTransaction& tx, bool contract = false)
+    {
+        return Coin{COutPoint(tx.GetHash(), 0), tx.vout[0].nValue, contract};
+    }
+    //! `a` and `b`, in that order or the other.
+    static std::vector<Coin> Ordered(const Coin& a, const Coin& b, bool aFirst)
+    {
+        return aFirst ? std::vector<Coin>{a, b} : std::vector<Coin>{b, a};
+    }
+
+    //! A transaction that spends `coins` in that order, each input with
+    //! `sequence`, and pays everything but `fee` to one output: a witness v1
+    //! output of the fixture's key, or with `toContract` an output of the
+    //! contract. A contract output is spent by `branch`.
+    CMutableTransaction SpendCoins(Branch branch, const std::vector<Coin>& coins, CAmount fee, uint32_t sequence, uint32_t lockTime, bool toContract = false)
+    {
+        CMutableTransaction S;
+        S.nVersion = 2;
+        S.nLockTime = lockTime;
+        CAmount total = 0;
+        for (const Coin& coin : coins) {
+            S.vin.push_back(CTxIn(coin.out, CScript(), sequence));
+            total += coin.value;
+        }
+        S.vout.push_back(CTxOut(total - fee, toContract ? V6ProgramFor(ws) : coinbaseSpk));
+        for (unsigned int i = 0; i < coins.size(); ++i) {
+            if (coins[i].contract)
+                SignContract(S, i, coins[i].value, branch);
+            else
+                SignInput(S, i, coinbaseSpk, coins[i].value);
         }
         return S;
     }
@@ -294,12 +350,12 @@ struct ReplacementSetup : public DilithiumChainSetup {
     CMutableTransaction Refund(unsigned int n, CAmount fee) const { return Spend(REFUND, {n}, fee, NO_SIGNAL, REFUND_HEIGHT); }
 
     //! A transaction that spends output 0 of `parent`, a witness v1 output of
-    //! the fixture's key, and pays `fee`.
-    CMutableTransaction Child(const CMutableTransaction& parent, CAmount fee)
+    //! the fixture's key, with `sequence`, and pays `fee`.
+    CMutableTransaction Child(const CMutableTransaction& parent, CAmount fee, uint32_t sequence = CTxIn::SEQUENCE_FINAL)
     {
         CMutableTransaction S;
         S.nVersion = 2;
-        S.vin.push_back(CTxIn(COutPoint(parent.GetHash(), 0), CScript(), CTxIn::SEQUENCE_FINAL));
+        S.vin.push_back(CTxIn(COutPoint(parent.GetHash(), 0), CScript(), sequence));
         S.vout.push_back(CTxOut(parent.vout[0].nValue - fee, coinbaseSpk));
         SignInput(S, 0, coinbaseSpk, parent.vout[0].nValue);
         return S;
@@ -1144,6 +1200,245 @@ BOOST_AUTO_TEST_CASE(with_replacement_switched_off_a_conflict_is_refused_as_befo
     CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), OPTED_OUT,
         "a spend of the second input with -mempoolreplacement=0");
     BOOST_CHECK(Pending(claim));
+}
+
+// A refund waits, and beside it two transactions of another sender: a parent
+// that spends a confirmed coin and signals, and a child of the parent. A
+// claim that spends the contract output and the parent's output is refused,
+// since beside the contract output it spends an output of a waiting
+// transaction that did not make the contract output. A second spend of the
+// coin then replaces the parent and the child, and the refund still waits:
+// no spend of the contract output was placed below the parent to leave with
+// it.
+BOOST_AUTO_TEST_CASE(a_claim_below_a_waiting_transaction_is_refused_and_the_refund_keeps_its_place)
+{
+    Fund(1, 1);
+    for (const uint32_t refundSequence : {NO_SIGNAL, SIGNAL}) {
+        for (const uint32_t claimSequence : {NO_SIGNAL, SIGNAL}) {
+            for (const bool contractFirst : {true, false}) {
+                const CMutableTransaction refund = Spend(REFUND, {0}, LOW, refundSequence, REFUND_HEIGHT);
+                Waits(refund);
+                const CMutableTransaction parent = Spend(REFUND, {Plain(0)}, LOW, SIGNAL, 0);
+                Waits(parent);
+                const CMutableTransaction child = Child(parent, LOW, SIGNAL);
+                Waits(child);
+
+                const CMutableTransaction claim = SpendCoins(CLAIM, Ordered(Contract(0), OutputOf(parent), contractFirst), 10 * LOW, claimSequence, 0);
+                CheckRefusedWith(claim, Unconfirmed(contractFirst ? 1 : 0),
+                    "a claim that spends an output of a waiting transaction beside the contract output");
+                BOOST_CHECK(Pending(refund) && Pending(parent) && Pending(child));
+
+                const CMutableTransaction again = Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0);
+                const RelayVerdict second = Relay(again);
+                BOOST_CHECK_MESSAGE(second.accepted && !Pending(parent) && !Pending(child),
+                    "a second spend of the parent's coin must replace the parent; got: " << second.reason);
+                BOOST_CHECK_MESSAGE(SpendWaits(0) && Pending(refund),
+                    "a spend of the contract output must still wait in the mempool. Refund sequence " << refundSequence
+                    << ", claim sequence " << claimSequence << ", the contract output first: " << contractFirst
+                    << ". The refund waits: " << Pending(refund) << "; the claim waits: " << Pending(claim)
+                    << "; transactions in the mempool: " << mempool.size());
+                mempool.clear();
+            }
+        }
+    }
+}
+
+// The same claim sent ahead of any refund is refused too, with a parent that
+// signals replacement and with one that does not. The refund that follows
+// enters, and keeps its place when the parent is replaced.
+BOOST_AUTO_TEST_CASE(a_claim_sent_ahead_of_any_refund_below_a_waiting_transaction_is_refused)
+{
+    Fund(1, 1);
+    for (const uint32_t parentSequence : {SIGNAL, NO_SIGNAL}) {
+        const CMutableTransaction parent = Spend(REFUND, {Plain(0)}, LOW, parentSequence, 0);
+        Waits(parent);
+        for (const bool contractFirst : {true, false}) {
+            CheckRefusedWith(SpendCoins(CLAIM, Ordered(Contract(0), OutputOf(parent), contractFirst), LOW, NO_SIGNAL, 0),
+                Unconfirmed(contractFirst ? 1 : 0), "a claim sent ahead of any refund, below a waiting transaction,");
+        }
+        BOOST_CHECK(!SpendWaits(0));
+
+        const CMutableTransaction refund = Refund(0, LOW);
+        Waits(refund);
+        if (parentSequence == SIGNAL) {
+            CheckReplaces(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), parent, "a second spend of the parent's coin");
+        }
+        BOOST_CHECK_MESSAGE(SpendWaits(0) && Pending(refund), "the refund must keep its place");
+        mempool.clear();
+    }
+}
+
+// The waiting transaction pays a contract output of its own, and the claim
+// spends that output beside the contract output in a block. Both inputs are
+// witness v6 outputs, and with no lock time and no signal the rule for two
+// contract outputs takes the claim. It is refused all the same: the contract
+// output in a block is no output of the waiting transaction. The waiting
+// transaction's own output is spent alone while it waits.
+BOOST_AUTO_TEST_CASE(a_claim_that_also_spends_a_contract_output_of_a_waiting_transaction_is_refused)
+{
+    Fund(1, 1);
+    const CMutableTransaction maker = SpendCoins(CLAIM, {PlainCoin(0)}, LOW, SIGNAL, 0, true);
+    Waits(maker);
+
+    for (const bool contractFirst : {true, false}) {
+        CheckRefusedWith(SpendCoins(CLAIM, Ordered(Contract(0), OutputOf(maker, true), contractFirst), LOW, NO_SIGNAL, 0),
+            Unconfirmed(contractFirst ? 1 : 0), "a claim of a contract output in a block and of one that waits");
+    }
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+    for (const bool contractFirst : {true, false}) {
+        CheckRefusedWith(SpendCoins(CLAIM, Ordered(Contract(0), OutputOf(maker, true), contractFirst), HIGH, NO_SIGNAL, 0),
+            Unconfirmed(contractFirst ? 1 : 0), "the same claim over a refund that waits");
+    }
+    BOOST_CHECK(Pending(refund));
+
+    const CMutableTransaction alone = SpendCoins(CLAIM, {OutputOf(maker, true)}, LOW, NO_SIGNAL, 0);
+    Waits(alone);
+    BOOST_CHECK_EQUAL(Recorded(alone).size(), 1u);
+}
+
+// The rule reads whether the transaction above the claim waits, and never
+// whether it can be replaced. The claim's parent does not signal and hangs
+// below a transaction that does: replacing that one takes out the parent and
+// all below it. The claim is refused and the refund keeps its place.
+BOOST_AUTO_TEST_CASE(a_claim_below_a_waiting_transaction_that_does_not_signal_is_refused)
+{
+    Fund(1, 1);
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+    const CMutableTransaction top = Spend(REFUND, {Plain(0)}, LOW, SIGNAL, 0);
+    Waits(top);
+    const CMutableTransaction parent = Child(top, LOW);
+    Waits(parent);
+    const CMutableTransaction child = Child(parent, LOW, SIGNAL);
+    Waits(child);
+
+    const CMutableTransaction claim = SpendCoins(CLAIM, {Contract(0), OutputOf(parent)}, 10 * LOW, SIGNAL, 0);
+    CheckRefusedWith(claim, Unconfirmed(1), "a claim below a transaction that does not signal");
+    BOOST_CHECK(Pending(refund) && Pending(child));
+
+    CheckReplaces(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), top, "a second spend of the coin at the top");
+    BOOST_CHECK(!Pending(parent) && !Pending(child));
+    BOOST_CHECK_MESSAGE(SpendWaits(0) && Pending(refund), "the refund must keep its place");
+}
+
+// The rule reads every spend of a contract output, whatever its branch, its
+// lock time and its sequences. A refund that brings an unconfirmed coin is
+// refused, and the refund of the contract output alone is taken.
+BOOST_AUTO_TEST_CASE(a_refund_that_spends_an_output_of_a_waiting_transaction_is_refused)
+{
+    Fund(1, 1);
+    const CMutableTransaction parent = Spend(REFUND, {Plain(0)}, LOW, SIGNAL, 0);
+    Waits(parent);
+    for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+        for (const bool contractFirst : {true, false}) {
+            CheckRefusedWith(SpendCoins(REFUND, Ordered(Contract(0), OutputOf(parent), contractFirst), LOW, sequence, REFUND_HEIGHT),
+                Unconfirmed(contractFirst ? 1 : 0), "a refund that spends an output of a waiting transaction");
+        }
+    }
+    BOOST_CHECK(!SpendWaits(0));
+    Waits(Refund(0, LOW));
+}
+
+// No transaction of the payer's below its refund holds the refund's place.
+// One that spends the refund's output and a second contract output is
+// refused, since the refund did not make that contract output; a plain child
+// of the refund is taken. A claim that pays more than both then replaces the
+// refund, with a refund that signals and with one that does not.
+BOOST_AUTO_TEST_CASE(a_spend_of_a_second_contract_output_below_a_refund_is_refused_and_a_claim_replaces_the_refund)
+{
+    Fund(2);
+    for (const uint32_t refundSequence : {NO_SIGNAL, SIGNAL}) {
+        const CMutableTransaction refund = Spend(REFUND, {0}, LOW, refundSequence, REFUND_HEIGHT);
+        Waits(refund);
+        for (const bool contractFirst : {true, false}) {
+            CheckRefusedWith(SpendCoins(CLAIM, Ordered(Contract(1), OutputOf(refund), contractFirst), LOW, NO_SIGNAL, 0),
+                Unconfirmed(contractFirst ? 1 : 0), "a spend of a second contract output below a refund");
+        }
+        const CMutableTransaction child = Child(refund, LOW);
+        Waits(child);
+
+        CheckReplaces(Claim(0, HIGH), refund, "a claim that pays more than a refund and the transaction below it");
+        BOOST_CHECK(!Pending(child) && !SpendWaits(1));
+        BOOST_CHECK_EQUAL(mempool.size(), 1u);
+        mempool.clear();
+    }
+}
+
+// What the rule leaves alone. Every output spent here is an output of the
+// one funding transaction, which waits: two contract outputs and a witness
+// v1 output in one claim. A block holds the funding transaction and the
+// claim.
+BOOST_AUTO_TEST_CASE(a_spend_of_outputs_of_one_waiting_transaction_is_taken)
+{
+    Fund(2, 1, false);
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0), 1}, LOW, NO_SIGNAL, 0);
+    Waits(claim);
+    BOOST_CHECK_EQUAL(Recorded(claim).size(), 2u);
+
+    const CBlock block = CreateAndProcessBlock({F, claim}, coinbaseSpk);
+    BOOST_CHECK_MESSAGE(chainActive.Tip()->GetBlockHash() == block.GetHash(), "the block with the funding transaction and the claim must connect");
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
+// A confirmed coin beside a contract output that waits is taken, in either
+// order of the inputs: the one waiting transaction above the spend made the
+// contract output. When that transaction is replaced, the spend leaves with
+// the output it spent, and the replacement need not spend a contract output.
+BOOST_AUTO_TEST_CASE(a_spend_of_a_waiting_contract_output_takes_a_confirmed_coin_beside_it)
+{
+    Fund(1, 2);
+    const CMutableTransaction maker = SpendCoins(CLAIM, {PlainCoin(0)}, LOW, SIGNAL, 0, true);
+    Waits(maker);
+
+    const CMutableTransaction first = SpendCoins(CLAIM, {OutputOf(maker, true), PlainCoin(1)}, LOW, SIGNAL, 0);
+    Waits(first);
+    const CMutableTransaction second = SpendCoins(CLAIM, {PlainCoin(1), OutputOf(maker, true)}, HIGH, NO_SIGNAL, 0);
+    CheckReplaces(second, first, "the same spend with its inputs in the other order");
+
+    CheckReplaces(Spend(REFUND, {Plain(0)}, 4 * HIGH, NO_SIGNAL, 0), maker, "a second spend of the maker's coin");
+    BOOST_CHECK(!Pending(second));
+    BOOST_CHECK_EQUAL(mempool.size(), 1u);
+}
+
+// The rule follows the v6 deployment, as the two rules before it do. With
+// the next block below the v6 height the claim below a waiting transaction
+// gets the verdict it had: where relay requires standard transactions, the
+// refusal of a dormant witness version, and where it does not, the mempool
+// takes it.
+BOOST_AUTO_TEST_CASE(the_rule_for_an_unconfirmed_input_waits_for_the_v6_height)
+{
+    Fund(1, 1);
+    const CMutableTransaction parent = Spend(REFUND, {Plain(0)}, LOW, SIGNAL, 0);
+    Waits(parent);
+    const CMutableTransaction claim = SpendCoins(CLAIM, {Contract(0), OutputOf(parent)}, LOW, NO_SIGNAL, 0);
+    CheckRefusedWith(claim, Unconfirmed(1), "a claim below a waiting transaction");
+
+    ScopedV6ActivationHeight notScheduled(Consensus::BIP9Deployment::NOT_SCHEDULED);
+    CheckRefusedWith(claim, "dormant-witness-version (code 64)",
+        "a claim below a waiting transaction while the v6 deployment is dormant");
+    ScopedRequireStandard notRequired(false);
+    Waits(claim);
+}
+
+// The refusal comes after the inputs are loaded and before any script. What
+// the chain state loaded for the refused transaction leaves the coins cache
+// again.
+BOOST_AUTO_TEST_CASE(a_refusal_for_an_unconfirmed_input_leaves_no_entry_in_the_coins_cache)
+{
+    Fund(1, 1);
+    const CMutableTransaction parent = Spend(REFUND, {Plain(0)}, LOW, SIGNAL, 0);
+    Waits(parent);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(pcoinsTip->Flush());
+        BOOST_REQUIRE(!pcoinsTip->HaveCoinsInCache(F.GetHash()));
+    }
+    CheckRefusedWith(SpendCoins(CLAIM, {Contract(0), OutputOf(parent)}, LOW, NO_SIGNAL, 0), Unconfirmed(1),
+        "a claim below a waiting transaction, with the cache empty,");
+    LOCK(cs_main);
+    BOOST_CHECK_MESSAGE(!pcoinsTip->HaveCoinsInCache(F.GetHash()),
+        "the refusal must leave the funding transaction out of the coins cache");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

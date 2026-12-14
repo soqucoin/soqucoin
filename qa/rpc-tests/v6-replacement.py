@@ -53,9 +53,20 @@
 # second input, made at the second node: the claim of two is refused, the
 # refund keeps its place on both nodes and the second node mines it.
 #
+# A third rule stands beside the two. A transaction that spends a v6 output
+# spends no output of a waiting transaction, unless that transaction made the
+# v6 output. A refund waits on both nodes. The first node's wallet sends a
+# transaction that signals and a child of it, and then a claim that spends
+# the refund's v6 output and the output of the wallet's waiting transaction.
+# The claim is refused on both nodes and from a peer, which gets code 64 and
+# the reason and keeps its score of 0. A second spend of the wallet's coin
+# replaces the wallet's two transactions, the refund keeps its place, and the
+# second node mines it.
+#
 
 import hashlib
 import os
+from decimal import Decimal
 import time
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (assert_equal, assert_raises_jsonrpc, bytes_to_hex_str, connect_nodes_bi,
@@ -89,6 +100,9 @@ MULTI_INPUT = "64: v6-multi-input-replaceable"
 INSUFFICIENT_FEE = "66: insufficient fee"
 MULTI_INPUT_LOGGED = ("v6-multi-input-replaceable, 2 witness v6 inputs with a lock time "
                       "or a replacement signal (code 64)")
+UNCONFIRMED_INPUT = "64: v6-unconfirmed-input"
+UNCONFIRMED_INPUT_LOGGED = ("v6-unconfirmed-input, input 1 spends an output of a waiting transaction "
+                            "that did not make each witness v6 output spent (code 64)")
 # The budget of a peer for refusals by scripts with no score
 # (unscored-refusal-budget.py). Neither rule here counts toward it.
 BUDGET = 10
@@ -206,6 +220,20 @@ class V6ReplacementTest(BitcoinTestFramework):
         tx.rehash()
         return tx
 
+    def wallet_spend(self, coin, fee_in_coins):
+        """A spend of `coin`, an output of the first node's wallet, that
+        signals replacement and pays one output to a new address of that
+        wallet. Returns the transaction and its output as a coin."""
+        first = self.nodes[0]
+        value = coin['amount'] - fee_in_coins
+        raw = first.createrawtransaction([{"txid": coin['txid'], "vout": coin['vout'], "sequence": SIGNAL}],
+                                         {first.getnewaddress(): value})
+        signed = first.signrawtransaction(raw)
+        assert signed['complete']
+        tx = FromHex(CTransaction(), signed['hex'])
+        tx.rehash()
+        return tx, {'txid': tx.hash, 'vout': 0, 'amount': value}
+
     def scores(self, node):
         return [peer['banscore'] for peer in node.getpeerinfo()]
 
@@ -224,12 +252,12 @@ class V6ReplacementTest(BitcoinTestFramework):
         first, second = self.nodes
         t = int(time.time())
 
-        # Block 1 pays fourteen witness v6 outputs from its coinbase. Regtest's
+        # Block 1 pays fifteen witness v6 outputs from its coinbase. Regtest's
         # coinbase maturity is 60, so they are spendable from block 61, above
         # the lock height.
         tip = first.getblockheader(first.getbestblockhash())
         coinbase = create_coinbase(tip['height'] + 1)
-        coinbase.vout = [CTxOut(FUNDED, V6_OUTPUT)] * 14
+        coinbase.vout = [CTxOut(FUNDED, V6_OUTPUT)] * 15
         coinbase.rehash()
         funding_block = create_block(int(tip['hash'], 16), coinbase, max(t, tip['mediantime'] + 1))
         funding_block.nVersion = 4
@@ -487,6 +515,45 @@ class V6ReplacementTest(BitcoinTestFramework):
         sync_blocks(self.nodes)
         for node in self.nodes:
             for tx in (refund, second_alone):
+                assert tx.hash in node.getblock(mined)['tx']
+            assert_equal(node.getrawmempool(), [])
+
+        # 10. The four sends. A refund waits on both nodes. The first node's
+        #     wallet sends a parent that spends a confirmed coin and signals,
+        #     and a child of the parent. A claim that spends the refund's v6
+        #     output and the parent's output would take the place of the
+        #     refund and of the child and wait below the parent, and a second
+        #     spend of the coin would then take it out with the parent. The
+        #     claim is refused on both nodes and from a peer, with code 64
+        #     and its reason and no score. The second spend of the coin
+        #     replaces the parent and the child, the refund keeps its place
+        #     on both nodes, and the second node's next block holds it.
+        refund = self.refund(14, LOW)
+        assert_equal(first.sendrawtransaction(bytes_to_hex_str(refund.serialize_with_witness())), refund.hash)
+        self.wait_for_pools([refund])
+        coin = first.listunspent()[0]
+        fee = Decimal(LOW) / COIN
+        parent, parent_output = self.wallet_spend(coin, fee)
+        assert_equal(first.sendrawtransaction(bytes_to_hex_str(parent.serialize_with_witness())), parent.hash)
+        child, _ = self.wallet_spend(parent_output, fee)
+        assert_equal(first.sendrawtransaction(bytes_to_hex_str(child.serialize_with_witness())), child.hash)
+        self.wait_for_pools([refund, parent, child])
+        claim_below = self.claim_with_coin(14, parent_output, HIGH)
+        for node in self.nodes:
+            assert_raises_jsonrpc(-26, UNCONFIRMED_INPUT, node.sendrawtransaction,
+                                  bytes_to_hex_str(claim_below.serialize_with_witness()))
+        self.refused_from_peer(claim_below, UNCONFIRMED_INPUT_LOGGED)
+        assert not self.peer.closed
+        assert_equal(self.peer.rejects[-1], (64, b"v6-unconfirmed-input", claim_below.sha256))
+        assert_equal(sum(self.scores(first)), 0)
+        self.wait_for_pools([refund, parent, child])
+        again = self.coin_alone(coin, 2)
+        assert_equal(first.sendrawtransaction(bytes_to_hex_str(again.serialize_with_witness())), again.hash)
+        self.wait_for_pools([refund, again])
+        mined = second.generate(1)[0]
+        sync_blocks(self.nodes)
+        for node in self.nodes:
+            for tx in (refund, again):
                 assert tx.hash in node.getblock(mined)['tx']
             assert_equal(node.getrawmempool(), [])
 
