@@ -16,6 +16,13 @@
 // refund.
 // The rule is the mempool's alone: a block may hold either spend.
 //
+// Two rules stand beside it, under the same v6 height. A transaction that
+// takes the place of a waiting spend of a v6 output spends that output too:
+// one that reaches the waiting spend through an input of another kind is
+// refused, so after a replacement a spend of the v6 output still waits. And a
+// transaction that spends two or more v6 outputs is taken only with a lock
+// time of zero and no replacement signal, the form that is never replaced.
+//
 // The suite funds the hashed time-lock template in a mined regtest block and
 // gives the mempool its refund and its claim in both orders, with the fee
 // rules at their edges, with inputs of another witness version beside the
@@ -61,6 +68,47 @@ const CAmount LOW = COIN / 100;
 const CAmount HIGH = COIN;
 
 const std::string CONFLICT = "txn-mempool-conflict";
+
+//! The whole verdict of the three refusals, as FormatStateMessage prints it.
+const std::string OPTED_OUT = "txn-mempool-conflict (code 258)";
+const std::string KEPT = "txn-mempool-conflict-v6-spend-kept (code 258)";
+std::string Bound(unsigned int inputs)
+{
+    return strprintf("v6-multi-input-replaceable, %u witness v6 inputs with a lock time or a replacement signal (code 64)", inputs);
+}
+
+//! Counts what a coins cache asks of the view below it.
+struct CountingView : public CCoinsViewBacked {
+    mutable unsigned int nReads;
+    explicit CountingView(CCoinsView* base) : CCoinsViewBacked(base), nReads(0) {}
+    bool GetCoins(const uint256& txid, CCoins& coins) const
+    {
+        ++nReads;
+        return CCoinsViewBacked::GetCoins(txid, coins);
+    }
+    bool HaveCoins(const uint256& txid) const
+    {
+        ++nReads;
+        return CCoinsViewBacked::HaveCoins(txid);
+    }
+};
+
+//! Empties the chain state's cache and puts a counting view below it for the
+//! life of the object.
+struct ScopedCountedChainState {
+    CountingView counting;
+    ScopedCountedChainState() : counting(pcoinsdbview)
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(pcoinsTip->Flush());
+        pcoinsTip->SetBackend(counting);
+    }
+    ~ScopedCountedChainState()
+    {
+        LOCK(cs_main);
+        pcoinsTip->SetBackend(*pcoinsdbview);
+    }
+};
 
 valtype Sha256(const valtype& m)
 {
@@ -145,6 +193,14 @@ struct ScopedReplacement {
     const bool previous;
     explicit ScopedReplacement(bool value) : previous(fEnableReplacement) { fEnableReplacement = value; }
     ~ScopedReplacement() { fEnableReplacement = previous; }
+};
+
+//! Sets fRequireStandard for the life of the object and puts back what it
+//! found.
+struct ScopedRequireStandard {
+    const bool previous;
+    explicit ScopedRequireStandard(bool value) : previous(fRequireStandard) { fRequireStandard = value; }
+    ~ScopedRequireStandard() { fRequireStandard = previous; }
 };
 
 enum Branch { CLAIM, REFUND };
@@ -294,6 +350,46 @@ struct ReplacementSetup : public DilithiumChainSetup {
         BOOST_CHECK_MESSAGE(!v.accepted && v.reason.find(CONFLICT) != std::string::npos,
             what << " must be refused as a conflict; got: " << v.reason);
         BOOST_CHECK_MESSAGE(Pending(waiting) && !Pending(S), what << " must leave the waiting spend in the mempool");
+    }
+
+    //! `S` is refused with exactly `verdict` and does not enter the mempool.
+    void CheckRefusedWith(const CMutableTransaction& S, const std::string& verdict, const std::string& what)
+    {
+        const RelayVerdict v = Relay(S);
+        BOOST_CHECK_MESSAGE(!v.accepted && v.reason == verdict,
+            what << " must be refused with \"" << verdict << "\"; got: " << v.reason);
+        BOOST_CHECK_MESSAGE(!Pending(S), what << " must not enter the mempool");
+    }
+
+    //! A spend of contract output n waits in the mempool.
+    bool SpendWaits(unsigned int n) const
+    {
+        LOCK(mempool.cs);
+        return mempool.mapNextTx.find(COutPoint(F.GetHash(), n)) != mempool.mapNextTx.end();
+    }
+
+    //! The witness v6 outputs the mempool entry of `S` records.
+    std::vector<COutPoint> Recorded(const CMutableTransaction& S) const
+    {
+        LOCK(mempool.cs);
+        const CTxMemPool::txiter it = mempool.mapTx.find(S.GetHash());
+        BOOST_REQUIRE(it != mempool.mapTx.end());
+        return it->GetWitnessV6Prevouts();
+    }
+
+    //! Puts `S` in the mempool with no check, its entry holding the record of
+    //! the contract outputs it spends that acceptance would have written.
+    void Place(const CMutableTransaction& S, CAmount fee)
+    {
+        std::vector<COutPoint> vContracts;
+        for (const CTxIn& txin : S.vin) {
+            if (txin.prevout.hash == F.GetHash() && txin.prevout.n < nContracts)
+                vContracts.push_back(txin.prevout);
+        }
+        LOCK(cs_main);
+        mempool.addUnchecked(S.GetHash(), CTxMemPoolEntry(MakeTransactionRef(S), fee, GetTime(), 0.0,
+            chainActive.Height(), 0, false, 4, LockPoints(), vContracts));
+        BOOST_REQUIRE(Pending(S));
     }
 
     //! `S` is accepted and `replaced` leaves the mempool.
@@ -634,6 +730,309 @@ BOOST_AUTO_TEST_CASE(a_spend_of_the_contract_output_waits_after_the_claim_that_r
         << "; the spend of that input alone: " << second.reason
         << "; the refund waits: " << Pending(refund) << "; the claim waits: " << Pending(claim)
         << "; transactions in the mempool: " << mempool.size());
+}
+
+// The control of the case above. The claim with a second input does not
+// signal and sets no lock time. It takes the refund's place, keeps it against
+// a spend of its second input alone, which is refused as before the rule, and
+// is mined.
+BOOST_AUTO_TEST_CASE(a_claim_with_a_second_input_and_no_signal_keeps_its_place_and_is_mined)
+{
+    Fund(1, 1);
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0)}, 10 * LOW, NO_SIGNAL, 0);
+    CheckReplaces(claim, refund, "a claim with a second input that does not signal");
+    for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+        CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, sequence, 0), OPTED_OUT,
+            "a spend of the second input of a claim that does not signal");
+        BOOST_CHECK(Pending(claim));
+    }
+
+    const CBlock block = CreateAndProcessBlock({claim}, coinbaseSpk);
+    BOOST_CHECK_MESSAGE(chainActive.Tip()->GetBlockHash() == block.GetHash(), "the block with the claim must connect");
+    BOOST_CHECK(!Unspent(0));
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
+// Three sends after the refund. A claim of the contract output alone that
+// signals takes the refund's place. A second claim, with a witness v1 output
+// beside the contract output, takes the first claim's place by its signal.
+// The spend of that witness v1 output alone is refused, and the second claim
+// waits. The same for a refund that signals.
+BOOST_AUTO_TEST_CASE(after_three_sends_a_spend_of_the_contract_output_still_waits)
+{
+    Fund(1, 1);
+    for (const uint32_t refundSequence : {NO_SIGNAL, SIGNAL}) {
+        const CMutableTransaction refund = Spend(REFUND, {0}, LOW, refundSequence, REFUND_HEIGHT);
+        Waits(refund);
+
+        const CMutableTransaction alone = Spend(CLAIM, {0}, 4 * LOW, SIGNAL, 0);
+        CheckReplaces(alone, refund, "a claim of the contract output alone that signals");
+        const CMutableTransaction withSecond = Spend(CLAIM, {0, Plain(0)}, 40 * LOW, SIGNAL, 0);
+        CheckReplaces(withSecond, alone, "a claim with a second input over a claim that signals");
+
+        for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+            CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, sequence, 0), KEPT,
+                "the spend of the second input alone");
+            BOOST_CHECK_MESSAGE(Pending(withSecond) && SpendWaits(0), "a spend of the contract output must still wait");
+        }
+        BOOST_CHECK_EQUAL(mempool.size(), 1u);
+        mempool.clear();
+    }
+}
+
+// What replaced a refund before the rule replaces it still, whether the
+// refund signals or not: a refund that pays more, a claim that pays more, and
+// a claim that brings a confirmed witness v1 output for its fee, in either
+// order of its inputs and with or without a signal of its own.
+BOOST_AUTO_TEST_CASE(a_spend_of_the_contract_output_replaces_a_refund_as_before)
+{
+    Fund(1, 1);
+    const std::vector<unsigned int> orders[] = {{0, Plain(0)}, {Plain(0), 0}};
+    for (const uint32_t refundSequence : {NO_SIGNAL, SIGNAL}) {
+        const CMutableTransaction refund = Spend(REFUND, {0}, LOW, refundSequence, REFUND_HEIGHT);
+
+        Waits(refund);
+        const CMutableTransaction second = Spend(REFUND, {0}, 4 * LOW, refundSequence, REFUND_HEIGHT);
+        CheckReplaces(second, refund, "a refund that pays more");
+        CheckReplaces(Claim(0, HIGH), second, "a claim that pays more");
+        mempool.clear();
+
+        for (const uint32_t claimSequence : {NO_SIGNAL, SIGNAL}) {
+            for (const std::vector<unsigned int>& order : orders) {
+                Waits(refund);
+                CheckReplaces(Spend(CLAIM, order, 10 * LOW, claimSequence, 0), refund,
+                    "a claim with a confirmed fee input");
+                BOOST_CHECK(SpendWaits(0));
+                mempool.clear();
+            }
+        }
+    }
+}
+
+// A waiting spend of the contract output and of a witness v1 output is
+// contested through the witness v1 output alone, by a transaction that
+// signals and by one that does not. Each is refused and the waiting spend
+// stays: where the waiting spend signals, by the rule, and where it opts out
+// at that output, as before the rule. A spend of the contract output alone
+// that pays more still replaces the waiting spend that signals.
+BOOST_AUTO_TEST_CASE(a_waiting_spend_of_the_contract_output_is_not_contested_through_its_other_input)
+{
+    Fund(1, 1);
+    struct Form {
+        Branch branch;
+        uint32_t sequence;
+        uint32_t lockTime;
+        std::string verdict;
+        std::string name;
+    };
+    const Form forms[] = {
+        {CLAIM, SIGNAL, 0, KEPT, "a claim that signals"},
+        {REFUND, SIGNAL, (uint32_t)REFUND_HEIGHT, KEPT, "a refund that signals"},
+        {REFUND, NO_SIGNAL, (uint32_t)REFUND_HEIGHT, OPTED_OUT, "a refund that does not signal"},
+        {CLAIM, NO_SIGNAL, 0, OPTED_OUT, "a claim that does not signal"},
+    };
+    const std::vector<unsigned int> orders[] = {{0, Plain(0)}, {Plain(0), 0}};
+    for (const Form& form : forms) {
+        for (const std::vector<unsigned int>& order : orders) {
+            const CMutableTransaction waiting = Spend(form.branch, order, LOW, form.sequence, form.lockTime);
+            Waits(waiting);
+            for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+                CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, sequence, 0), form.verdict,
+                    "a spend of the second input of " + form.name);
+                BOOST_CHECK_MESSAGE(Pending(waiting) && SpendWaits(0), form.name << " must keep its place");
+            }
+            if (form.sequence == SIGNAL)
+                CheckReplaces(Claim(0, HIGH), waiting, "a claim of the contract output alone over " + form.name);
+            mempool.clear();
+        }
+    }
+}
+
+// The contract output need not be in a block for the rule: with the funding
+// transaction in the mempool, the record of a waiting spend holds the output
+// read from it.
+BOOST_AUTO_TEST_CASE(a_waiting_spend_of_an_output_that_waits_in_the_mempool_is_kept)
+{
+    Fund(1, 1, false);
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0)}, LOW, SIGNAL, 0);
+    Waits(claim);
+    CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), KEPT,
+        "a spend of the second input, both outputs unconfirmed,");
+    BOOST_CHECK(Pending(claim) && Pending(F));
+}
+
+// A transaction that spends two or more contract outputs is taken only with
+// a lock time of zero and no replacement signal. A lock time counts whether
+// the sequences leave it in force or switch it off, a signal on one input
+// counts, and outputs of another kind beside the contract outputs do not
+// change the count. A spend of one contract output is not read by the rule.
+BOOST_AUTO_TEST_CASE(a_spend_of_two_contract_outputs_is_taken_only_with_no_lock_time_and_no_signal)
+{
+    Fund(3, 1);
+
+    CheckRefusedWith(Spend(REFUND, {0, 1}, LOW, NO_SIGNAL, REFUND_HEIGHT), Bound(2),
+        "a refund of two contract outputs");
+    CheckRefusedWith(Spend(REFUND, {0, 1}, LOW, SIGNAL, REFUND_HEIGHT), Bound(2),
+        "a refund of two contract outputs that signals");
+    CheckRefusedWith(Spend(CLAIM, {0, 1}, LOW, SIGNAL, 0), Bound(2),
+        "a claim of two contract outputs that signals");
+    CheckRefusedWith(Spend(CLAIM, {0, 1}, LOW, NO_SIGNAL, 1), Bound(2),
+        "a claim of two contract outputs with a lock time in force");
+    CheckRefusedWith(Spend(CLAIM, {0, 1}, LOW, CTxIn::SEQUENCE_FINAL, 1), Bound(2),
+        "a claim of two contract outputs with a lock time its sequences switch off");
+    for (const unsigned int signalling : {0u, 1u}) {
+        // Refused before any script runs, so the signatures made before the
+        // sequence changed are not read.
+        CMutableTransaction oneSignals = Spend(CLAIM, {0, 1}, LOW, NO_SIGNAL, 0);
+        oneSignals.vin[signalling].nSequence = SIGNAL;
+        CheckRefusedWith(oneSignals, Bound(2), "a claim of two contract outputs with a signal on one input");
+    }
+    CheckRefusedWith(Spend(REFUND, {0, 1, 2}, LOW, NO_SIGNAL, REFUND_HEIGHT), Bound(3),
+        "a refund of three contract outputs");
+    CheckRefusedWith(Spend(REFUND, {0, Plain(0), 1}, LOW, NO_SIGNAL, REFUND_HEIGHT), Bound(2),
+        "a refund of two contract outputs with a witness v1 output between them");
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+
+    // The form that is taken: no lock time, and no input that signals.
+    for (const uint32_t sequence : {NO_SIGNAL, CTxIn::SEQUENCE_FINAL}) {
+        Waits(Spend(CLAIM, {0, 1}, LOW, sequence, 0));
+        mempool.clear();
+    }
+    Waits(Spend(CLAIM, {0, 1, 2}, LOW, NO_SIGNAL, 0));
+    mempool.clear();
+
+    // One contract output: a refund of each goes as a transaction of its own,
+    // and one with a witness v1 output beside it signals as it likes.
+    Waits(Refund(0, LOW));
+    Waits(Refund(1, LOW));
+    Waits(Spend(REFUND, {2, Plain(0)}, LOW, SIGNAL, REFUND_HEIGHT));
+    BOOST_CHECK_EQUAL(mempool.size(), 3u);
+}
+
+// The conflict rule does not rest on the rule above. No path of acceptance
+// leaves a spend of two contract outputs with a lock time in the mempool, so
+// one is placed there directly. It has no opt-out at either output, and a
+// claim of one of the two is refused, since the other would be left with no
+// spend. A claim of both replaces it.
+BOOST_AUTO_TEST_CASE(a_waiting_spend_of_two_contract_outputs_is_replaced_only_by_a_spend_of_both)
+{
+    Fund(2);
+    const CMutableTransaction refund = Spend(REFUND, {0, 1}, LOW, NO_SIGNAL, REFUND_HEIGHT);
+    CheckRefusedWith(refund, Bound(2), "a refund of two contract outputs");
+    Place(refund, LOW);
+
+    for (const unsigned int n : {0u, 1u}) {
+        CheckRefusedWith(Claim(n, HIGH), KEPT, "a claim of one of the two contract outputs");
+        BOOST_CHECK(Pending(refund) && SpendWaits(0) && SpendWaits(1));
+    }
+    const std::vector<unsigned int> orders[] = {{0, 1}, {1, 0}};
+    for (const std::vector<unsigned int>& order : orders) {
+        const CMutableTransaction both = Spend(CLAIM, order, HIGH, NO_SIGNAL, 0);
+        CheckReplaces(both, refund, "a claim of both contract outputs");
+        BOOST_CHECK(SpendWaits(0) && SpendWaits(1));
+        mempool.clear();
+        Place(refund, LOW);
+    }
+}
+
+// What acceptance records on a mempool entry: the contract outputs the
+// transaction spends, in the order of its inputs, and no output of another
+// kind.
+BOOST_AUTO_TEST_CASE(acceptance_records_the_contract_outputs_a_transaction_spends)
+{
+    Fund(3, 2);
+    const uint256 f = F.GetHash();
+
+    const CMutableTransaction mixed = Spend(CLAIM, {Plain(0), 0}, LOW, SIGNAL, 0);
+    Waits(mixed);
+    BOOST_CHECK(Recorded(mixed) == std::vector<COutPoint>(1, COutPoint(f, 0)));
+
+    const CMutableTransaction two = Spend(CLAIM, {2, 1}, LOW, NO_SIGNAL, 0);
+    Waits(two);
+    BOOST_CHECK(Recorded(two) == std::vector<COutPoint>({COutPoint(f, 2), COutPoint(f, 1)}));
+
+    const CMutableTransaction plain = Spend(REFUND, {Plain(1)}, LOW, NO_SIGNAL, 0);
+    Waits(plain);
+    BOOST_CHECK(Recorded(plain).empty());
+}
+
+// The cost of the conflict rule at the node. The outputs a waiting spend
+// spends are not read again when a transaction contests it: with the cache of
+// the chain state empty, a refusal by the rule asks nothing of the view below
+// the cache and leaves no entry in the cache. The accepted replacement that
+// follows shows that the count sees a read.
+BOOST_AUTO_TEST_CASE(the_conflict_rule_reads_nothing_from_the_chain_state)
+{
+    Fund(1, 2);
+    const CMutableTransaction waiting = Spend(CLAIM, {0, Plain(0), Plain(1)}, LOW, SIGNAL, 0);
+    Waits(waiting);
+
+    ScopedCountedChainState chainState;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(!pcoinsTip->HaveCoinsInCache(F.GetHash()));
+    }
+    CheckRefusedWith(Spend(REFUND, {Plain(1)}, HIGH, NO_SIGNAL, 0), KEPT,
+        "a spend of one witness v1 input of a waiting spend, with the cache empty,");
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(chainState.counting.nReads, 0u);
+        BOOST_CHECK_MESSAGE(!pcoinsTip->HaveCoinsInCache(F.GetHash()),
+            "a refusal by the rule must leave the funding transaction out of the coins cache");
+    }
+
+    CheckReplaces(Claim(0, HIGH), waiting, "a claim of the contract output alone");
+    BOOST_CHECK(chainState.counting.nReads > 0);
+}
+
+// The conflict rule follows the v6 deployment, as the lock-time rule does.
+// With the next block below the v6 height, a waiting spend that signals is
+// replaced through its witness v1 input, as it was before the rule.
+BOOST_AUTO_TEST_CASE(the_conflict_rule_waits_for_the_v6_height)
+{
+    Fund(1, 1);
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0)}, LOW, SIGNAL, 0);
+    Waits(claim);
+
+    ScopedV6ActivationHeight notScheduled(Consensus::BIP9Deployment::NOT_SCHEDULED);
+    CheckReplaces(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), claim,
+        "a spend of the second input while the v6 deployment is dormant");
+    BOOST_CHECK(!SpendWaits(0));
+}
+
+// The rule for two contract outputs follows the v6 deployment too. With the
+// next block below the v6 height, the refund of two contract outputs gets the
+// verdict it had: where relay requires standard transactions, the refusal of
+// a dormant witness version, and where it does not, as on regtest by default,
+// the mempool takes it.
+BOOST_AUTO_TEST_CASE(the_rule_for_two_contract_outputs_waits_for_the_v6_height)
+{
+    Fund(2);
+    const CMutableTransaction refund = Spend(REFUND, {0, 1}, LOW, NO_SIGNAL, REFUND_HEIGHT);
+    CheckRefusedWith(refund, Bound(2), "a refund of two contract outputs");
+
+    ScopedV6ActivationHeight notScheduled(Consensus::BIP9Deployment::NOT_SCHEDULED);
+    CheckRefusedWith(refund, "dormant-witness-version (code 64)",
+        "a refund of two contract outputs while the v6 deployment is dormant");
+    ScopedRequireStandard notRequired(false);
+    Waits(refund);
+}
+
+// With -mempoolreplacement=0 every conflict is refused before the rule reads
+// it, with the reason it had.
+BOOST_AUTO_TEST_CASE(with_replacement_switched_off_a_conflict_is_refused_as_before)
+{
+    Fund(1, 1);
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0)}, LOW, SIGNAL, 0);
+    Waits(claim);
+
+    ScopedReplacement off(false);
+    CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), OPTED_OUT,
+        "a spend of the second input with -mempoolreplacement=0");
+    BOOST_CHECK(Pending(claim));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

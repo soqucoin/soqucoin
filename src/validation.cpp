@@ -922,6 +922,44 @@ static bool CoinsViewIsAtTip()
     return pcoinsTip->GetBestBlock() == (pindexTip ? pindexTip->GetBlockHash() : uint256());
 }
 
+/** True when the script is a witness v6 program of 32 bytes. */
+static bool IsWitnessV6Program(const CScript& scriptPubKey)
+{
+    int witnessVersion = 0;
+    std::vector<unsigned char> witnessProgram;
+    return scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 6 && witnessProgram.size() == 32;
+}
+
+/**
+ * The outputs a transaction spends that are witness v6 programs of 32 bytes,
+ * in the order of its inputs. `mapInputs` holds every input of the
+ * transaction, so nothing is read from the chain state here.
+ */
+static std::vector<COutPoint> WitnessV6Prevouts(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+{
+    std::vector<COutPoint> vPrevouts;
+    BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+        if (IsWitnessV6Program(mapInputs.GetOutputFor(txin).scriptPubKey))
+            vPrevouts.push_back(txin.prevout);
+    }
+    return vPrevouts;
+}
+
+/**
+ * True when an input of the transaction signals replacement: a sequence below
+ * 0xfffffffe, the test the conflict loop of AcceptToMemoryPoolWorker applies
+ * to a waiting transaction.
+ */
+static bool SignalsReplacement(const CTransaction& tx)
+{
+    BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+        if (txin.nSequence < std::numeric_limits<unsigned int>::max() - 1)
+            return true;
+    }
+    return false;
+}
+
 /**
  * True when the output `prevout` names is a witness v6 program of 32 bytes.
  * The output is read where AcceptToMemoryPoolWorker reads the inputs of a
@@ -948,12 +986,7 @@ static bool IsWitnessV6Output(const COutPoint& prevout, const CTxMemPool& pool, 
         if (coins && coins->IsAvailable(prevout.n))
             scriptPubKey = &coins->vout[prevout.n].scriptPubKey;
     }
-    if (!scriptPubKey)
-        return false;
-    int witnessVersion = 0;
-    std::vector<unsigned char> witnessProgram;
-    return scriptPubKey->IsWitnessProgram(witnessVersion, witnessProgram) &&
-           witnessVersion == 6 && witnessProgram.size() == 32;
+    return scriptPubKey != nullptr && IsWitnessV6Program(*scriptPubKey);
 }
 
 bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx, bool fLimitFree, bool* pfMissingInputs, int64_t nAcceptTime, std::list<CTransactionRef>* plTxnReplaced, bool fOverrideMempoolLimit, const CAmount& nAbsurdFee, std::vector<uint256>& vHashTxnToUncache)
@@ -1044,10 +1077,11 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     // no lock time keeps the opt-out.
                     //
                     // The output read is the one contested: the conflicting
-                    // transaction's other inputs do not enter the verdict.
+                    // transaction's other inputs do not enter this verdict.
                     // Each contested output of a conflict is read, so the
                     // verdict is the same in any order of this transaction's
-                    // inputs. The fee rules below apply as to any replacement.
+                    // inputs. The rule after this loop and the fee rules
+                    // below apply as to any replacement.
                     if (fReplacementOptOut) {
                         if (!fEnableReplacement || ptxConflicting->nLockTime == 0 ||
                             !(activeWitnessVersions & WitnessVersionBit(6)))
@@ -1065,6 +1099,40 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         BOOST_FOREACH (const uint256& hashOptedOut, setOptedOut) {
             if (!setConflicts.count(hashOptedOut))
                 return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+        }
+
+        // A transaction that takes the place of a waiting spend of a witness
+        // v6 output spends that output too, while the v6 rules are active for
+        // the next block. Every conflict above is read, whichever rule made
+        // it replaceable, its own signal or its lock time, and every v6
+        // output it spends, so a conflict reached through an input of another
+        // kind is refused and the waiting spend keeps its place. After a
+        // replacement a spend of the v6 output still waits.
+        //
+        // The v6 outputs a waiting transaction spends were recorded on its
+        // mempool entry when it was accepted, so nothing is read from the
+        // chain state here, and the verdict is the same in any order of this
+        // transaction's inputs. No script has run, the sender is not scored,
+        // and the code is the internal one of txn-mempool-conflict, so no
+        // reject message is sent.
+        if (activeWitnessVersions & WitnessVersionBit(6)) {
+            std::set<COutPoint> setSpent;
+            BOOST_FOREACH (const uint256& hashConflicting, setConflicts) {
+                const CTxMemPool::txiter itConflicting = pool.mapTx.find(hashConflicting);
+                if (itConflicting == pool.mapTx.end())
+                    continue;
+                const std::vector<COutPoint>& vKept = itConflicting->GetWitnessV6Prevouts();
+                if (vKept.empty())
+                    continue;
+                if (setSpent.empty()) {
+                    BOOST_FOREACH (const CTxIn& txin, tx.vin)
+                        setSpent.insert(txin.prevout);
+                }
+                BOOST_FOREACH (const COutPoint& kept, vKept) {
+                    if (!setSpent.count(kept))
+                        return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict-v6-spend-kept");
+                }
+            }
         }
     }
 
@@ -1132,6 +1200,25 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // release relays such a spend.
         if (fRequireStandard && SpendsDormantWitnessProgram(tx, view, activeWitnessVersions))
             return state.DoS(0, false, REJECT_NONSTANDARD, "dormant-witness-version");
+
+        // The witness v6 outputs this transaction spends, kept on its mempool
+        // entry for the conflict rule above.
+        const std::vector<COutPoint> vWitnessV6Prevouts = WitnessV6Prevouts(tx, view);
+
+        // A transaction that spends two or more witness v6 outputs is taken
+        // only with a lock time of zero and no replacement signal, while the
+        // v6 rules are active for the next block. That is the form that opts
+        // out of replacement, so a waiting spend of several v6 outputs is
+        // never replaced, and a waiting spend that can be replaced spends one
+        // v6 output at most: the conflict rule above then asks of its
+        // replacement that one output and no other. A refund of two contract
+        // outputs goes as one transaction for each. The rule is the
+        // mempool's alone and applies at every network setting, as the
+        // conflict rules do. No script has run and the sender is not scored.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && vWitnessV6Prevouts.size() >= 2 &&
+            (tx.nLockTime != 0 || SignalsReplacement(tx)))
+            return state.DoS(0, false, REJECT_NONSTANDARD, "v6-multi-input-replaceable", false,
+                strprintf("%u witness v6 inputs with a lock time or a replacement signal", (unsigned int)vWitnessV6Prevouts.size()));
 
         // A scriptSig on an input that spends a witness program. No signature
         // of such a spend covers the scriptSig and the transaction id does,
@@ -1672,7 +1759,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         }
 
         CTxMemPoolEntry entry(ptx, nFees, nAcceptTime, dPriority, chainActive.Height(),
-            inChainInputValue, fSpendsCoinbase, nSigOpsCost, lp);
+            inChainInputValue, fSpendsCoinbase, nSigOpsCost, lp, vWitnessV6Prevouts);
         unsigned int nSize = entry.GetTxSize();
 
         // Check that the transaction doesn't have an excessive number of
