@@ -187,7 +187,8 @@ A script that starts with `OP_2` in another form is left alone. A bare 2-of-n
 multisig is one such script.
 
 Relay on mainnet and stagenet already refuses a transaction with such an
-output. A miner on a 2.7.0 node needs to change nothing.
+output. On testnet and regtest the mempool now refuses such a transaction with
+the same reason. A miner on a 2.7.0 node needs to change nothing.
 
 ### Relay rules
 
