@@ -3135,6 +3135,14 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
             // Count USDSOQ outputs being removed (reverses mints)
             for (const auto& txout : tx.vout) {
                 if (txout.IsUSDSOQ()) {
+                    // These are the terms ConnectBlock summed, so a block it
+                    // connected under its own check of the sum fits here too.
+                    // A sum that does not fit has no amount to take back: the
+                    // disconnect fails before the counter is touched.
+                    if (AmountSumOverflows(nUSDSOQReversedMint, txout.nValue)) {
+                        error("DisconnectBlock(): the USDSOQ minted in block %d does not fit a CAmount", pindex->nHeight);
+                        return state.Error("disconnect-usdsoq-mint-sum-overflow");
+                    }
                     nUSDSOQReversedMint += txout.nValue;
                 }
             }
@@ -3157,6 +3165,10 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
                         // TOGETHER, or a v10 burn would inflate total_burned
                         // permanently on reorg.
                         if (restoredOut.IsAnyUSDSOQ()) {
+                            if (AmountSumOverflows(nUSDSOQReversedBurn, restoredOut.nValue)) {
+                                error("DisconnectBlock(): the USDSOQ burned in block %d does not fit a CAmount", pindex->nHeight);
+                                return state.Error("disconnect-usdsoq-burn-sum-overflow");
+                            }
                             nUSDSOQReversedBurn += restoredOut.nValue;
                         }
                     }
@@ -3426,6 +3438,11 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
 
             for (const auto& txout : tx.vout) {
                 if (txout.IsBTCSOQ()) {
+                    // As for USDSOQ above: checked before each add.
+                    if (AmountSumOverflows(nBTCSOQReversedMint, txout.nValue)) {
+                        error("DisconnectBlock(): the BTCSOQ minted in block %d does not fit a CAmount", pindex->nHeight);
+                        return state.Error("disconnect-btcsoq-mint-sum-overflow");
+                    }
                     nBTCSOQReversedMint += txout.nValue;
                 }
             }
@@ -3435,6 +3452,10 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
                     if (j < txundo.vprevout.size()) {
                         const CTxOut& restoredOut = txundo.vprevout[j].txout;
                         if (restoredOut.IsBTCSOQ()) {
+                            if (AmountSumOverflows(nBTCSOQReversedBurn, restoredOut.nValue)) {
+                                error("DisconnectBlock(): the BTCSOQ burned in block %d does not fit a CAmount", pindex->nHeight);
+                                return state.Error("disconnect-btcsoq-burn-sum-overflow");
+                            }
                             nBTCSOQReversedBurn += restoredOut.nValue;
                         }
                     }
@@ -4949,6 +4970,14 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     // boundary, which is exactly what GENIUS Act §4(a)(2) auditability
                     // requires.
                     if (isAuthorityTx && txout.IsTransparent()) {
+                        // Mint range-checks the block's total. The total is a
+                        // sum over the block's authority transactions, each
+                        // bounded by MAX_MONEY, so it is checked before each
+                        // add: five transactions can carry it past a CAmount.
+                        if (AmountSumOverflows(nUSDSOQMinted, txout.nValue))
+                            return state.DoS(100,
+                                error("ConnectBlock(): the USDSOQ minted in block %d does not fit a CAmount", pindex->nHeight),
+                                REJECT_INVALID, "bad-usdsoq-mint-sum-overflow");
                         nUSDSOQMinted += txout.nValue;
                     }
                 }
@@ -4992,6 +5021,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                     tx.vin[j].prevout.hash.ToString(), tx.vin[j].prevout.n),
                                 REJECT_INVALID, "bad-txns-usdsoq-conf-input");
                         }
+                        if (AmountSumOverflows(nUSDSOQBurned, prevOut.nValue))
+                            return state.DoS(100,
+                                error("ConnectBlock(): the USDSOQ burned in block %d does not fit a CAmount", pindex->nHeight),
+                                REJECT_INVALID, "bad-usdsoq-burn-sum-overflow");
                         nUSDSOQBurned += prevOut.nValue;
                     }
                 }
@@ -5546,7 +5579,18 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
             // 7. Supply accounting — authority txs only (BUG-19/BUG-20 class:
             //    plain transfers are supply-neutral and never counted).
+            //    Each sum is checked before the add, as for USDSOQ. The
+            //    payload cap on one mint or burn keeps a block's sums far
+            //    below a CAmount today; the checks do not rest on it.
+            if (AmountSumOverflows(nBTCSOQMinted, nTxV8Out))
+                return state.DoS(100,
+                    error("ConnectBlock(): the BTCSOQ minted in block %d does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-btcsoq-mint-sum-overflow");
             nBTCSOQMinted += nTxV8Out;
+            if (AmountSumOverflows(nBTCSOQBurned, nTxV8In))
+                return state.DoS(100,
+                    error("ConnectBlock(): the BTCSOQ burned in block %d does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-btcsoq-burn-sum-overflow");
             nBTCSOQBurned += nTxV8In;
         }
 
