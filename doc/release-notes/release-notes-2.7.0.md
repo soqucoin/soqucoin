@@ -196,14 +196,22 @@ is required, as on mainnet and stagenet.
 - A waiting spend of a version 6 output that sets a lock time can be
   replaced. The fee rules of replacement decide. A spend with a lock time of
   zero keeps its opt-out. The rule holds while version 6 is active.
-- A replacement of a waiting version 6 spend must spend that output too. One
-  that conflicts through another input is refused with
+- A transaction that conflicts with a waiting version 6 spend must spend that
+  output too. One that conflicts through another input is refused with
   `txn-mempool-conflict-v6-spend-kept`. A transaction that spends two or more
   version 6 outputs needs a lock time of zero. None of its inputs may signal
   replacement. Any other form is refused with `v6-multi-input-replaceable`.
   Send a refund of two contracts as one transaction for each output. Both
   rules hold while version 6 is active. A peer that sends such a transaction
   gets no score.
+- A version 6 spend may not spend an output of a mempool transaction. One
+  form is still accepted. The mempool transaction made every version 6 output
+  the spend takes. Any other form is refused with `v6-unconfirmed-input`. A
+  spend below another transaction leaves the mempool when that transaction is
+  replaced. The version 6 output would then have no waiting spend. Pay the fee
+  of a contract spend from the contract amount or a confirmed coin. The rule
+  holds while version 6 is active. A peer that sends such a transaction gets
+  no score.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.
