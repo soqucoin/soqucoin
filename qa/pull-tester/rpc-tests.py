@@ -149,7 +149,7 @@ testScripts = [
     'merkle_blocks.py',
     'receivedby.py',
     'abandonconflict.py',
-    # 'bip68-112-113-p2p.py',  # out until regtest's CSV deployment can activate (src/chainparams.cpp:1034-1036; bead 9wz1e)
+    'bip68-112-113-p2p.py',
     'rawtransactions.py',
     'reindex.py',
     'p2p-addr.py',
@@ -226,7 +226,7 @@ testScriptsExt = [
     'getblocktemplate_longpoll.py',
     'p2p-timeouts.py',
     # vv Tests less than 60s vv
-    # 'bip9-softforks.py',  # drives CSV by BIP9 signalling: always active on the live networks, never active on regtest (src/chainparams.cpp:274-276, :1034-1036; bead 9wz1e)
+    # 'bip9-softforks.py',  # drives CSV by BIP9 signalling: CSV is always active on every network (src/chainparams.cpp:277, :782, :1042, :1380)
     'p2p-feefilter.py',
     'rpcbind_test.py',
     # vv Tests less than 30s vv
