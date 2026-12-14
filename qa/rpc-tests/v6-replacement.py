@@ -53,6 +53,10 @@
 # first, does not keep the claim out.
 # Section 18: what testmempoolaccept leaves of a waiting refund when it is
 # given a claim.
+# Section 19: the three rules on the orphan path: a transaction that arrives
+# before the one that makes an input of it is judged when that one arrives.
+# Section 20: a block that holds a refund is disconnected, with a spend of
+# the refund's output waiting in the mempool and with one in the same block.
 #
 
 import hashlib
@@ -64,9 +68,9 @@ from test_framework.authproxy import JSONRPCException
 from test_framework.util import (assert_equal, assert_raises_jsonrpc, bytes_to_hex_str, connect_nodes_bi,
                                  hex_str_to_bytes, p2p_port, start_node, start_nodes, stop_node, sync_blocks)
 from test_framework.mininode import (COIN, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, FromHex,
-                                     NetworkThread, NodeConn, SingleNodeConnCB, msg_witness_tx,
+                                     NetworkThread, NodeConn, SingleNodeConnCB, msg_witness_tx, ser_uint256,
                                      wait_until, NODE_NETWORK, NODE_WITNESS)
-from test_framework.blocktools import create_block, create_coinbase
+from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
 from test_framework.script import (CScript, OP_1, OP_6, OP_CHECKLOCKTIMEVERIFY, OP_DROP, OP_ELSE, OP_ENDIF,
                                    OP_IF)
 
@@ -114,10 +118,14 @@ class Peer(SingleNodeConnCB):
     def __init__(self):
         super().__init__()
         self.rejects = []
+        self.asked = []
         self.closed = False
 
     def on_reject(self, conn, message):
         self.rejects.append((message.code, message.reason, message.data))
+
+    def on_getdata(self, conn, message):
+        self.asked.extend(inv.hash for inv in message.inv)
 
     def on_close(self, conn):
         self.closed = True
@@ -159,13 +167,13 @@ class V6ReplacementTest(BitcoinTestFramework):
         assert self.used <= OUTPUTS
         return self.used - 1
 
-    def spend(self, n, selector, fee, lock_time, sequence=NO_SIGNAL, pay_to=PLAIN_OUTPUT):
-        """Spends output n of the funding transaction to one output with the
-        witness [selector] [witnessScript] [trailer]."""
+    def spend(self, n, selector, fee, lock_time, sequence=NO_SIGNAL, pay_to=PLAIN_OUTPUT, funding=None):
+        """Spends output n of the funding transaction, or of `funding`, to
+        one output with the witness [selector] [witnessScript] [trailer]."""
         tx = CTransaction()
         tx.nVersion = 2
         tx.nLockTime = lock_time
-        tx.vin.append(CTxIn(COutPoint(self.funding.sha256, n), b'', sequence))
+        tx.vin.append(CTxIn(COutPoint((funding or self.funding).sha256, n), b'', sequence))
         tx.vout.append(CTxOut(FUNDED - fee, pay_to))
         witness = CTxInWitness()
         witness.scriptWitness.stack = [selector, WITNESS_SCRIPT, TRAILER]
@@ -199,17 +207,21 @@ class V6ReplacementTest(BitcoinTestFramework):
         """The fee of a spend of one v6 output at `rate` base units a virtual byte."""
         return rate * self.size
 
-    def claim_with_coin(self, n, coin, fee, sequence=SIGNAL):
+    def claim_with_coin(self, n, coin, fee, sequence=SIGNAL, parent=None):
         """A claim of output n that spends an output of the first node's
         wallet beside it. The wallet signs its own input, and the contract's
-        needs no signature."""
+        needs no signature. `parent` is the transaction that makes the coin,
+        where the node does not hold it yet."""
         coin_value = int(coin['amount'] * COIN)
         unsigned = CTransaction()
         unsigned.nVersion = 2
         unsigned.vin.append(CTxIn(COutPoint(self.funding.sha256, n), b'', sequence))
         unsigned.vin.append(CTxIn(COutPoint(int(coin['txid'], 16), coin['vout']), b'', sequence))
         unsigned.vout.append(CTxOut(FUNDED + coin_value - fee, PLAIN_OUTPUT))
-        tx = FromHex(CTransaction(), self.nodes[0].signrawtransaction(bytes_to_hex_str(unsigned.serialize()))['hex'])
+        known = [] if parent is None else [{"txid": parent.hash, "vout": coin['vout'], "amount": coin['amount'],
+                                            "scriptPubKey": bytes_to_hex_str(parent.vout[coin['vout']].scriptPubKey)}]
+        tx = FromHex(CTransaction(),
+                     self.nodes[0].signrawtransaction(bytes_to_hex_str(unsigned.serialize()), known)['hex'])
         assert len(tx.wit.vtxinwit[1].scriptWitness.stack) > 0
         tx.wit.vtxinwit[0].scriptWitness.stack = [b'\x01', WITNESS_SCRIPT, TRAILER]
         tx.rehash()
@@ -260,7 +272,56 @@ class V6ReplacementTest(BitcoinTestFramework):
         tx.rehash()
         return tx
 
+    def wallet_funding(self, coin):
+        """A spend of `coin`, an output of the first node's wallet, that the
+        wallet signs: output 0 is a v6 output of FUNDED, and the rest less a
+        fee of HIGH returns to the wallet."""
+        change = int(coin['amount'] * COIN) - FUNDED - HIGH
+        assert change > 0
+        unsigned = CTransaction()
+        unsigned.nVersion = 2
+        unsigned.vin.append(CTxIn(COutPoint(int(coin['txid'], 16), coin['vout']), b'', 0xffffffff))
+        unsigned.vout.append(CTxOut(FUNDED, V6_OUTPUT))
+        unsigned.vout.append(CTxOut(change, self.wallet_script()))
+        signed = self.nodes[0].signrawtransaction(bytes_to_hex_str(unsigned.serialize()))
+        assert signed['complete']
+        tx = FromHex(CTransaction(), signed['hex'])
+        tx.rehash()
+        return tx
+
+    def block_with(self, txs):
+        """A block on the first node's tip that holds `txs`."""
+        first = self.nodes[0]
+        tip = first.getblockheader(first.getbestblockhash())
+        block = create_block(int(tip['hash'], 16), create_coinbase(tip['height'] + 1),
+                             max(int(time.time()), tip['mediantime'] + 1))
+        block.nVersion = 4
+        block.nBits = int(tip['bits'], 16)
+        block.vtx.extend(txs)
+        block.hashMerkleRoot = block.calc_merkle_root()
+        add_witness_commitment(block)
+        block.solve()
+        return block
+
     # The nodes.
+
+    def orphans_then(self, orphans, parent):
+        """The peer sends the first node `orphans`, each of which spends an
+        output of `parent`, a transaction the node does not hold. The node
+        takes none into its mempool and asks the peer for `parent`. The peer
+        then sends it. The node answers a ping only once it has judged every
+        orphan the arrival freed, so each is judged when this returns."""
+        first = self.nodes[0]
+        pool = first.getrawmempool()
+        for tx in orphans:
+            self.peer.send_and_ping(msg_witness_tx(tx))
+        assert_equal(first.getrawmempool(), pool)
+        assert wait_until(lambda: parent.sha256 in self.peer.asked, timeout=60), \
+            "the first node did not ask for %s" % parent.hash
+        self.peer.send_and_ping(msg_witness_tx(parent))
+        assert self.peer.sync_with_ping()
+        assert not self.peer.closed
+        assert_equal(sum(self.scores(first)), 0)
 
     def send(self, node, tx):
         assert_equal(node.sendrawtransaction(bytes_to_hex_str(tx.serialize_with_witness())), tx.hash)
@@ -362,7 +423,8 @@ class V6ReplacementTest(BitcoinTestFramework):
         sections = [self.section_1, self.section_2_to_4, self.section_2_to_4, self.section_2_to_4,
                     self.section_5, self.section_6, self.section_7, self.section_8, self.section_9,
                     self.section_10, self.section_11, self.section_12, self.section_13, self.section_14,
-                    self.section_15, self.section_16, self.section_17, self.section_18]
+                    self.section_15, self.section_16, self.section_17, self.section_18, self.section_19,
+                    self.section_20]
         ran = []
         for number, section in enumerate(sections, 1):
             if number >= self.options.from_section and section not in ran:
@@ -839,6 +901,109 @@ class V6ReplacementTest(BitcoinTestFramework):
         self.send(first, refund)
         self.wait_for_pools([refund])
         self.mine(second, [refund])
+
+    def section_19(self):
+        first, second = self.nodes[0], self.nodes[1]
+        # 19. The orphan path. A peer sends the first node a transaction
+        #     before the one that makes an input of it. The node keeps it
+        #     out of its mempool, asks for the missing transaction, and
+        #     judges the first when the second arrives.
+        #     Rule (iii): a spend of a refund's output arrives before the
+        #     refund. The refund then waits alone on every node.
+        #     Rule (i): a claim that brings an output of a wallet spend
+        #     arrives before that spend. The wallet spend then waits alone.
+        #     Rule (ii): a refund and a claim of a v6 output arrive before
+        #     the transaction that makes the output. The node judges the two
+        #     in the order of their ids, and the claim's fee is chosen for
+        #     each order. Judged after the refund, the claim pays less and
+        #     takes its place. Judged before it, the claim signals and the
+        #     refund that pays more does not take its place. The claim waits
+        #     on every node in each order.
+        #     The peer has no score and stays connected.
+        n = self.output()
+        refund = self.refund(n, self.at(REFUND_RATE), pay_to=self.wallet_script())
+        below = self.wallet_child(refund, Decimal(LOW) / COIN)
+        self.orphans_then([below], refund)
+        self.wait_for_pools([refund])
+        self.mine(second, [refund])
+
+        n = self.output()
+        wallet_spend, coin = self.wallet_spend(first.listunspent()[0], Decimal("0.1"))
+        fee_claim = self.claim_with_coin(n, coin, HIGH, parent=wallet_spend)
+        self.orphans_then([fee_claim], wallet_spend)
+        self.wait_for_pools([wallet_spend])
+        self.mine(second, [wallet_spend])
+
+        below_refund_rate = REFUND_RATE - 101
+        assert below_refund_rate >= 1000
+        for claim_first in (False, True):
+            funding = self.wallet_funding(max(first.listunspent(), key=lambda coin: coin['amount']))
+            refund = self.spend(0, b'', self.at(REFUND_RATE), LOCK_HEIGHT, funding=funding)
+            fee = self.at(below_refund_rate)
+            claim = self.spend(0, b'\x01', fee, 0, SIGNAL, funding=funding)
+            while (ser_uint256(claim.sha256) < ser_uint256(refund.sha256)) != claim_first:
+                fee += 1
+                claim = self.spend(0, b'\x01', fee, 0, SIGNAL, funding=funding)
+            assert fee < self.at(REFUND_RATE)
+            self.orphans_then([refund, claim], funding)
+            self.wait_for_pools([funding, claim])
+            self.mine(second, [funding, claim])
+
+    def section_20(self):
+        first, second, third = self.nodes
+        # 20. A block that holds a refund is disconnected. The refund pays
+        #     the first node's wallet.
+        #     A spend of the refund's output is sent once a block holds the
+        #     refund, and every node takes it. Every node then disconnects
+        #     the block: the refund returns to the mempool above the spend
+        #     that waited. The node between is stopped and started, and loads
+        #     the refund alone from its mempool.dat. A claim at the relay
+        #     floor takes the place of the refund and of the spend below it
+        #     on every node, and is mined.
+        #     The refund and a spend of its output in one block: every node
+        #     disconnects it, and the refund returns alone. A claim at the
+        #     relay floor takes its place and is mined.
+        n = self.output()
+        refund = self.refund(n, self.at(REFUND_RATE), pay_to=self.wallet_script())
+        self.send(first, refund)
+        self.wait_for_pools([refund])
+        mined = self.mine(second, [refund])
+        below = self.wallet_child(refund, 1)
+        self.send(first, below)
+        self.wait_for_pools([below])
+        for node in self.nodes:
+            node.invalidateblock(mined)
+        self.wait_for_pools([refund, below])
+        loaded = "Imported mempool transactions from disk: 1 successes, 1 failed, 0 expired"
+        before = self.debug_log(1).count(loaded)
+        stop_node(second, 1)
+        second = self.nodes[1] = start_node(1, self.options.tmpdir, ARGS)
+        assert wait_until(lambda: self.debug_log(1).count(loaded) == before + 1, timeout=60), \
+            "the second node did not log: " + loaded
+        assert_equal(second.getrawmempool(), [refund.hash])
+        self.join(0, 1)
+        self.join(1, 2)
+        floor_claim = self.claim(n, self.at(FLOOR_RATE))
+        self.send(third, floor_claim)
+        self.wait_for_pools([floor_claim])
+        self.mine(third, [floor_claim])
+
+        n = self.output()
+        refund = self.refund(n, self.at(REFUND_RATE), pay_to=self.wallet_script())
+        below = self.wallet_child(refund, 1)
+        block = self.block_with([refund, below])
+        assert_equal(first.submitblock(bytes_to_hex_str(block.serialize(True))), None)
+        sync_blocks(self.nodes)
+        for node in self.nodes:
+            assert_equal(node.getbestblockhash(), block.hash)
+            assert_equal(node.getrawmempool(), [])
+        for node in self.nodes:
+            node.invalidateblock(block.hash)
+        self.wait_for_pools([refund])
+        floor_claim = self.claim(n, self.at(FLOOR_RATE))
+        self.send(third, floor_claim)
+        self.wait_for_pools([floor_claim])
+        self.mine(third, [floor_claim])
 
 
 if __name__ == '__main__':
