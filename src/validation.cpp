@@ -989,6 +989,28 @@ static bool IsWitnessV6Output(const COutPoint& prevout, const CTxMemPool& pool, 
     return scriptPubKey != nullptr && IsWitnessV6Program(*scriptPubKey);
 }
 
+/**
+ * True when a block at nHeight is refused for an output of this transaction
+ * under the creation rule of witness version 2: the 34-byte form OP_2 <32> at
+ * every height, and from the height of the witness version 6 deployments
+ * every encoding (CScript::IsWitnessV2OutputOfAnyEncoding). One function for
+ * both readers: ConnectBlock, with the height of the block it connects, and
+ * AcceptToMemoryPoolWorker, with the height of the next block. The reasons
+ * for the rule are at ConnectBlock's call.
+ */
+static bool CreatesWitnessV2Output(const CTransaction& tx, int nHeight, const Consensus::Params& consensusParams)
+{
+    const bool fAnyV2Encoding = Consensus::DeploymentActiveAtHeight(nHeight, consensusParams, WITNESS_V6_DEPLOYMENTS[0]);
+    for (const CTxOut& txout : tx.vout) {
+        const CScript& spk = txout.scriptPubKey;
+        // The one shape every Soqucoin witness version uses: OP_N <32>.
+        if ((spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) ||
+            (fAnyV2Encoding && spk.IsWitnessV2OutputOfAnyEncoding()))
+            return true;
+    }
+    return false;
+}
+
 bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx, bool fLimitFree, bool* pfMissingInputs, int64_t nAcceptTime, std::list<CTransactionRef>* plTxnReplaced, bool fOverrideMempoolLimit, const CAmount& nAbsurdFee, std::vector<uint256>& vHashTxnToUncache)
 {
     const CTransaction& tx = *ptx;
@@ -1018,6 +1040,21 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
     std::string reason;
     if (fRequireStandard && !IsStandardTx(tx, reason, activeWitnessVersions))
         return state.DoS(0, false, REJECT_NONSTANDARD, reason);
+
+    // An output the next block would refuse under the creation rule of
+    // witness version 2 (ConnectBlock). Where standardness is required the
+    // check above has refused every such output, with its own reason, and
+    // this line changes no verdict. Where it is not (testnet, regtest) this
+    // is the refusal: without it the transaction entered the mempool, the
+    // node put it in its own template, and CreateNewBlock failed the validity
+    // check of that template for as long as the transaction stayed. No score:
+    // where standardness is not required a node of an earlier release takes
+    // such a transaction and relays it. Bead 36326.
+    {
+        const int nNextHeight = chainActive.Height() + 1;
+        if (CreatesWitnessV2Output(tx, nNextHeight, Params().GetConsensus(nNextHeight)))
+            return state.DoS(0, false, REJECT_INVALID, "bad-txns-witness-version-not-active");
+    }
 
     // Only accept nLockTime-using transactions that can be mined in the next
     // block; we don't want our mempool filled up with transactions that can't
@@ -4368,18 +4405,29 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     // confirmed would be spendable by anybody, and DEPLOYMENT_CHECKPATAGG is
     // ALWAYS_ACTIVE, so unfundability is the control and it must not depend on
     // a deployment. Ruled 2026-08-31; bead pat-v2-anyone-can-spend-ae6u.
+    //
+    // That rule reads the 34-byte form, the one form a spend can name. From
+    // the height of the witness version 6 deployments a v2 output is refused
+    // in every encoding: OP_2 and one push of 2 to 40 bytes, whatever opcode
+    // writes the push (CScript::IsWitnessV2OutputOfAnyEncoding). VerifyScript
+    // classifies an output by the 34-byte form alone, so another encoding of
+    // v2 connected below that height and no spend of it verifies. The wider
+    // rule keeps the creation side from depending on how the spend side reads
+    // a script. It takes its height from an existing deployment and adds no
+    // constant; the 34-byte rule reads no height, as before. A script that
+    // starts with OP_2 and is not of that form, a bare multisig among them,
+    // is not a v2 output. Bead 1soz.
+    //
+    // The rule is CreatesWitnessV2Output. The mempool reads the same function
+    // at the height of the next block and gives the refusal no score
+    // (AcceptToMemoryPoolWorker, bead 36326).
     // =========================================================================
     for (unsigned int i = 0; i < block.vtx.size(); i++) {
-        const CTransaction& tx = *(block.vtx[i]);
-        for (const auto& txout : tx.vout) {
-            const CScript& spk = txout.scriptPubKey;
-            // The one shape every Soqucoin witness version uses: OP_N <32>.
-            if (spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) {
-                return state.DoS(100,
-                    error("ConnectBlock(): witness v2 output in block %d — PAT is not an output type",
-                          pindex->nHeight),
-                    REJECT_INVALID, "bad-txns-witness-version-not-active");
-            }
+        if (CreatesWitnessV2Output(*(block.vtx[i]), pindex->nHeight, consensus)) {
+            return state.DoS(100,
+                error("ConnectBlock(): witness v2 output in block %d — PAT is not an output type",
+                      pindex->nHeight),
+                REJECT_INVALID, "bad-txns-witness-version-not-active");
         }
     }
 

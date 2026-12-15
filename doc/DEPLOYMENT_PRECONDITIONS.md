@@ -138,6 +138,15 @@ permanently unfundable at consensus, unconditionally and not gated on this
 deployment** (the v2 creation rule in `ConnectBlock`). Read the flag as "the
 PAT commitment rules are in force", never as a witness-version gate.
 
+The creation rule reads the 34-byte form, `OP_2` and a 32-byte push, at every
+height. From the height of the three witness v6 deployments it also reads every
+other encoding of a v2 output: `OP_2` followed by one push of 2 to 40 bytes and
+nothing after it, written with any push opcode
+(`CScript::IsWitnessV2OutputOfAnyEncoding`). Below that height a block could
+hold such an output, and no spend of it could verify. A script that starts with
+`OP_2` in another form is not a v2 output. A bare 2-of-n multisig is one such
+script.
+
 The reason is recorded because it is counter-intuitive: the v2 spend path binds
 neither the witness program nor the sighash, and PAT by design verifies no
 signature — only the internal consistency of witness-supplied 32-byte tuples. So
