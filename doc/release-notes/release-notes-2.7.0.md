@@ -219,25 +219,59 @@ is required, as on mainnet and stagenet.
   `0x00` followed by a 1,312-byte key.
 - The mempool prices a version 6 input's sigops with the next block's flags.
   Before, it priced them at zero.
-- A waiting spend of a version 6 output that sets a lock time can be
-  replaced. The fee rules of replacement decide. A spend with a lock time of
-  zero keeps its opt-out. The rule holds while version 6 is active.
+- A waiting spend of a version 6 output that sets a lock time has no opt-out
+  from replacement. Between two spends that set a lock time the fee rules of
+  replacement decide. A spend with a lock time of zero keeps its opt-out. The
+  rule holds while version 6 is active.
+- A transaction that spends a version 6 output is relayed only with that one
+  input. Any other form is refused with `v6-multi-input`. Claim or refund two
+  contract outputs in two transactions. A spend pays its fee from the output
+  it spends. A block may hold another form. After a reorg such a transaction
+  does not return to the mempool.
+- A spend of a version 6 output with a lock time of zero replaces a waiting
+  spend of that output that sets a lock time. The fee comparisons of
+  replacement are not applied. The relay floor and the mempool's minimum fee
+  still apply. A node that holds a refund now takes a claim and relays it. The
+  payer's node then holds the claim. The payer reads the secret there.
+- A waiting spend of a version 6 output with a lock time of zero is replaced
+  by no spend that sets a lock time. The refusal is `txn-mempool-conflict`. A
+  claim and a refund do not replace each other in turn.
+- No transaction may spend an output of a waiting version 6 spend that sets a
+  lock time. It is refused with `v6-locktime-parent`. Spend a refund's output
+  once a block holds the refund. A child of a claim with a lock time of zero
+  is still accepted. After a reorg a spend of a refund's output that the
+  block held does not return to the mempool. One that waited in the mempool
+  stays below the refund until a block, expiry or a restart takes it out, or
+  the refund is replaced: a claim takes the place of both at the relay floor,
+  and a second refund must pay for both.
+- A spend of a version 6 output that sets a lock time is relayed only when
+  its script checked a lock time above zero. A claim sets no lock time. One
+  that sets a lock time is refused with `v6-locktime-unchecked`. The refusal
+  comes after the scripts ran. It counts toward the limit of ten above. A
+  block may hold such a claim. After a reorg it does not return to the
+  mempool.
 - A transaction that conflicts with a waiting version 6 spend must spend that
   output too. One that conflicts through another input is refused with
-  `txn-mempool-conflict-v6-spend-kept`. A transaction that spends two or more
-  version 6 outputs needs a lock time of zero. None of its inputs may signal
-  replacement. Any other form is refused with `v6-multi-input-replaceable`.
-  Send a refund of two contracts as one transaction for each output. Both
-  rules hold while version 6 is active. A peer that sends such a transaction
-  gets no score.
-- A version 6 spend may not spend an output of a mempool transaction. One
-  form is still accepted. The mempool transaction made every version 6 output
-  the spend takes. Any other form is refused with `v6-unconfirmed-input`. A
-  spend below another transaction leaves the mempool when that transaction is
-  replaced. The version 6 output would then have no waiting spend. Pay the fee
-  of a contract spend from the contract amount or a confirmed coin. The rule
-  holds while version 6 is active. A peer that sends such a transaction gets
-  no score.
+  `txn-mempool-conflict-v6-spend-kept`. Such a waiting spend can date from
+  before the version 6 height.
+- The seven rules above hold while version 6 is active. A peer that sends a
+  transaction they refuse gets no score.
+- The rules leave some cases open. A relay rule binds no block producer. A
+  producer that keeps a claim to itself can hold a refund out of its own
+  blocks. So can a producer that takes no refund. A producer that takes a
+  claim with a lock time from its sender can keep a refund out of its own
+  blocks.
+- A block may hold a claim that relay refuses. If that block leaves the
+  chain, the claim does not return to the mempool. The nodes that held the
+  block no longer hold the refund it displaced. The payer's next refund is
+  taken there.
+- A payer that reads blocks alone does not see a waiting claim. From the lock
+  height, read the node's mempool at each block.
+- A node may never be sent the claim. Its peers may all run an earlier
+  release, switch replacement off or set a higher relay floor.
+- A claim below a node's mempool minimum fee is refused there. The refund
+  keeps its place. A claim that pays less than a producer's template asks can
+  wait unmined. The payer's node holds it in that time.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.
