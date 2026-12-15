@@ -887,11 +887,13 @@ void Misbehaving(NodeId pnode, int howmuch)
         LogPrintf("%s: %s peer=%d (%d -> %d)\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
 }
 
-// The two refusals that ran the scripts and carry no score:
+// The three refusals that ran the scripts and carry no score:
 // non-mandatory-script-verify-flag, where only a flag of relay refuses the
-// scripts (CheckInputs), and mandatory-script-verify-flag-failed at score 0,
-// where only the flags of a witness version's height refuse a spend
-// (AcceptToMemoryPoolWorker). Such a refusal of a transaction with a witness
+// scripts (CheckInputs), mandatory-script-verify-flag-failed at score 0,
+// where only the flags of a witness version's height refuse a spend, and
+// v6-locktime-unchecked, where a spend of a witness v6 output sets a lock
+// time and its script checked none (both AcceptToMemoryPoolWorker). Such a
+// refusal of a transaction with a witness
 // is never recorded in recentRejects, and a changed byte of its witness gives
 // a copy a new wtxid, so a peer can send such a refusal again and again, each
 // copy at the cost of its failed signature checks. Refusals that run no script
@@ -905,8 +907,10 @@ bool IsUnscoredScriptRefusal(const CValidationState& state)
     const std::string& reason = state.GetRejectReason();
     static const std::string mandatory = "mandatory-script-verify-flag-failed";
     static const std::string nonMandatory = "non-mandatory-script-verify-flag";
+    static const std::string lockTimeUnchecked = "v6-locktime-unchecked";
     return reason.compare(0, mandatory.size(), mandatory) == 0 ||
-           reason.compare(0, nonMandatory.size(), nonMandatory) == 0;
+           reason.compare(0, nonMandatory.size(), nonMandatory) == 0 ||
+           reason == lockTimeUnchecked;
 }
 
 void CountUnscoredScriptRefusal(CNode* pnode)

@@ -132,7 +132,7 @@ BOOST_AUTO_TEST_CASE(DoS_bantime)
     BOOST_CHECK(!connman->IsBanned(addr));
 }
 
-BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_two_that_ran_the_scripts)
+BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_three_that_ran_the_scripts)
 {
     CValidationState valid;
     BOOST_CHECK(!IsUnscoredScriptRefusal(valid));
@@ -144,6 +144,14 @@ BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_two_that_ran_the_scripts)
     CValidationState relayFlag;
     relayFlag.Invalid(false, REJECT_NONSTANDARD, "non-mandatory-script-verify-flag (OP_IF/NOTIF argument must be minimal)");
     BOOST_CHECK(IsUnscoredScriptRefusal(relayFlag));
+
+    CValidationState lockTime;
+    lockTime.DoS(0, false, REJECT_NONSTANDARD, "v6-locktime-unchecked", false, "the script checked no lock time above zero");
+    BOOST_CHECK(IsUnscoredScriptRefusal(lockTime));
+
+    CValidationState otherRule;
+    otherRule.DoS(0, false, REJECT_NONSTANDARD, "v6-locktime-parent");
+    BOOST_CHECK(!IsUnscoredScriptRefusal(otherRule));
 
     CValidationState scored;
     scored.DoS(100, false, REJECT_INVALID, "mandatory-script-verify-flag-failed (Witness program hash mismatch)");
