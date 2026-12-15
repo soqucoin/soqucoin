@@ -32,8 +32,10 @@
 //      opcode. A script that starts with OP_2 and is not of that form (a bare
 //      multisig among them) is not a v2 output and connects. The mempool
 //      refuses a transaction with an output the next block would refuse, with
-//      the block rule's reason and no score, whether or not standardness is
+//      the block rule's reason and no score where standardness is not
 //      required, so the node's own template is never one its own rule refuses;
+//      where it is, the standardness rule refuses it first, with
+//      `scriptpubkey`, as before;
 //   2. the STEAL: a dormant-version output is swept with a garbage witness and
 //      the sweep CONNECTS. Expected. It is the price of soft-forkability, and
 //      it is why (3) and (4) are the only defences;
@@ -375,31 +377,61 @@ BOOST_AUTO_TEST_CASE(a_v2_output_of_any_encoding_is_refused_from_the_v6_height)
     SignInput(held, 0, coinbaseSpk, coinbaseTxns[0].vout[0].nValue);
     Connect(held);
 
+    // Every encoding refused in the next block: in a transaction, as the last
+    // of three outputs and in the coinbase; the 34-byte form too.
+    auto refusedInTheNextBlock = [&](const CTransaction& cb, const char* where) {
+        for (const NamedScript& e : encodings) {
+            BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(cb, e.script)}) == "bad-txns-witness-version-not-active",
+                e.name << " must be refused at " << where);
+            BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script) == "bad-txns-witness-version-not-active",
+                e.name << " in the coinbase must be refused at " << where);
+            CMutableTransaction last = SpendTo(cb, Spk(OP_1));
+            last.vout[0].nValue -= 2 * COIN;
+            last.vout.push_back(CTxOut(COIN, Spk(OP_1)));
+            last.vout.push_back(CTxOut(COIN, e.script));
+            last.vin[0].scriptWitness.SetNull();
+            SignInput(last, 0, coinbaseSpk, cb.vout[0].nValue);
+            BOOST_CHECK_MESSAGE(RejectReasonFor({last}) == "bad-txns-witness-version-not-active",
+                e.name << " as the last output must be refused at " << where);
+        }
+        BOOST_CHECK_EQUAL(RejectReasonFor({SpendTo(cb, Spk(OP_2))}), "bad-txns-witness-version-not-active");
+    };
+
     // The next block is H.
     BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H);
-    for (const NamedScript& e : encodings) {
-        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[1], e.script)}) == "bad-txns-witness-version-not-active",
-            e.name << " must be refused at H");
-        BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script) == "bad-txns-witness-version-not-active",
-            e.name << " in the coinbase must be refused at H");
-        // As the last of three outputs.
-        CMutableTransaction last = SpendTo(coinbaseTxns[1], Spk(OP_1));
-        last.vout[0].nValue -= 2 * COIN;
-        last.vout.push_back(CTxOut(COIN, Spk(OP_1)));
-        last.vout.push_back(CTxOut(COIN, e.script));
-        last.vin[0].scriptWitness.SetNull();
-        SignInput(last, 0, coinbaseSpk, coinbaseTxns[1].vout[0].nValue);
-        BOOST_CHECK_MESSAGE(RejectReasonFor({last}) == "bad-txns-witness-version-not-active",
-            e.name << " as the last output must be refused at H");
-    }
-    BOOST_CHECK_EQUAL(RejectReasonFor({SpendTo(coinbaseTxns[1], Spk(OP_2))}), "bad-txns-witness-version-not-active");
+    refusedInTheNextBlock(coinbaseTxns[1], "H");
 
     // And at H + 1.
     Connect(SpendTo(coinbaseTxns[1], Spk(OP_1)));
     BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H + 1);
-    for (const NamedScript& e : encodings)
-        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[2], e.script)}) == "bad-txns-witness-version-not-active",
-            e.name << " must be refused at H + 1");
+    refusedInTheNextBlock(coinbaseTxns[2], "H + 1");
+}
+
+// The block refusal carries a score of 100, so a peer that relays such a block
+// is banned. Read from the TestBlockValidity state, for one encoding at H and
+// for the 34-byte form. Bead 1soz.
+BOOST_AUTO_TEST_CASE(a_block_with_a_v2_output_is_refused_with_a_score_of_100)
+{
+    const int H = chainActive.Height() + 1;
+    ScopedWitnessV6Height gate(H);
+    const NamedScript forms[] = {
+        NonCanonicalV2Outputs()[0],
+        { "OP_2 <32>, the 34-byte form", Spk(OP_2) },
+    };
+    for (const NamedScript& e : forms) {
+        CBlock B = BuildSolvedBlock({SpendTo(coinbaseTxns[0], e.script)}, coinbaseSpk);
+        CValidationState st;
+        bool ok;
+        {
+            LOCK(cs_main);
+            ok = TestBlockValidity(st, Params(), B, chainActive.Tip(), true, true);
+        }
+        int nDoS = 0;
+        BOOST_CHECK_MESSAGE(!ok, e.name << " must be refused at H");
+        BOOST_CHECK_MESSAGE(st.IsInvalid(nDoS), e.name << ": the state must be invalid");
+        BOOST_CHECK_MESSAGE(nDoS == 100, e.name << ": score " << nDoS << ", expected 100");
+        BOOST_CHECK_EQUAL(st.GetRejectReason(), "bad-txns-witness-version-not-active");
+    }
 }
 
 // The definition itself, over every version opcode, every push opcode and
