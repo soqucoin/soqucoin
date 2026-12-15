@@ -276,6 +276,25 @@ Version rolling is not supported on this chain.
 - `getprivacystatus` reads the deployment by height, as block validation
   does. When it answers, `latticebp_active` is true.
 
+### Wallet
+
+- The wallet checks each unencrypted key record when it loads. A record
+  that names one public key and holds another is refused. A record stored
+  without its hash is refused when its private key does not produce its
+  public key. Before this release both loaded, and a payment to such a key
+  could be unspendable. Every record this wallet has written passes. A wallet
+  with a refused record stops at start. `debug.log` then reads `Error reading
+  wallet database: CPrivKey corrupt`. `-salvagewallet` writes a new wallet
+  file without the record and keeps the old file as `wallet.<time>.bak`.
+  An encrypted wallet already checked its keys at unlock.
+
+### Peer-to-peer
+
+- A node that reads its own nonce in an inbound version message drops that
+  connection. The line `connected to self at <address>, disconnecting` is now
+  in the `net` log category. `-debug=net` and `-debug=1` write it. Before,
+  every such connection added the line to `debug.log`.
+
 ### Fixes
 
 - Six functions computed a value through a step C++ leaves undefined. They
