@@ -33,6 +33,8 @@
 #include "validationinterface.h"
 
 #include <array>
+#include <deque>
+#include <unordered_set>
 #include <boost/thread.hpp>
 
 #if defined(NDEBUG)
@@ -124,6 +126,22 @@ namespace {
     std::unique_ptr<CRollingBloomFilter> recentRejects;
     uint256 hashRecentRejectsChainTip;
 
+    /**
+     * The wtxids of transactions with a witness that the scripts refused with
+     * no score (IsUnscoredScriptRefusal) at the tip hashScriptRefusalsChainTip,
+     * the oldest first in vScriptRefusalsOrder. recentRejects takes no
+     * transaction with a witness and a transaction is announced by its txid,
+     * so without this record the same bytes are fetched and run again from
+     * each peer that announced them, and counted against each. Exact, so only
+     * the bytes refused are dropped. The verdict of the scripts on a copy
+     * depends on its bytes, the outputs it spends and the flags, and the
+     * flags depend on the tip: reset when the tip changes. At most
+     * MAX_SCRIPT_REFUSALS_RECORDED entries, about 1 MB. Protected by cs_main.
+     */
+    std::unordered_set<uint256, SaltedTxidHasher> setScriptRefusals;
+    std::deque<uint256> vScriptRefusalsOrder;
+    uint256 hashScriptRefusalsChainTip;
+
     /** Blocks that are in flight, and that are in the queue to be downloaded. Protected by cs_main. */
     struct QueuedBlock {
         uint256 hash;
@@ -177,9 +195,12 @@ struct CNodeState {
     int nMisbehavior;
     //! Whether this peer should be disconnected and banned (unless whitelisted).
     bool fShouldBan;
-    //! Transactions from this peer that the scripts refused with no score, held
-    //! at MAX_UNSCORED_SCRIPT_REFUSALS + 1 once past it.
+    //! Transactions from this peer that the scripts refused with no score at
+    //! the tip hashUnscoredScriptRefusalsTip, held at
+    //! MAX_UNSCORED_SCRIPT_REFUSALS + 1 once past it; set to zero when the tip
+    //! changes.
     int nUnscoredScriptRefusals;
+    uint256 hashUnscoredScriptRefusalsTip;
     //! String name of this peer (debugging/logging purposes).
     const std::string name;
     //! List of asynchronously-determined block rejections to notify this peer about.
@@ -607,10 +628,42 @@ void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vector<con
 
 } // anon namespace
 
+// Sets a peer's count of refusals the scripts gave with no score to zero when
+// the tip has changed since it was last read.
+static void ResetPeerScriptRefusalsAtNewTip(CNodeState* state)
+{
+    AssertLockHeld(cs_main);
+    const uint256& tip = chainActive.Tip()->GetBlockHash();
+    if (state->hashUnscoredScriptRefusalsTip != tip) {
+        state->hashUnscoredScriptRefusalsTip = tip;
+        state->nUnscoredScriptRefusals = 0;
+    }
+}
+
+// Whether the node takes no transaction from this peer: more than
+// MAX_UNSCORED_SCRIPT_REFUSALS of its transactions were refused by their
+// scripts with no score at this tip, and it is neither whitelisted nor added
+// with -addnode. The pause ends when the tip changes.
+static bool IsPausedForScriptRefusals(const CNode* pnode)
+{
+    AssertLockHeld(cs_main);
+    CNodeState* state = State(pnode->GetId());
+    if (state == NULL || pnode->fWhitelisted || pnode->fAddnode)
+        return false;
+    ResetPeerScriptRefusalsAtNewTip(state);
+    return state->nUnscoredScriptRefusals > MAX_UNSCORED_SCRIPT_REFUSALS;
+}
+
 void AddTxAnnouncement(CNode* node, const uint256& txhash, int64_t current_time)
 {
     AssertLockHeld(cs_main); // For g_txrequest
     NodeId nodeid = node->GetId();
+
+    if (IsPausedForScriptRefusals(node)) {
+        LogPrint("net", "inv %s from peer=%d not tracked: its transactions are paused until the next block\n",
+            txhash.ToString(), nodeid);
+        return;
+    }
 
     if (!node->fWhitelisted && g_txrequest.Count(nodeid) >= MAX_PEER_TX_ANNOUNCEMENTS) {
         // Too many queued announcements from this peer
@@ -832,6 +885,7 @@ void CountUnscoredScriptRefusal(CNode* pnode)
     CNodeState* state = State(pnode->GetId());
     if (state == NULL)
         return;
+    ResetPeerScriptRefusalsAtNewTip(state);
     if (state->nUnscoredScriptRefusals < MAX_UNSCORED_SCRIPT_REFUSALS) {
         state->nUnscoredScriptRefusals++;
         return;
@@ -840,16 +894,56 @@ void CountUnscoredScriptRefusal(CNode* pnode)
     state->nUnscoredScriptRefusals = MAX_UNSCORED_SCRIPT_REFUSALS + 1;
     if (pnode->fWhitelisted || pnode->fAddnode) {
         if (fFirst)
-            LogPrintf("Warning: not disconnecting %s peer %s: more than %d transactions refused by their scripts with no score\n",
+            LogPrintf("Warning: not pausing %s peer %s: more than %d transactions refused by their scripts with no score\n",
                 pnode->fWhitelisted ? "whitelisted" : "addnoded", pnode->addr.ToString(), MAX_UNSCORED_SCRIPT_REFUSALS);
         return;
     }
     if (fFirst)
-        LogPrintf("Disconnecting peer=%d: more than %d transactions refused by their scripts with no score\n",
+        LogPrintf("Pausing transactions from peer=%d until the next block: more than %d transactions refused by their scripts with no score\n",
             pnode->GetId(), MAX_UNSCORED_SCRIPT_REFUSALS);
-    pnode->fDisconnect = true;
-    // Its orphans would otherwise run their scripts until FinalizeNode.
+    // The peer keeps its link. Its announcements would hold download slots,
+    // and its orphans would run their scripts: both go, as at a disconnect.
+    g_txrequest.DisconnectedPeer(pnode->GetId());
     EraseOrphansFor(pnode->GetId());
+}
+
+static void ResetScriptRefusalsAtNewTip()
+{
+    AssertLockHeld(cs_main);
+    const uint256& tip = chainActive.Tip()->GetBlockHash();
+    if (tip != hashScriptRefusalsChainTip) {
+        hashScriptRefusalsChainTip = tip;
+        setScriptRefusals.clear();
+        vScriptRefusalsOrder.clear();
+    }
+}
+
+// Whether the scripts refused these bytes with no score at this tip.
+static bool IsRecordedScriptRefusal(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    if (!tx.HasWitness())
+        return false;
+    ResetScriptRefusalsAtNewTip();
+    return setScriptRefusals.count(tx.GetWitnessHash()) != 0;
+}
+
+// Records a transaction the scripts refused with no score. One with no
+// witness goes to recentRejects by its txid instead.
+static void RecordScriptRefusal(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    if (!tx.HasWitness())
+        return;
+    ResetScriptRefusalsAtNewTip();
+    const uint256 wtxid = tx.GetWitnessHash();
+    if (!setScriptRefusals.insert(wtxid).second)
+        return;
+    vScriptRefusalsOrder.push_back(wtxid);
+    if (vScriptRefusalsOrder.size() > MAX_SCRIPT_REFUSALS_RECORDED) {
+        setScriptRefusals.erase(vScriptRefusalsOrder.front());
+        vScriptRefusalsOrder.pop_front();
+    }
 }
 
 
@@ -1359,6 +1453,14 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
 
         if (setMisbehaving.count(fromPeer)) continue;
 
+        // Bytes the scripts refused at this tip: erased before the scripts
+        // run, and the sender is not counted.
+        if (IsRecordedScriptRefusal(orphanTx)) {
+            LogPrint("mempool", "   orphan tx %s dropped: the scripts refused these bytes at this tip\n", orphanHash.ToString());
+            EraseOrphanTx(orphanHash);
+            continue;
+        }
+
         if (AcceptToMemoryPool(mempool, stateDummy, porphanTx, true, &fMissingInputs2, &removed_txn)) {
             LogPrint("mempool", "   accepted orphan tx %s\n", orphanHash.ToString());
             RelayTransaction(orphanTx, *connman);
@@ -1384,6 +1486,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 setMisbehaving.insert(fromPeer);
                 LogPrint("mempool", "   invalid orphan tx %s\n", orphanHash.ToString());
             } else if (IsUnscoredScriptRefusal(stateDummy)) {
+                RecordScriptRefusal(orphanTx);
                 // The orphan's sender is counted, not the parent's: the
                 // parent's outputs are fixed by its txid, so the refusal is
                 // the orphan's own. ForNode does not find a sender that is
@@ -2102,6 +2205,27 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // Mark the tx as received
         g_txrequest.ReceivedResponse(pfrom->GetId(), inv.hash);
 
+        // A peer past the budget of refusals the scripts gave with no score
+        // at this tip: its transaction is dropped before the scripts, with no
+        // count and no reject. The txid is not forgotten: another peer may
+        // deliver it.
+        if (IsPausedForScriptRefusals(pfrom)) {
+            LogPrint("mempool", "%s from peer=%d dropped: its transactions are paused until the next block\n",
+                tx.GetHash().ToString(), pfrom->id);
+            return true;
+        }
+
+        // The same bytes the scripts refused at this tip, from any peer but a
+        // whitelisted one, are dropped before the scripts and not counted. A
+        // whitelisted peer's copy runs, so -whitelistforcerelay acts as it
+        // did. The txid is not forgotten: another peer may hold a valid
+        // witness for it.
+        if (!pfrom->fWhitelisted && IsRecordedScriptRefusal(tx)) {
+            LogPrint("mempool", "%s from peer=%d dropped: the scripts refused these bytes at this tip\n",
+                tx.GetWitnessHash().ToString(), pfrom->id);
+            return true;
+        }
+
         std::list<CTransactionRef> lRemovedTxn;
 
         if (!AlreadyHave(inv) && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
@@ -2225,6 +2349,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             if (nDoS > 0) {
                 Misbehaving(pfrom->GetId(), nDoS);
             } else if (IsUnscoredScriptRefusal(state)) {
+                RecordScriptRefusal(tx);
                 CountUnscoredScriptRefusal(pfrom);
             }
         }

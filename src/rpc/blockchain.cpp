@@ -1232,9 +1232,9 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
     softforks.push_back(SoftForkDesc("bip34", 2, tip, consensusParams));
     softforks.push_back(SoftForkDesc("bip66", 3, tip, consensusParams));
     softforks.push_back(SoftForkDesc("bip65", 4, tip, consensusParams));
-    // Soqucoin BIP9 deployments — only features that use actual miner signaling.
-    // Genesis features (csv, segwit, checkpatagg, latticefold) are ALWAYS_ACTIVE
-    // and are NOT shown here since they never went through BIP9 signaling.
+    // Soqucoin BIP9 deployments, listed by name; one with nTimeout 0 is hidden
+    // (BIP9SoftForkDescPushBack). csv, segwit and checkpatagg are ALWAYS_ACTIVE
+    // and latticefold is retired, on every network; none of the four is listed.
     // SOQ-I002: DEPLOYMENT_CHECKBATCHSIG removed entirely (dead code).
     BIP9SoftForkDescPushBack(bip9_softforks, "latticebp", consensusParams, Consensus::DEPLOYMENT_SOQUOBSCURA);
     BIP9SoftForkDescPushBack(bip9_softforks, "usdsoq", consensusParams, Consensus::DEPLOYMENT_USDSOQ);

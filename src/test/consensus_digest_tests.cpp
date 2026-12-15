@@ -832,8 +832,15 @@ BOOST_AUTO_TEST_CASE(consensus_digest_is_pinned)
     // DEPLOYMENT_V6_CONTROLFLOW, each from NOT_SCHEDULED). A RULE change, and
     // the only absorbed input that moved: with the three lines put back to
     // NOT_SCHEDULED the value at this commit is 694e63e4... again.
+    //
+    // Moved from dd95922d... on 2026-12-14 when regtest's DEPLOYMENT_CSV
+    // became ALWAYS_ACTIVE with NO_TIMEOUT, from a BIP9 deployment with start
+    // 0 that never activated (bead 9wz1e). A RULE change on regtest only:
+    // mainnet, testnet and stagenet already had CSV ALWAYS_ACTIVE and no other
+    // Consensus::Params field moved. With the regtest CSV lines put back the
+    // value at this commit is dd95922d... again.
     const std::string expected =
-        "dd95922de6cfdcc4ccbbf08b47f30d5e644aea9aeba78dc14bb3d6f5cc54aa71";
+        "01553113728c5884c00f39f1336806d9e73fe9eee4ed05810df263d863c56286";
 
     BOOST_CHECK_MESSAGE(digest.ToString() == expected,
         "consensus digest is " + digest.ToString() + ", expected " + expected +
