@@ -128,7 +128,7 @@ struct update_for_parent_inclusion
 
     void operator() (CTxMemPoolModifiedEntry &e)
     {
-        e.nModFeesWithAncestors -= iter->GetModifiedFee();
+        e.nModFeesWithAncestors = AmountSumSaturated(e.nModFeesWithAncestors, -iter->GetModifiedFee());
         e.nSizeWithAncestors -= iter->GetTxSize();
         e.nSigOpCostWithAncestors -= iter->GetSigOpCost();
     }
@@ -162,6 +162,9 @@ private:
     uint64_t nBlockTx;
     uint64_t nBlockSigOpsCost;
     CAmount nFees;
+    // The most nFees can be: MAX_MONEY less what the coinbase pays besides
+    // the fees. Negative when that alone is out of range.
+    CAmount nFeeCeiling;
     CTxMemPool::setEntries inBlock;
 
     // Chain context for the block
@@ -232,6 +235,9 @@ private:
       * These checks should always succeed, and they're here
       * only as an extra check in case of suboptimal node configuration */
     bool TestPackageTransactions(const CTxMemPool::setEntries& package);
+    /** Whether the fees of the template with those of the package stay
+      * within what the coinbase can pay */
+    bool TestPackageFees(const CTxMemPool::setEntries& package) const;
     /** Return true if given transaction from mapTx has already been evaluated,
       * or if the transaction's cached data in mapTx is incorrect. */
     bool SkipMapTxEntry(CTxMemPool::txiter it, indexed_modified_transaction_set &mapModifiedTx, CTxMemPool::setEntries &failedTx);

@@ -1204,6 +1204,21 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             if (!view.HaveInputs(tx))
                 return state.Invalid(false, REJECT_DUPLICATE, "bad-txns-inputs-spent");
 
+            // The sums of input values below are made before CheckInputs
+            // range-checks them, and MAX_MONEY is not a cap on the supply, so
+            // five inputs can sum past the range of CAmount. Refuse here what
+            // Consensus::CheckTxInputs refuses, with its reason and its score.
+            // Every later sum is over a subset of these values.
+            {
+                CAmount nInputValues = 0;
+                BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+                    const CAmount nValue = view.GetOutputFor(txin).nValue;
+                    if (!MoneyRange(nValue) || !MoneyRange(nInputValues + nValue))
+                        return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputvalues-outofrange");
+                    nInputValues += nValue;
+                }
+            }
+
             // Bring the best block into scope
             view.GetBestBlock();
 
@@ -1987,7 +2002,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     pool.CalculateDescendants(it, allConflicting);
                 }
                 BOOST_FOREACH (CTxMemPool::txiter it, allConflicting) {
-                    nConflictingFees += it->GetModifiedFee();
+                    nConflictingFees = AmountSumSaturated(nConflictingFees, it->GetModifiedFee());
                     nConflictingSize += it->GetTxSize();
                 }
             } else {
@@ -2028,7 +2043,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
 
             // Finally in addition to paying more fees than the conflicts the
             // new transaction must pay for its own bandwidth.
-            CAmount nDeltaFees = nModifiedFees - nConflictingFees;
+            CAmount nDeltaFees = AmountSumSaturated(nModifiedFees, -nConflictingFees);
             if (!fTakesLockTimePlace && nDeltaFees < ::incrementalRelayFee.GetFee(nSize)) {
                 return state.DoS(0, false,
                     REJECT_INSUFFICIENTFEE, "insufficient fee", false,
@@ -2174,7 +2189,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             LogPrint("mempool", "replacing tx %s with %s for %s BTC additional fees, %d delta bytes\n",
                 it->GetTx().GetHash().ToString(),
                 hash.ToString(),
-                FormatMoney(nModifiedFees - nConflictingFees),
+                FormatMoney(AmountSumSaturated(nModifiedFees, -nConflictingFees)),
                 (int)nSize - (int)nConflictingSize);
             if (plTxnReplaced)
                 plTxnReplaced->push_back(it->GetSharedTx());
@@ -3313,6 +3328,14 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
             // Count USDSOQ outputs being removed (reverses mints)
             for (const auto& txout : tx.vout) {
                 if (txout.IsUSDSOQ()) {
+                    // These are the terms ConnectBlock summed, so a block it
+                    // connected under its own check of the sum fits here too.
+                    // A sum that does not fit has no amount to take back: the
+                    // disconnect fails before the counter is touched.
+                    if (AmountSumOverflows(nUSDSOQReversedMint, txout.nValue)) {
+                        error("DisconnectBlock(): the USDSOQ minted in block %d does not fit a CAmount", pindex->nHeight);
+                        return state.Error("disconnect-usdsoq-mint-sum-overflow");
+                    }
                     nUSDSOQReversedMint += txout.nValue;
                 }
             }
@@ -3335,6 +3358,10 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
                         // TOGETHER, or a v10 burn would inflate total_burned
                         // permanently on reorg.
                         if (restoredOut.IsAnyUSDSOQ()) {
+                            if (AmountSumOverflows(nUSDSOQReversedBurn, restoredOut.nValue)) {
+                                error("DisconnectBlock(): the USDSOQ burned in block %d does not fit a CAmount", pindex->nHeight);
+                                return state.Error("disconnect-usdsoq-burn-sum-overflow");
+                            }
                             nUSDSOQReversedBurn += restoredOut.nValue;
                         }
                     }
@@ -3604,6 +3631,11 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
 
             for (const auto& txout : tx.vout) {
                 if (txout.IsBTCSOQ()) {
+                    // As for USDSOQ above: checked before each add.
+                    if (AmountSumOverflows(nBTCSOQReversedMint, txout.nValue)) {
+                        error("DisconnectBlock(): the BTCSOQ minted in block %d does not fit a CAmount", pindex->nHeight);
+                        return state.Error("disconnect-btcsoq-mint-sum-overflow");
+                    }
                     nBTCSOQReversedMint += txout.nValue;
                 }
             }
@@ -3613,6 +3645,10 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
                     if (j < txundo.vprevout.size()) {
                         const CTxOut& restoredOut = txundo.vprevout[j].txout;
                         if (restoredOut.IsBTCSOQ()) {
+                            if (AmountSumOverflows(nBTCSOQReversedBurn, restoredOut.nValue)) {
+                                error("DisconnectBlock(): the BTCSOQ burned in block %d does not fit a CAmount", pindex->nHeight);
+                                return state.Error("disconnect-btcsoq-burn-sum-overflow");
+                            }
                             nBTCSOQReversedBurn += restoredOut.nValue;
                         }
                     }
@@ -4223,6 +4259,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
         txdata.emplace_back(tx);
         if (!tx.IsCoinBase()) {
+            std::vector<CScriptCheck> vChecks;
+            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
+            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL))
+                return error("ConnectBlock(): CheckInputs on %s failed with %s",
+                    tx.GetHash().ToString(), FormatStateMessage(state));
+            control.Add(vChecks);
+
+            // The fee is summed after CheckInputs: before it, a transaction's
+            // input values are not yet range-checked and their sum can overflow.
             // SOQ-ARCH-001: Per-asset fee computation.
             // Only native SOQ (nAssetType == 0x00) contributes to miner-claimable fees.
             // USDSOQ surplus in a transaction is NOT claimable as fees — this prevents
@@ -4254,7 +4299,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     nSOQOut += txout.nValue;
                 }
             }
-            nFees += nSOQIn - nSOQOut;
+            // CheckInputs passed, so every input value and their sum are in
+            // MoneyRange and the SOQ outputs do not exceed the SOQ inputs: the
+            // term is between 0 and MAX_MONEY. The sum across the block has no
+            // such bound, since MAX_MONEY is not a supply cap.
+            const CAmount nTxFee = nSOQIn - nSOQOut;
+            if (AmountSumOverflows(nFees, nTxFee))
+                return state.DoS(100, error("ConnectBlock(): the fees of the block do not fit a CAmount"),
+                    REJECT_INVALID, "bad-blk-fees-overflow");
+            nFees += nTxFee;
 
             // DIAG-FEE: Summary if filtered fee differs from unfiltered
             if (nSOQIn != nTotalIn) {
@@ -4266,13 +4319,6 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     nTotalOut, nSOQOut,
                     nTotalIn - nTotalOut, nSOQIn - nSOQOut);
             }
-
-            std::vector<CScriptCheck> vChecks;
-            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
-            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL))
-                return error("ConnectBlock(): CheckInputs on %s failed with %s",
-                    tx.GetHash().ToString(), FormatStateMessage(state));
-            control.Add(vChecks);
 
             // PAT attestation tuple collection (skipped with fScriptChecks —
             // see the gate rationale at the batch declaration above). The
@@ -4304,7 +4350,11 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     nTimeConnect += nTime3 - nTime2;
     LogPrint("bench", "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime3 - nTime2), 0.001 * (nTime3 - nTime2) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime3 - nTime2) / (nInputs - 1), nTimeConnect * 0.000001);
 
-    CAmount blockReward = nFees + GetSoqucoinBlockSubsidy(pindex->nHeight, chainparams.GetConsensus(pindex->nHeight), hashPrevBlock);
+    const CAmount nSubsidy = GetSoqucoinBlockSubsidy(pindex->nHeight, chainparams.GetConsensus(pindex->nHeight), hashPrevBlock);
+    if (AmountSumOverflows(nFees, nSubsidy))
+        return state.DoS(100, error("ConnectBlock(): fees plus subsidy do not fit a CAmount"),
+            REJECT_INVALID, "bad-blk-reward-overflow");
+    CAmount blockReward = nFees + nSubsidy;
 
     // =========================================================================
     // Genesis-migration one-shot allocation (DL-GENESIS-MIGRATION-IMPLEMENTATION
@@ -4375,6 +4425,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     error("ConnectBlock(): migration block %d miner output pays too much (actual=%d vs limit=%d)",
                         pindex->nHeight, coinbase.vout[0].nValue, blockReward),
                     REJECT_INVALID, "bad-cb-migration-miner-value");
+            if (AmountSumOverflows(blockReward, migrationConsensus.nMigrationTotal))
+                return state.DoS(100,
+                    error("ConnectBlock(): migration block %d reward does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-blk-reward-overflow");
             blockReward += migrationConsensus.nMigrationTotal;
         }
     }
@@ -5120,6 +5174,14 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     // boundary, which is exactly what GENIUS Act §4(a)(2) auditability
                     // requires.
                     if (isAuthorityTx && txout.IsTransparent()) {
+                        // Mint range-checks the block's total. The total is a
+                        // sum over the block's authority transactions, each
+                        // bounded by MAX_MONEY, so it is checked before each
+                        // add: five transactions can carry it past a CAmount.
+                        if (AmountSumOverflows(nUSDSOQMinted, txout.nValue))
+                            return state.DoS(100,
+                                error("ConnectBlock(): the USDSOQ minted in block %d does not fit a CAmount", pindex->nHeight),
+                                REJECT_INVALID, "bad-usdsoq-mint-sum-overflow");
                         nUSDSOQMinted += txout.nValue;
                     }
                 }
@@ -5163,6 +5225,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                     tx.vin[j].prevout.hash.ToString(), tx.vin[j].prevout.n),
                                 REJECT_INVALID, "bad-txns-usdsoq-conf-input");
                         }
+                        if (AmountSumOverflows(nUSDSOQBurned, prevOut.nValue))
+                            return state.DoS(100,
+                                error("ConnectBlock(): the USDSOQ burned in block %d does not fit a CAmount", pindex->nHeight),
+                                REJECT_INVALID, "bad-usdsoq-burn-sum-overflow");
                         nUSDSOQBurned += prevOut.nValue;
                     }
                 }
@@ -5717,7 +5783,18 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
             // 7. Supply accounting — authority txs only (BUG-19/BUG-20 class:
             //    plain transfers are supply-neutral and never counted).
+            //    Each sum is checked before the add, as for USDSOQ. The
+            //    payload cap on one mint or burn keeps a block's sums far
+            //    below a CAmount today; the checks do not rest on it.
+            if (AmountSumOverflows(nBTCSOQMinted, nTxV8Out))
+                return state.DoS(100,
+                    error("ConnectBlock(): the BTCSOQ minted in block %d does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-btcsoq-mint-sum-overflow");
             nBTCSOQMinted += nTxV8Out;
+            if (AmountSumOverflows(nBTCSOQBurned, nTxV8In))
+                return state.DoS(100,
+                    error("ConnectBlock(): the BTCSOQ burned in block %d does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-btcsoq-burn-sum-overflow");
             nBTCSOQBurned += nTxV8In;
         }
 
