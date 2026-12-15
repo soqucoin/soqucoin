@@ -3731,8 +3731,14 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         //
         // Message: getdata (non-blocks)
         //
-        for (const uint256& txid : state.vOrphanTxidsToAsk)
-            AddTxAnnouncement(pto, txid, current_time);
+        // A txid an orphan holds again is recorded on it: tracked now, its
+        // request would be forgotten when it came due.
+        for (const uint256& txid : state.vOrphanTxidsToAsk) {
+            if (mapOrphanTransactions.count(txid))
+                AddOrphanAnnouncer(txid, pto->GetId());
+            else
+                AddTxAnnouncement(pto, txid, current_time);
+        }
         state.vOrphanTxidsToAsk.clear();
 
         std::vector<std::pair<NodeId, uint256>> expired;

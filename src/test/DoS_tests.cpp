@@ -328,6 +328,58 @@ BOOST_AUTO_TEST_CASE(a_leaving_announcer_is_taken_out_of_every_orphan)
     BOOST_CHECK_EQUAL(mapOrphanTransactions.count(ptx->GetHash()), (size_t)0);
 }
 
+// An announcer's request is due at its next SendMessages after the orphan
+// leaves. If another copy with the same txid is held by then, the announcer
+// is recorded on that orphan: a request tracked while the txid is held would
+// be forgotten when it came due.
+BOOST_AUTO_TEST_CASE(an_announcer_due_while_another_copy_is_held_is_recorded_on_it)
+{
+    std::atomic<bool> interruptDummy(false);
+    CAddress firstAddr(ip(0xa0b0c00a), NODE_NONE);
+    CNode first(id++, NODE_NETWORK, 0, INVALID_SOCKET, firstAddr, 12, 12, "", true);
+    GetNodeSignals().InitializeNode(&first, *connman);
+    CAddress secondAddr(ip(0xa0b0c00b), NODE_NONE);
+    CNode second(id++, NODE_NETWORK, 0, INVALID_SOCKET, secondAddr, 13, 13, "", true);
+    GetNodeSignals().InitializeNode(&second, *connman);
+    CAddress announcerAddr(ip(0xa0b0c00c), NODE_NONE);
+    CNode announcer(id++, NODE_NETWORK, 0, INVALID_SOCKET, announcerAddr, 14, 14, "", true);
+    announcer.SetSendVersion(PROTOCOL_VERSION);
+    GetNodeSignals().InitializeNode(&announcer, *connman);
+    announcer.nVersion = 1;
+    announcer.fSuccessfullyConnected = true;
+
+    CMutableTransaction tx;
+    tx.vin.resize(1);
+    tx.vin[0].prevout = COutPoint(GetRandHash(), 0);
+    tx.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(1, 0x01));
+    tx.vout.resize(1);
+    tx.vout[0].nValue = COIN;
+    tx.vout[0].scriptPubKey = CScript() << OP_1;
+    const CTransactionRef copy = MakeTransactionRef(tx);
+    tx.vin[0].scriptWitness.stack[0][0] = 0x02;
+    const CTransactionRef other = MakeTransactionRef(tx);
+    BOOST_REQUIRE(copy->GetHash() == other->GetHash());
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(AddOrphanTx(copy, first.GetId()));
+        mapOrphanTransactions.at(copy->GetHash()).announcers.insert(announcer.GetId());
+    }
+    bool fUpdateConnectionTime = false;
+    GetNodeSignals().FinalizeNode(first.GetId(), fUpdateConnectionTime);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE_EQUAL(mapOrphanTransactions.count(copy->GetHash()), (size_t)0);
+        BOOST_REQUIRE(AddOrphanTx(other, second.GetId()));
+    }
+    SendMessages(&announcer, *connman, interruptDummy);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapOrphanTransactions.at(other->GetHash()).announcers.count(announcer.GetId()), (size_t)1);
+    }
+    GetNodeSignals().FinalizeNode(second.GetId(), fUpdateConnectionTime);
+    GetNodeSignals().FinalizeNode(announcer.GetId(), fUpdateConnectionTime);
+}
+
 // Puts a message in the node's queue as the socket thread does, and processes
 // it.
 static void DeliverMessage(CConnman& connman, CNode& node, const CSerializedNetMsg& msg)
