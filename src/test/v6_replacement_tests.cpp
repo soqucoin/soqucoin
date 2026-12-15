@@ -16,12 +16,14 @@
 // refund.
 // The rule is the mempool's alone: a block may hold either spend.
 //
-// Two rules stand beside it, under the same v6 height. A transaction that
+// Three rules stand beside it, under the same v6 height. A transaction that
 // takes the place of a waiting spend of a v6 output spends that output too:
 // one that reaches the waiting spend through an input of another kind is
-// refused, so after a replacement a spend of the v6 output still waits. And a
+// refused, so after a replacement a spend of the v6 output still waits. A
 // transaction that spends two or more v6 outputs is taken only with a lock
 // time of zero and no replacement signal, the form that is never replaced.
+// And a transaction that spends a v6 output spends no output of a waiting
+// transaction, unless that transaction made every v6 output it spends.
 //
 // The suite funds the hashed time-lock template in a mined regtest block and
 // gives the mempool its refund and its claim in both orders, with the fee
@@ -172,6 +174,8 @@ CScript HtlcScript(const valtype& H, const Party& payee, const Party& payer)
 struct RelayVerdict {
     bool accepted;
     std::string reason;
+    //! The score a refusal gives the sender, 0 when it gives none.
+    int score;
 };
 
 //! Moves the regtest activation height of the v6 deployment, on every consensus
@@ -369,6 +373,8 @@ struct ReplacementSetup : public DilithiumChainSetup {
         RelayVerdict v;
         v.accepted = AcceptToMemoryPool(mempool, st, MakeTransactionRef(S), false, nullptr, nullptr, true, 0);
         v.reason = v.accepted ? std::string("accepted") : FormatStateMessage(st);
+        v.score = 0;
+        st.IsInvalid(v.score);
         BOOST_TEST_MESSAGE("relay: " << v.reason);
         return v;
     }
@@ -414,6 +420,17 @@ struct ReplacementSetup : public DilithiumChainSetup {
         const RelayVerdict v = Relay(S);
         BOOST_CHECK_MESSAGE(!v.accepted && v.reason == verdict,
             what << " must be refused with \"" << verdict << "\"; got: " << v.reason);
+        BOOST_CHECK_MESSAGE(!Pending(S), what << " must not enter the mempool");
+    }
+
+    //! `S` is refused with exactly `verdict`, the sender is not scored, and
+    //! `S` does not enter the mempool.
+    void CheckRefusedUnscored(const CMutableTransaction& S, const std::string& verdict, const std::string& what)
+    {
+        const RelayVerdict v = Relay(S);
+        BOOST_CHECK_MESSAGE(!v.accepted && v.reason == verdict,
+            what << " must be refused with \"" << verdict << "\"; got: " << v.reason);
+        BOOST_CHECK_MESSAGE(v.score == 0, what << " must not score the sender; got: " << v.score);
         BOOST_CHECK_MESSAGE(!Pending(S), what << " must not enter the mempool");
     }
 
@@ -1457,6 +1474,41 @@ BOOST_AUTO_TEST_CASE(a_refusal_for_an_unconfirmed_input_leaves_no_entry_in_the_c
     LOCK(cs_main);
     BOOST_CHECK_MESSAGE(!pcoinsTip->HaveCoinsInCache(F.GetHash()),
         "the refusal must leave the funding transaction out of the coins cache");
+}
+
+// The three rules hold where relay takes non-standard transactions, as on
+// regtest by default and on testnet: each is the mempool's own and is not
+// tied to fRequireStandard. Each refusal gives the reason it gives on a
+// standard node and scores no one.
+BOOST_AUTO_TEST_CASE(the_conflict_rule_holds_without_standardness)
+{
+    Fund(1, 1);
+    ScopedRequireStandard notRequired(false);
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0)}, LOW, SIGNAL, 0);
+    Waits(claim);
+    CheckRefusedUnscored(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), KEPT,
+        "a spend of the second input alone, without standardness,");
+    BOOST_CHECK(Pending(claim) && SpendWaits(0));
+}
+
+BOOST_AUTO_TEST_CASE(the_rule_for_two_contract_outputs_holds_without_standardness)
+{
+    Fund(2);
+    ScopedRequireStandard notRequired(false);
+    CheckRefusedUnscored(Spend(REFUND, {0, 1}, LOW, NO_SIGNAL, REFUND_HEIGHT), Bound(2),
+        "a refund of two contract outputs, without standardness,");
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+}
+
+BOOST_AUTO_TEST_CASE(the_rule_for_an_unconfirmed_input_holds_without_standardness)
+{
+    Fund(1, 1);
+    ScopedRequireStandard notRequired(false);
+    const CMutableTransaction parent = Spend(REFUND, {Plain(0)}, LOW, SIGNAL, 0);
+    Waits(parent);
+    CheckRefusedUnscored(SpendCoins(CLAIM, {Contract(0), OutputOf(parent)}, LOW, NO_SIGNAL, 0), Unconfirmed(1),
+        "a claim below a waiting transaction, without standardness,");
+    BOOST_CHECK(Pending(parent) && !SpendWaits(0));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
