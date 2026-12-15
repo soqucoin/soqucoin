@@ -290,6 +290,12 @@ class V6ReplacementTest(BitcoinTestFramework):
         tx.rehash()
         return tx, {'txid': tx.hash, 'vout': 0, 'amount': value}
 
+    def priority_coin(self):
+        """The output of the first node's wallet with the greatest amount
+        times confirmations. A template's priority space takes a spend of it
+        ahead of a spend of a contract output."""
+        return max(self.nodes[0].listunspent(), key=lambda coin: coin['amount'] * coin['confirmations'])
+
     def wallet_script(self):
         """The output script of a new address of the first node's wallet."""
         first = self.nodes[0]
@@ -892,7 +898,10 @@ class V6ReplacementTest(BitcoinTestFramework):
         #     node then holds the claim. The producer's block does not hold
         #     it, and every node holds it after that block too, the payer's
         #     among them. A producer with the default template then mines it.
-        filler = self.coin_alone(first.listunspent()[0], Decimal("0.1"))
+        #     The wallet spend is of the coin the priority space takes first:
+        #     a spend of a small wallet output would stand behind the claim
+        #     there, and the lane would hold the claim.
+        filler = self.coin_alone(self.priority_coin(), Decimal("0.1"))
         filler_size = first.decoderawtransaction(bytes_to_hex_str(filler.serialize_with_witness()))['vsize']
         lane = 4 * (filler_size + self.size) - 1
         for setting, lane_full in ((["-blockprioritysize=0"], False),
@@ -1144,7 +1153,7 @@ class V6ReplacementTest(BitcoinTestFramework):
                 self.kept_out([first, second], claim, refund)
                 waiting = [refund]
                 if not setting:
-                    waiting.append(self.coin_alone(first.listunspent()[0], Decimal("0.1")))
+                    waiting.append(self.coin_alone(self.priority_coin(), Decimal("0.1")))
                     self.send(third, waiting[1])
                 self.join(1, 2)
                 for tx, holder in zip(waiting, (second, third)):
