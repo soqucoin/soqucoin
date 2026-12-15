@@ -666,6 +666,16 @@ public:
     bool IsPayToWitnessScriptHash() const;
     bool IsWitnessProgram(int& version, std::vector<unsigned char>& program) const;
 
+    /**
+     * A witness version 2 output in any encoding: OP_2 followed by one push of
+     * 2 to 40 bytes and nothing after it, whatever opcode writes the push (a
+     * direct push, OP_PUSHDATA1, OP_PUSHDATA2 or OP_PUSHDATA4). With a direct
+     * push it is IsWitnessProgram with version 2. Consensus-critical:
+     * ConnectBlock refuses a block that creates one from the height of the
+     * witness version 6 deployments.
+     */
+    bool IsWitnessV2OutputOfAnyEncoding() const;
+
     /** Called by IsStandardTx and P2SH/BIP62 VerifyScript (which makes it consensus-critical). */
     bool IsPushOnly(const_iterator pc) const;
     bool IsPushOnly() const;

@@ -175,6 +175,32 @@ are encoded through unsigned arithmetic. The conditional stack answers in
 constant time at any depth. The template hash parts are computed once for each
 transaction.
 
+### A witness version 2 output in every encoding, from block 131,000
+
+Witness version 2 has no output type. A node already refuses its 34-byte form
+at every height. The 34-byte form is `OP_2` and a 32-byte push. That rule is
+unchanged.
+
+From mainnet block 131,000 a node refuses every other encoding too. Each
+is `OP_2` followed by one push of 2 to 40 bytes. Nothing follows the push.
+The push may be a direct push. It may also use `OP_PUSHDATA1`, `OP_PUSHDATA2`
+or `OP_PUSHDATA4`. The reject reason is `bad-txns-witness-version-not-active`.
+The 34-byte rule gives the same reason.
+
+The rule takes its height from the `p2wsh_dilithium` deployment. On testnet,
+regtest and stagenet it applies from height 0.
+
+Below the height a block could hold such an output. No transaction could
+spend it. No mainnet block up to 88,321 holds one. No stagenet block up to
+163,383 holds one.
+
+A script that starts with `OP_2` in another form is left alone. A bare 2-of-n
+multisig is one such script.
+
+Relay on mainnet and stagenet already refuses a transaction with such an
+output. On testnet and regtest the mempool now refuses such a transaction with
+the same reason. A miner on a 2.7.0 node needs to change nothing.
+
 ### Relay rules
 
 No block is refused for any rule below. The top five apply where standardness
@@ -196,6 +222,22 @@ is required, as on mainnet and stagenet.
 - A waiting spend of a version 6 output that sets a lock time can be
   replaced. The fee rules of replacement decide. A spend with a lock time of
   zero keeps its opt-out. The rule holds while version 6 is active.
+- A transaction that conflicts with a waiting version 6 spend must spend that
+  output too. One that conflicts through another input is refused with
+  `txn-mempool-conflict-v6-spend-kept`. A transaction that spends two or more
+  version 6 outputs needs a lock time of zero. None of its inputs may signal
+  replacement. Any other form is refused with `v6-multi-input-replaceable`.
+  Send a refund of two contracts as one transaction for each output. Both
+  rules hold while version 6 is active. A peer that sends such a transaction
+  gets no score.
+- A version 6 spend may not spend an output of a mempool transaction. One
+  form is still accepted. The mempool transaction made every version 6 output
+  the spend takes. Any other form is refused with `v6-unconfirmed-input`. A
+  spend below another transaction leaves the mempool when that transaction is
+  replaced. The version 6 output would then have no waiting spend. Pay the fee
+  of a contract spend from the contract amount or a confirmed coin. The rule
+  holds while version 6 is active. A peer that sends such a transaction gets
+  no score.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.

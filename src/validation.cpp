@@ -922,6 +922,44 @@ static bool CoinsViewIsAtTip()
     return pcoinsTip->GetBestBlock() == (pindexTip ? pindexTip->GetBlockHash() : uint256());
 }
 
+/** True when the script is a witness v6 program of 32 bytes. */
+static bool IsWitnessV6Program(const CScript& scriptPubKey)
+{
+    int witnessVersion = 0;
+    std::vector<unsigned char> witnessProgram;
+    return scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 6 && witnessProgram.size() == 32;
+}
+
+/**
+ * The outputs a transaction spends that are witness v6 programs of 32 bytes,
+ * in the order of its inputs. `mapInputs` holds every input of the
+ * transaction, so nothing is read from the chain state here.
+ */
+static std::vector<COutPoint> WitnessV6Prevouts(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+{
+    std::vector<COutPoint> vPrevouts;
+    BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+        if (IsWitnessV6Program(mapInputs.GetOutputFor(txin).scriptPubKey))
+            vPrevouts.push_back(txin.prevout);
+    }
+    return vPrevouts;
+}
+
+/**
+ * True when an input of the transaction signals replacement: a sequence below
+ * 0xfffffffe, the test the conflict loop of AcceptToMemoryPoolWorker applies
+ * to a waiting transaction.
+ */
+static bool SignalsReplacement(const CTransaction& tx)
+{
+    BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+        if (txin.nSequence < std::numeric_limits<unsigned int>::max() - 1)
+            return true;
+    }
+    return false;
+}
+
 /**
  * True when the output `prevout` names is a witness v6 program of 32 bytes.
  * The output is read where AcceptToMemoryPoolWorker reads the inputs of a
@@ -948,12 +986,29 @@ static bool IsWitnessV6Output(const COutPoint& prevout, const CTxMemPool& pool, 
         if (coins && coins->IsAvailable(prevout.n))
             scriptPubKey = &coins->vout[prevout.n].scriptPubKey;
     }
-    if (!scriptPubKey)
-        return false;
-    int witnessVersion = 0;
-    std::vector<unsigned char> witnessProgram;
-    return scriptPubKey->IsWitnessProgram(witnessVersion, witnessProgram) &&
-           witnessVersion == 6 && witnessProgram.size() == 32;
+    return scriptPubKey != nullptr && IsWitnessV6Program(*scriptPubKey);
+}
+
+/**
+ * True when a block at nHeight is refused for an output of this transaction
+ * under the creation rule of witness version 2: the 34-byte form OP_2 <32> at
+ * every height, and from the height of the witness version 6 deployments
+ * every encoding (CScript::IsWitnessV2OutputOfAnyEncoding). One function for
+ * both readers: ConnectBlock, with the height of the block it connects, and
+ * AcceptToMemoryPoolWorker, with the height of the next block. The reasons
+ * for the rule are at ConnectBlock's call.
+ */
+static bool CreatesWitnessV2Output(const CTransaction& tx, int nHeight, const Consensus::Params& consensusParams)
+{
+    const bool fAnyV2Encoding = Consensus::DeploymentActiveAtHeight(nHeight, consensusParams, WITNESS_V6_DEPLOYMENTS[0]);
+    for (const CTxOut& txout : tx.vout) {
+        const CScript& spk = txout.scriptPubKey;
+        // The one shape every Soqucoin witness version uses: OP_N <32>.
+        if ((spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) ||
+            (fAnyV2Encoding && spk.IsWitnessV2OutputOfAnyEncoding()))
+            return true;
+    }
+    return false;
 }
 
 bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx, bool fLimitFree, bool* pfMissingInputs, int64_t nAcceptTime, std::list<CTransactionRef>* plTxnReplaced, bool fOverrideMempoolLimit, const CAmount& nAbsurdFee, std::vector<uint256>& vHashTxnToUncache)
@@ -985,6 +1040,21 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
     std::string reason;
     if (fRequireStandard && !IsStandardTx(tx, reason, activeWitnessVersions))
         return state.DoS(0, false, REJECT_NONSTANDARD, reason);
+
+    // An output the next block would refuse under the creation rule of
+    // witness version 2 (ConnectBlock). Where standardness is required the
+    // check above has refused every such output, with its own reason, and
+    // this line changes no verdict. Where it is not (testnet, regtest) this
+    // is the refusal: without it the transaction entered the mempool, the
+    // node put it in its own template, and CreateNewBlock failed the validity
+    // check of that template for as long as the transaction stayed. No score:
+    // where standardness is not required a node of an earlier release takes
+    // such a transaction and relays it. Bead 36326.
+    {
+        const int nNextHeight = chainActive.Height() + 1;
+        if (CreatesWitnessV2Output(tx, nNextHeight, Params().GetConsensus(nNextHeight)))
+            return state.DoS(0, false, REJECT_INVALID, "bad-txns-witness-version-not-active");
+    }
 
     // Only accept nLockTime-using transactions that can be mined in the next
     // block; we don't want our mempool filled up with transactions that can't
@@ -1044,10 +1114,11 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     // no lock time keeps the opt-out.
                     //
                     // The output read is the one contested: the conflicting
-                    // transaction's other inputs do not enter the verdict.
+                    // transaction's other inputs do not enter this verdict.
                     // Each contested output of a conflict is read, so the
                     // verdict is the same in any order of this transaction's
-                    // inputs. The fee rules below apply as to any replacement.
+                    // inputs. The rule after this loop and the fee rules
+                    // below apply as to any replacement.
                     if (fReplacementOptOut) {
                         if (!fEnableReplacement || ptxConflicting->nLockTime == 0 ||
                             !(activeWitnessVersions & WitnessVersionBit(6)))
@@ -1065,6 +1136,40 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         BOOST_FOREACH (const uint256& hashOptedOut, setOptedOut) {
             if (!setConflicts.count(hashOptedOut))
                 return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+        }
+
+        // A transaction that takes the place of a waiting spend of a witness
+        // v6 output spends that output too, while the v6 rules are active for
+        // the next block. Every conflict above is read, whichever rule made
+        // it replaceable, its own signal or its lock time, and every v6
+        // output it spends, so a conflict reached through an input of another
+        // kind is refused and the waiting spend keeps its place. After a
+        // replacement a spend of the v6 output still waits.
+        //
+        // The v6 outputs a waiting transaction spends were recorded on its
+        // mempool entry when it was accepted, so nothing is read from the
+        // chain state here, and the verdict is the same in any order of this
+        // transaction's inputs. No script has run, the sender is not scored,
+        // and the code is the internal one of txn-mempool-conflict, so no
+        // reject message is sent.
+        if (activeWitnessVersions & WitnessVersionBit(6)) {
+            std::set<COutPoint> setSpent;
+            BOOST_FOREACH (const uint256& hashConflicting, setConflicts) {
+                const CTxMemPool::txiter itConflicting = pool.mapTx.find(hashConflicting);
+                if (itConflicting == pool.mapTx.end())
+                    continue;
+                const std::vector<COutPoint>& vKept = itConflicting->GetWitnessV6Prevouts();
+                if (vKept.empty())
+                    continue;
+                if (setSpent.empty()) {
+                    BOOST_FOREACH (const CTxIn& txin, tx.vin)
+                        setSpent.insert(txin.prevout);
+                }
+                BOOST_FOREACH (const COutPoint& kept, vKept) {
+                    if (!setSpent.count(kept))
+                        return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict-v6-spend-kept");
+                }
+            }
         }
     }
 
@@ -1147,6 +1252,67 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // release relays such a spend.
         if (fRequireStandard && SpendsDormantWitnessProgram(tx, view, activeWitnessVersions))
             return state.DoS(0, false, REJECT_NONSTANDARD, "dormant-witness-version");
+
+        // The witness v6 outputs this transaction spends, kept on its mempool
+        // entry for the conflict rule above.
+        const std::vector<COutPoint> vWitnessV6Prevouts = WitnessV6Prevouts(tx, view);
+
+        // A transaction that spends two or more witness v6 outputs is taken
+        // only with a lock time of zero and no replacement signal, while the
+        // v6 rules are active for the next block. That is the form that opts
+        // out of replacement, so a waiting spend of several v6 outputs is
+        // never replaced, and a waiting spend that can be replaced spends one
+        // v6 output at most: the conflict rule above then asks of its
+        // replacement that one output and no other. An entry taken below the
+        // v6 height on a network without standardness may spend more, and
+        // the conflict rule asks of its replacement each of them. A refund of
+        // two contract outputs goes as one transaction for each. The rule is
+        // the mempool's alone and applies at every network setting, as the
+        // conflict rules do. No script has run and the sender is not scored.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && vWitnessV6Prevouts.size() >= 2 &&
+            (tx.nLockTime != 0 || SignalsReplacement(tx)))
+            return state.DoS(0, false, REJECT_NONSTANDARD, "v6-multi-input-replaceable", false,
+                strprintf("%u witness v6 inputs with a lock time or a replacement signal", (unsigned int)vWitnessV6Prevouts.size()));
+
+        // A transaction that spends a witness v6 output spends no output of
+        // a waiting transaction, unless that transaction made every witness
+        // v6 output this one spends, while the v6 rules are active for the
+        // next block. A transaction taken below another leaves the mempool
+        // when the one above it is replaced, and the conflict rule above
+        // reads the transactions a replacement conflicts with and none below
+        // them. With this rule, a waiting spend that leaves below a replaced
+        // transaction spent v6 outputs of that transaction alone, and they
+        // leave with it: after a replacement, each v6 output that a removed
+        // transaction spent is spent by the replacement or exists no longer,
+        // while every block that holds an input of the waiting spend stays in
+        // the chain; a transaction that returns from a disconnected block is
+        // not read again for the spends below it.
+        // A spend of a v6 output in a block brings confirmed coins beside it,
+        // or none.
+        //
+        // An output of a waiting transaction carries the mempool's height in
+        // the inputs loaded above, so nothing more is read. The rule is the
+        // mempool's alone and applies at every network setting. No script
+        // has run and the sender is not scored. Once an input's waiting
+        // transaction has passed, a later input from that transaction is not
+        // compared again; an input from any other waiting transaction fails
+        // at its first comparison, so the comparisons are linear in the
+        // inputs.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty()) {
+            const uint256* phashPassed = nullptr;
+            for (unsigned int i = 0; i < tx.vin.size(); i++) {
+                if (view.AccessCoins(tx.vin[i].prevout.hash)->nHeight != MEMPOOL_HEIGHT)
+                    continue;
+                if (phashPassed && *phashPassed == tx.vin[i].prevout.hash)
+                    continue;
+                BOOST_FOREACH (const COutPoint& prevoutV6, vWitnessV6Prevouts) {
+                    if (prevoutV6.hash != tx.vin[i].prevout.hash)
+                        return state.DoS(0, false, REJECT_NONSTANDARD, "v6-unconfirmed-input", false,
+                            strprintf("input %u spends an output of a waiting transaction that did not make each witness v6 output spent", i));
+                }
+                phashPassed = &tx.vin[i].prevout.hash;
+            }
+        }
 
         // A scriptSig on an input that spends a witness program. No signature
         // of such a spend covers the scriptSig and the transaction id does,
@@ -1687,7 +1853,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         }
 
         CTxMemPoolEntry entry(ptx, nFees, nAcceptTime, dPriority, chainActive.Height(),
-            inChainInputValue, fSpendsCoinbase, nSigOpsCost, lp);
+            inChainInputValue, fSpendsCoinbase, nSigOpsCost, lp, vWitnessV6Prevouts);
         unsigned int nSize = entry.GetTxSize();
 
         // Check that the transaction doesn't have an excessive number of
@@ -4293,18 +4459,29 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     // confirmed would be spendable by anybody, and DEPLOYMENT_CHECKPATAGG is
     // ALWAYS_ACTIVE, so unfundability is the control and it must not depend on
     // a deployment. Ruled 2026-08-31; bead pat-v2-anyone-can-spend-ae6u.
+    //
+    // That rule reads the 34-byte form, the one form a spend can name. From
+    // the height of the witness version 6 deployments a v2 output is refused
+    // in every encoding: OP_2 and one push of 2 to 40 bytes, whatever opcode
+    // writes the push (CScript::IsWitnessV2OutputOfAnyEncoding). VerifyScript
+    // classifies an output by the 34-byte form alone, so another encoding of
+    // v2 connected below that height and no spend of it verifies. The wider
+    // rule keeps the creation side from depending on how the spend side reads
+    // a script. It takes its height from an existing deployment and adds no
+    // constant; the 34-byte rule reads no height, as before. A script that
+    // starts with OP_2 and is not of that form, a bare multisig among them,
+    // is not a v2 output. Bead 1soz.
+    //
+    // The rule is CreatesWitnessV2Output. The mempool reads the same function
+    // at the height of the next block and gives the refusal no score
+    // (AcceptToMemoryPoolWorker, bead 36326).
     // =========================================================================
     for (unsigned int i = 0; i < block.vtx.size(); i++) {
-        const CTransaction& tx = *(block.vtx[i]);
-        for (const auto& txout : tx.vout) {
-            const CScript& spk = txout.scriptPubKey;
-            // The one shape every Soqucoin witness version uses: OP_N <32>.
-            if (spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) {
-                return state.DoS(100,
-                    error("ConnectBlock(): witness v2 output in block %d — PAT is not an output type",
-                          pindex->nHeight),
-                    REJECT_INVALID, "bad-txns-witness-version-not-active");
-            }
+        if (CreatesWitnessV2Output(*(block.vtx[i]), pindex->nHeight, consensus)) {
+            return state.DoS(100,
+                error("ConnectBlock(): witness v2 output in block %d — PAT is not an output type",
+                      pindex->nHeight),
+                REJECT_INVALID, "bad-txns-witness-version-not-active");
         }
     }
 
