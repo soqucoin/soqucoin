@@ -269,7 +269,7 @@ brings it with enough work.
 The rule covers headers messages, compact blocks and blocks the node didn't
 request. It's off during initial block download. Blocks from local RPC,
 `-reindex` and `-loadblock` are exempt. No block's validity changes. The rule
-bounds the memory and disk that headers off the best chain can take.
+keeps headers below the tip's work out of the node's memory and disk.
 
 A branch announced one header at a time takes one more round trip. The node
 asks the peer for headers. It stores the branch once its work reaches the

@@ -102,6 +102,12 @@ size_t IndexSize()
     return mapBlockIndex.size();
 }
 
+size_t SourceCount()
+{
+    LOCK(cs_main);
+    return BlockSourceCountForTests();
+}
+
 struct Offer {
     bool fAccepted;
     int nDoS;
@@ -260,7 +266,7 @@ BOOST_FIXTURE_TEST_CASE(side_headers_by_each_message_are_declined_with_no_score,
     Connect(peer);
     const size_t nIndexBefore = IndexSize();
     const uint64_t nCountBefore = GetHeadersDeclined();
-    const size_t nSourcesBefore = BlockSourceCountForTests();
+    const size_t nSourcesBefore = SourceCount();
     const CBlockIndex* pindexFork = Below(5);
 
     for (uint32_t i = 0; i < 5; i++)
@@ -280,9 +286,34 @@ BOOST_FIXTURE_TEST_CASE(side_headers_by_each_message_are_declined_with_no_score,
 
     BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
     BOOST_CHECK_EQUAL(GetHeadersDeclined() - nCountBefore, 18U);
-    BOOST_CHECK_EQUAL(BlockSourceCountForTests(), nSourcesBefore);
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
     BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 0);
     BOOST_CHECK(!peer.fDisconnect);
+    Disconnect(peer);
+}
+
+// A whitelisted peer's block is processed whether or not it was asked for,
+// as before the rule: its header is stored and nothing is counted. Its
+// headers message meets the rule as any peer's does.
+BOOST_FIXTURE_TEST_CASE(a_whitelisted_peers_block_is_processed, SyncedChainSetup)
+{
+    CNode peer(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(3), 0, 0, "", true);
+    peer.fWhitelisted = true;
+    Connect(peer);
+    const uint64_t nCountBefore = GetHeadersDeclined();
+    const CBlockIndex* pindexFork = Below(5);
+
+    const CBlock block = BlockOn(pindexFork, 400);
+    Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, block));
+    BOOST_CHECK(Indexed(block));
+    BOOST_CHECK_EQUAL(GetHeadersDeclined(), nCountBefore);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nHeadersDeclined, 0U);
+
+    const CBlockHeader header = HeaderOn(pindexFork, 401);
+    DeliverHeaders(*connman, peer, {header});
+    BOOST_CHECK(!Indexed(header));
+    BOOST_CHECK_EQUAL(StatsOf(peer).nHeadersDeclined, 1U);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 0);
     Disconnect(peer);
 }
 
@@ -340,6 +371,15 @@ BOOST_FIXTURE_TEST_CASE(a_batch_is_measured_from_its_known_headers, SyncedChainS
     const CBlockHeader rival = HeaderOn(Below(1), 1);
     BOOST_REQUIRE(OfferHeaders({rival}).fAccepted);
     Mine(2);
+
+    // The stored header alone, now below the tip's work: a batch with no new
+    // header is accepted as before the rule and nothing is counted.
+    const uint64_t nCountBefore = GetHeadersDeclined();
+    const Offer known = OfferHeaders({rival});
+    BOOST_CHECK(known.fAccepted);
+    BOOST_CHECK_EQUAL(known.nDeclined, 0U);
+    BOOST_CHECK(known.pindexLast == mapBlockIndex[rival.GetHash()]);
+    BOOST_CHECK_EQUAL(GetHeadersDeclined(), nCountBefore);
 
     const std::vector<CBlockHeader> children = Branch(mapBlockIndex[rival.GetHash()], 2, 10);
     const Offer one = OfferHeaders({rival, children[0]});
@@ -422,12 +462,16 @@ BOOST_FIXTURE_TEST_CASE(a_batch_that_is_not_one_chain_is_declined, SyncedChainSe
 {
     const CBlockHeader side = HeaderOn(Below(5), 1);
     const CBlockHeader onTip = HeaderOn(Below(0), 2);
-    const Offer offer = OfferHeaders({side, onTip});
-    BOOST_CHECK(!offer.fAccepted);
-    BOOST_CHECK_EQUAL(offer.nDoS, 0);
-    BOOST_CHECK_EQUAL(offer.nDeclined, 2U);
-    BOOST_CHECK(!Indexed(side));
-    BOOST_CHECK(!Indexed(onTip));
+    // The header on the tip first: the work summed over the two is above
+    // the tip's, and the second is not built on the first.
+    for (const std::vector<CBlockHeader>& batch : {std::vector<CBlockHeader>{onTip, side}, std::vector<CBlockHeader>{side, onTip}}) {
+        const Offer offer = OfferHeaders(batch);
+        BOOST_CHECK(!offer.fAccepted);
+        BOOST_CHECK_EQUAL(offer.nDoS, 0);
+        BOOST_CHECK_EQUAL(offer.nDeclined, 2U);
+        BOOST_CHECK(!Indexed(side));
+        BOOST_CHECK(!Indexed(onTip));
+    }
 
     const Offer orphan = OfferHeaders({HeaderOn(side, 3)});
     BOOST_CHECK(!orphan.fAccepted);

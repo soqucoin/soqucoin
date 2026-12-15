@@ -222,9 +222,9 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
         #    announcements count below. The peer puts the parent back at its
         #    tip and mines on it one block at a time. Each announcement names
         #    a previous block the armed node never indexed, so none connects:
-        #    the armed node asks for headers, is given the parent first in a
-        #    reply that carries its tip's work or more, and
-        #    refuses it again at DoS 0, and counts the announcement under the
+        #    the armed node asks for headers, is given the parent first, in a
+        #    reply whose chain work reaches the armed node's tip, refuses the
+        #    parent again at DoS 0, and counts the announcement under the
         #    unconnecting-headers rule, which scores 20 every tenth and so
         #    reaches the ban threshold at the fiftieth. The armed node then
         #    disconnects the peer (local, so never banned) and has not moved.
