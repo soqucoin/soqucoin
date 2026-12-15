@@ -222,7 +222,8 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
         #    announcements count below. The peer puts the parent back at its
         #    tip and mines on it one block at a time. Each announcement names
         #    a previous block the armed node never indexed, so none connects:
-        #    the armed node asks for headers, is given the parent first and
+        #    the armed node asks for headers, is given the parent first in a
+        #    reply that carries its tip's work or more, and
         #    refuses it again at DoS 0, and counts the announcement under the
         #    unconnecting-headers rule, which scores 20 every tenth and so
         #    reaches the ban threshold at the fiftieth. The armed node then
@@ -235,13 +236,20 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
         assert_equal(len(ids), 2)
         self.wait_for_log(0, lambda log: all(re.search(r"received: headers \(\d+ bytes\) peer=%d(?!\d)" % i, log) for i in ids))
         refusals = self.debug_log(0).count(refusal)
+        declined = armed.getblockchaininfo()['headers_declined']
         plain.invalidateblock(armed_at_height)
         assert_equal(plain.getbestblockhash(), parent.hash)
-        # The peer announces its new tip, the parent, on both connections; it
-        # connects and is refused once more on each. Wait for both, so that
-        # the first block built on it below is announced on its own.
-        self.wait_for_log(0, lambda log: log.count(refusal) >= refusals + 2)
-        refusals += 2
+        # The peer announces its new tip, the parent, on both connections. It
+        # connects and its chain work is below the armed node's tip, so the
+        # armed node declines it before any header rule reads it: nothing is
+        # stored and no refusal is logged. Wait for both, so that the first
+        # block built on it below is announced on its own.
+        for _ in range(120):
+            if armed.getblockchaininfo()['headers_declined'] >= declined + 2:
+                break
+            time.sleep(0.5)
+        assert armed.getblockchaininfo()['headers_declined'] >= declined + 2
+        assert_equal(self.debug_log(0).count(refusal), refusals)
         for k in range(1, ANNOUNCEMENTS_TO_DISCONNECT + 1):
             plain.generate(1)
             # Each connection logs the announcement as unconnecting, asks the
