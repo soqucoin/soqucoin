@@ -69,6 +69,7 @@ class BlockchainTest(BitcoinTestFramework):
             'difficulty',
             'genesis_migration',
             'headers',
+            'headers_declined',
             'initialblockdownload',
             'mediantime',
             'pruned',
