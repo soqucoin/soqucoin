@@ -1211,9 +1211,11 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // out of replacement, so a waiting spend of several v6 outputs is
         // never replaced, and a waiting spend that can be replaced spends one
         // v6 output at most: the conflict rule above then asks of its
-        // replacement that one output and no other. A refund of two contract
-        // outputs goes as one transaction for each. The rule is the
-        // mempool's alone and applies at every network setting, as the
+        // replacement that one output and no other. An entry taken below the
+        // v6 height on a network without standardness may spend more, and
+        // the conflict rule asks of its replacement each of them. A refund of
+        // two contract outputs goes as one transaction for each. The rule is
+        // the mempool's alone and applies at every network setting, as the
         // conflict rules do. No script has run and the sender is not scored.
         if ((activeWitnessVersions & WitnessVersionBit(6)) && vWitnessV6Prevouts.size() >= 2 &&
             (tx.nLockTime != 0 || SignalsReplacement(tx)))
