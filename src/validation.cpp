@@ -1229,7 +1229,10 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // them. With this rule, a waiting spend that leaves below a replaced
         // transaction spent v6 outputs of that transaction alone, and they
         // leave with it: after a replacement, each v6 output that a removed
-        // transaction spent is spent by the replacement or exists no longer.
+        // transaction spent is spent by the replacement or exists no longer,
+        // while every block that holds an input of the waiting spend stays in
+        // the chain; a transaction that returns from a disconnected block is
+        // not read again for the spends below it.
         // A spend of a v6 output in a block brings confirmed coins beside it,
         // or none.
         //
