@@ -241,8 +241,9 @@ is required, as on mainnet and stagenet.
   once a block holds the refund. A child of a claim with a lock time of zero
   is still accepted. After a reorg a spend of a refund's output that the
   block held does not return to the mempool. One that waited in the mempool
-  stays below the refund until a claim takes the place of both or the node
-  restarts.
+  stays below the refund until a block, expiry or a restart takes it out, or
+  the refund is replaced: a claim takes the place of both at the relay floor,
+  and a second refund must pay for both.
 - A spend of a version 6 output that sets a lock time is relayed only when
   its script checked a lock time above zero. A claim sets no lock time. One
   that sets a lock time is refused with `v6-locktime-unchecked`. The refusal
