@@ -1889,4 +1889,79 @@ BOOST_AUTO_TEST_CASE(a_claim_that_brings_an_output_of_the_tip_block_is_refused_b
     BOOST_CHECK_EQUAL(mempool.size(), 2u);
 }
 
+// A waiting transaction made the contract output, and a second waiting
+// transaction made a witness v1 output. A spend of both is refused by rule
+// (i) in either order of its inputs, and so is a spend of the contract
+// output with a confirmed coin beside it. Both waiting transactions stay,
+// and a spend of the contract output alone is taken.
+BOOST_AUTO_TEST_CASE(a_spend_of_a_waiting_contract_output_with_an_output_of_a_second_waiting_transaction_is_refused)
+{
+    Fund(1, 3);
+    const CMutableTransaction maker = SpendCoins(CLAIM, {PlainCoin(0)}, LOW, SIGNAL, 0, true);
+    Waits(maker);
+    const CMutableTransaction parent = SpendCoins(CLAIM, {PlainCoin(1)}, LOW, SIGNAL, 0);
+    Waits(parent);
+    for (const bool makerFirst : {true, false}) {
+        CheckRefusedWith(SpendCoins(CLAIM, Ordered(OutputOf(maker, true), OutputOf(parent), makerFirst), LOW, NO_SIGNAL, 0),
+            Inputs(2, 1), "a spend of the maker's contract output with an output of a second waiting transaction");
+        CheckRefusedWith(SpendCoins(CLAIM, Ordered(OutputOf(maker, true), PlainCoin(2), makerFirst), LOW, NO_SIGNAL, 0),
+            Inputs(2, 1), "a spend of the maker's contract output with a confirmed coin beside it");
+    }
+    BOOST_CHECK(Pending(maker) && Pending(parent));
+    BOOST_CHECK_EQUAL(mempool.size(), 2u);
+    Waits(SpendCoins(CLAIM, {OutputOf(maker, true)}, LOW, NO_SIGNAL, 0));
+}
+
+// The rules hold where relay takes non-standard transactions, as on regtest
+// by default and on testnet: each is the mempool's own and is not tied to
+// fRequireStandard. Each refusal gives the reason it gives on a standard
+// node and scores no one. The kept-spend rule is asked over a spend with a
+// second input, which the mempool takes only below the v6 height.
+BOOST_AUTO_TEST_CASE(the_conflict_rule_holds_without_standardness)
+{
+    Fund(1, 1);
+    ScopedRequireStandard notRequired(false);
+    const CMutableTransaction claim = Spend(CLAIM, {0, Plain(0)}, LOW, SIGNAL, 0);
+    {
+        ScopedV6ActivationHeight notScheduled(Consensus::BIP9Deployment::NOT_SCHEDULED);
+        Waits(claim);
+    }
+    CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), KEPT,
+        "a spend of the second input alone, without standardness,");
+    BOOST_CHECK(Pending(claim) && SpendWaits(0));
+}
+
+BOOST_AUTO_TEST_CASE(rule_i_holds_without_standardness)
+{
+    Fund(2, 1);
+    ScopedRequireStandard notRequired(false);
+    CheckRefusedWith(Spend(REFUND, {0, 1}, LOW, NO_SIGNAL, REFUND_HEIGHT), Inputs(2, 2),
+        "a refund of two contract outputs, without standardness,");
+    CheckRefusedWith(Spend(CLAIM, {0, 1}, LOW, NO_SIGNAL, 0), Inputs(2, 2),
+        "a claim of two contract outputs, without standardness,");
+    BOOST_CHECK_EQUAL(mempool.size(), 0u);
+
+    const CMutableTransaction parent = Spend(REFUND, {Plain(0)}, LOW, SIGNAL, 0);
+    Waits(parent);
+    CheckRefusedWith(SpendCoins(CLAIM, {Contract(0), OutputOf(parent)}, LOW, NO_SIGNAL, 0), Inputs(2, 1),
+        "a claim that brings an output of a waiting transaction, without standardness,");
+    BOOST_CHECK(Pending(parent) && !SpendWaits(0));
+}
+
+BOOST_AUTO_TEST_CASE(rules_ii_and_iii_hold_without_standardness)
+{
+    Fund(1);
+    ScopedRequireStandard notRequired(false);
+    const CMutableTransaction refund = Spend(REFUND, {0}, HIGH, SIGNAL, REFUND_HEIGHT);
+    Waits(refund);
+    CheckRefusedWith(Child(refund, LOW), BelowLocked(0), "a child of a waiting refund, without standardness,");
+
+    const CMutableTransaction claim = Spend(CLAIM, {0}, LOW, SIGNAL, 0);
+    CheckReplaces(claim, refund, "a claim that pays less than the refund, without standardness,");
+    CheckRefusedWith(Spend(REFUND, {0}, 4 * HIGH, SIGNAL, REFUND_HEIGHT), OPTED_OUT,
+        "a refund that pays more than a waiting claim that signals, without standardness,");
+    BOOST_CHECK(Pending(claim));
+    BOOST_CHECK_EQUAL(mempool.size(), 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
