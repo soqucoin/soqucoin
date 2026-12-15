@@ -215,6 +215,10 @@ struct CNodeState {
     const CBlockIndex *pindexBestHeaderSent;
     //! Length of current-streak of unconnecting headers announcements
     int nUnconnectingHeaders;
+    //! Headers of this peer that DeclineHeadersBelowTipWork declined.
+    uint64_t nHeadersDeclined;
+    //! When the last line about them was logged, for one line a minute.
+    int64_t nHeadersDeclinedLogTime;
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted;
     //! When to potentially disconnect peer for stalling headers download
@@ -261,6 +265,8 @@ struct CNodeState {
         pindexLastCommonBlock = NULL;
         pindexBestHeaderSent = NULL;
         nUnconnectingHeaders = 0;
+        nHeadersDeclined = 0;
+        nHeadersDeclinedLogTime = 0;
         fSyncStarted = false;
         nHeadersSyncTimeout = 0;
         nStallingSince = 0;
@@ -695,11 +701,35 @@ bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats) {
     stats.nMisbehavior = state->nMisbehavior;
     stats.nSyncHeight = state->pindexBestKnownBlock ? state->pindexBestKnownBlock->nHeight : -1;
     stats.nCommonHeight = state->pindexLastCommonBlock ? state->pindexLastCommonBlock->nHeight : -1;
+    stats.nHeadersDeclined = state->nHeadersDeclined;
     BOOST_FOREACH(const QueuedBlock& queue, state->vBlocksInFlight) {
         if (queue.pindex)
             stats.vHeightInFlight.push_back(queue.pindex->nHeight);
     }
     return true;
+}
+
+size_t BlockSourceCountForTests()
+{
+    AssertLockHeld(cs_main);
+    return mapBlockSource.size();
+}
+
+// Counts the headers of a peer's batch that DeclineHeadersBelowTipWork
+// declined. Nothing was stored and nothing is held against the peer. At most
+// one line a minute for each peer, so the log does not grow at the sender's
+// rate. Requires cs_main.
+static void CountHeadersDeclined(CNode* pfrom, unsigned int nDeclined)
+{
+    AssertLockHeld(cs_main);
+    CNodeState* nodestate = State(pfrom->GetId());
+    nodestate->nHeadersDeclined += nDeclined;
+    const int64_t nNow = GetTime();
+    if (nNow - nodestate->nHeadersDeclinedLogTime >= 60) {
+        nodestate->nHeadersDeclinedLogTime = nNow;
+        LogPrint("net", "peer=%d: %u header(s) not stored, chain work below the tip's (%u since it connected)\n",
+            pfrom->id, nDeclined, nodestate->nHeadersDeclined);
+    }
 }
 
 void RegisterNodeSignals(CNodeSignals& nodeSignals)
@@ -2374,7 +2404,13 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
 
         const CBlockIndex *pindex = NULL;
         CValidationState state;
-        if (!ProcessNewBlockHeaders({cmpctblock.header}, state, chainparams, &pindex)) {
+        unsigned int nDeclined = 0;
+        if (!ProcessNewBlockHeaders({cmpctblock.header}, state, chainparams, &pindex, &nDeclined)) {
+            if (nDeclined > 0) {
+                LOCK(cs_main);
+                CountHeadersDeclined(pfrom, nDeclined);
+                return true;
+            }
             int nDoS;
             if (state.IsInvalid(nDoS)) {
                 if (nDoS > 0) {
@@ -2689,7 +2725,17 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         }
 
         CValidationState state;
-        if (!ProcessNewBlockHeaders(headers, state, chainparams, &pindexLast)) {
+        unsigned int nDeclined = 0;
+        if (!ProcessNewBlockHeaders(headers, state, chainparams, &pindexLast, &nDeclined)) {
+            if (nDeclined > 0) {
+                // The batch connected, so it ends a run of announcements
+                // that did not, as a stored batch does below: a peer on a
+                // branch below the tip sends one of each for every block.
+                LOCK(cs_main);
+                State(pfrom->GetId())->nUnconnectingHeaders = 0;
+                CountHeadersDeclined(pfrom, nDeclined);
+                return true;
+            }
             int nDoS;
             if (state.IsInvalid(nDoS)) {
                 if (nDoS > 0) {
@@ -2795,6 +2841,14 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             // Also always process if we requested the block explicitly, as we may
             // need it even though it is not a candidate for a new best tip.
             forceProcessing |= MarkBlockAsReceived(hash);
+            // A block nobody asked for meets the bound on stored headers
+            // here, before its source is recorded: a declined block leaves
+            // no entry in mapBlockSource, which only BlockChecked erases.
+            unsigned int nDeclined = 0;
+            if (!forceProcessing && DeclineHeadersBelowTipWork({pblock->GetBlockHeader()}, nDeclined)) {
+                CountHeadersDeclined(pfrom, nDeclined);
+                return true;
+            }
             // mapBlockSource is only used for sending reject messages and DoS scores,
             // so the race between here and cs_main in ProcessNewBlock is fine.
             mapBlockSource.emplace(hash, std::make_pair(pfrom->GetId(), true));

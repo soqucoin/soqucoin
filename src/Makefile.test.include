@@ -118,6 +118,7 @@ BITCOIN_TESTS =\
   test/DoS_tests.cpp \
   test/soqucoin_tests.cpp \
   test/getarg_tests.cpp \
+  test/headers_work_bound_tests.cpp \
   test/genesis_chainparams_tests.cpp \
   test/genesis_remine_tests.cpp \
   test/hash_tests.cpp \

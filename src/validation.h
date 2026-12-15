@@ -275,8 +275,44 @@ bool ProcessNewBlock(const CChainParams& chainparams, const std::shared_ptr<cons
  * @param[out] state This may be set to an Error state if any error occurred processing them
  * @param[in]  chainparams The params for the chain we want to connect to
  * @param[out] ppindex If set, the pointer will be set to point to the last new block index object for the given headers
+ * @param[out] pnDeclined If set, the number of new headers when the batch is declined by DeclineHeadersBelowTipWork, else 0.
+ *             A declined batch returns false with a state that is invalid at a score of 0, and stores nothing.
  */
-bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& block, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex=NULL);
+bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& block, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex=NULL, unsigned int* pnDeclined=NULL);
+
+/**
+ * The bound on headers a peer can have stored. Out of initial block download,
+ * headers new to the block index are stored only when the chain work at the
+ * last of them is at least the active tip's. On this chain the target moves
+ * at every block, so a branch below the tip reaches the minimum difficulty
+ * after a few blocks of work and its headers then cost almost nothing; a
+ * branch that carries the tip's work costs what the network spent.
+ *
+ * The batch is headers the index holds, then new headers each built on the
+ * one before. Its work is the chain work of the first new header's parent
+ * plus what each new header claims in nBits; no proof of work is checked
+ * here, so a declined batch costs a hash and a lookup for each header.
+ * ProcessNewBlockHeaders checks the proof of work of every new header of a
+ * batch that is not declined before it stores the first.
+ *
+ * Returns true when the batch is declined, and adds nNew to the count
+ * GetHeadersDeclined returns. A declined header is not invalid: no entry is
+ * made or marked, and the same header is stored later if a batch that
+ * carries it ends at the tip's work. Returns false in initial block
+ * download, for a batch with no new header, and for a batch whose first new
+ * header has no parent in the index, which AcceptBlockHeader refuses. A batch
+ * whose new headers are not one chain is declined.
+ *
+ * Requires cs_main.
+ *
+ * @param[in]  headers The batch.
+ * @param[out] nNew    The number of new headers in the batch, when the rule
+ *                     applies to it; else 0.
+ */
+bool DeclineHeadersBelowTipWork(const std::vector<CBlockHeader>& headers, unsigned int& nNew);
+
+/** The number of headers DeclineHeadersBelowTipWork has declined since the node started. */
+uint64_t GetHeadersDeclined();
 
 /** Check whether enough disk space is available for an incoming block */
 bool CheckDiskSpace(uint64_t nAdditionalBytes = 0);

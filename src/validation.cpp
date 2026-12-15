@@ -8097,11 +8097,72 @@ static bool AcceptBlockHeader(const CBlockHeader& block, CValidationState& state
     return true;
 }
 
-// Exposed wrapper for AcceptBlockHeader
-bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex)
+static std::atomic<uint64_t> nHeadersDeclined{0};
+
+uint64_t GetHeadersDeclined()
 {
+    return nHeadersDeclined.load();
+}
+
+bool DeclineHeadersBelowTipWork(const std::vector<CBlockHeader>& headers, unsigned int& nNew)
+{
+    AssertLockHeld(cs_main);
+    nNew = 0;
+    if (IsInitialBlockDownload())
+        return false;
+
+    bool fOneChain = true;
+    arith_uint256 nWork = 0;
+    uint256 hashLast;
+    for (const CBlockHeader& header : headers) {
+        const uint256 hash = header.GetHash();
+        if (nNew == 0) {
+            if (mapBlockIndex.count(hash))
+                continue;
+            BlockMap::const_iterator miPrev = mapBlockIndex.find(header.hashPrevBlock);
+            if (miPrev == mapBlockIndex.end())
+                return false;
+            nWork = miPrev->second->nChainWork;
+        } else if (header.hashPrevBlock != hashLast) {
+            fOneChain = false;
+        }
+        nWork += GetBlockProof(CBlockIndex(header));
+        hashLast = hash;
+        ++nNew;
+    }
+    if (nNew == 0)
+        return false;
+    if (fOneChain && nWork >= chainActive.Tip()->nChainWork)
+        return false;
+
+    nHeadersDeclined += nNew;
+    return true;
+}
+
+// Exposed wrapper for AcceptBlockHeader
+bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex, unsigned int* pnDeclined)
+{
+    if (pnDeclined)
+        *pnDeclined = 0;
     {
         LOCK(cs_main);
+        unsigned int nNew = 0;
+        if (DeclineHeadersBelowTipWork(headers, nNew)) {
+            if (pnDeclined)
+                *pnDeclined = nNew;
+            return state.DoS(0, false, 0, "headers-work-below-tip");
+        }
+        // The batch claims the tip's work in its targets. Before the first
+        // header is stored, every new header is held to the target it claims,
+        // so a last header with a low target and a hash above it stores
+        // nothing. One new header needs no pass: AcceptBlockHeader checks it
+        // before it stores it.
+        if (nNew > 1) {
+            for (const CBlockHeader& header : headers) {
+                if (mapBlockIndex.count(header.GetHash()) == 0 && !CheckBlockHeader(header, state))
+                    return error("%s: Consensus::CheckBlockHeader: %s, %s", __func__, header.GetHash().ToString(), FormatStateMessage(state));
+            }
+        }
         for (const CBlockHeader& header : headers) {
             CBlockIndex* pindex = NULL; // Use a temp pindex instead of ppindex to avoid a const_cast
             if (!AcceptBlockHeader(header, state, chainparams, &pindex)) {

@@ -1,0 +1,463 @@
+// Copyright (c) 2026 The Soqucoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+// Out of initial block download, headers new to the block index are stored
+// only when the chain work at the last of them is at least the active tip's.
+// The fixture's chain is regtest, where every header carries the same work, so
+// a branch's work is its fork height plus its length.
+
+#include "arith_uint256.h"
+#include "blockencodings.h"
+#include "chain.h"
+#include "chainparams.h"
+#include "consensus/merkle.h"
+#include "consensus/validation.h"
+#include "hash.h"
+#include "miner.h"
+#include "net.h"
+#include "net_processing.h"
+#include "netmessagemaker.h"
+#include "pow.h"
+#include "script/script.h"
+#include "validation.h"
+
+#include "test/test_bitcoin.h"
+
+#include <boost/test/unit_test.hpp>
+
+namespace
+{
+NodeId nNextPeer = 7100;
+
+void Solve(CBlockHeader& header)
+{
+    while (!CheckProofOfWork(header.GetPoWHash(), header.nBits, Params().GetConsensus(0)))
+        ++header.nNonce;
+}
+
+// A header on a block of the index, at the target the retarget asks for.
+CBlockHeader HeaderOn(const CBlockIndex* pindexPrev, uint32_t nSalt)
+{
+    CBlockHeader header;
+    header.nVersion = chainActive.Tip()->nVersion;
+    header.hashPrevBlock = pindexPrev->GetBlockHash();
+    header.hashMerkleRoot = ArithToUint256(arith_uint256(nSalt));
+    header.nTime = pindexPrev->GetBlockTime() + 1;
+    header.nBits = GetNextWorkRequired(pindexPrev, &header, Params().GetConsensus(pindexPrev->nHeight + 1));
+    Solve(header);
+    return header;
+}
+
+// A header on a header the index may not hold.
+CBlockHeader HeaderOn(const CBlockHeader& prev, uint32_t nSalt)
+{
+    CBlockHeader header;
+    header.nVersion = prev.nVersion;
+    header.hashPrevBlock = prev.GetHash();
+    header.hashMerkleRoot = ArithToUint256(arith_uint256(nSalt));
+    header.nTime = prev.nTime + 1;
+    header.nBits = prev.nBits;
+    Solve(header);
+    return header;
+}
+
+std::vector<CBlockHeader> Branch(const CBlockIndex* pindexFork, size_t nLength, uint32_t nSalt)
+{
+    std::vector<CBlockHeader> headers;
+    headers.push_back(HeaderOn(pindexFork, nSalt));
+    while (headers.size() < nLength)
+        headers.push_back(HeaderOn(headers.back(), nSalt + headers.size()));
+    return headers;
+}
+
+// A block that passes CheckBlock on a block of the index.
+CBlock BlockOn(const CBlockIndex* pindexPrev, uint32_t nSalt)
+{
+    std::unique_ptr<CBlockTemplate> tmpl =
+        BlockAssembler(Params()).CreateNewBlock(CScript() << OP_1 << std::vector<unsigned char>(32, 0xe7), true);
+    BOOST_REQUIRE(tmpl != nullptr);
+    CBlock block = tmpl->block;
+    CMutableTransaction coinbase(*block.vtx[0]);
+    coinbase.vin[0].scriptSig = CScript() << (pindexPrev->nHeight + 1) << CScriptNum(nSalt) << OP_0;
+    block.vtx[0] = MakeTransactionRef(coinbase);
+    block.hashPrevBlock = pindexPrev->GetBlockHash();
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    block.nTime = pindexPrev->GetBlockTime() + 1;
+    block.nBits = GetNextWorkRequired(pindexPrev, &block, Params().GetConsensus(pindexPrev->nHeight + 1));
+    block.nNonce = 0;
+    Solve(block);
+    return block;
+}
+
+bool Indexed(const CBlockHeader& header)
+{
+    LOCK(cs_main);
+    return mapBlockIndex.count(header.GetHash()) != 0;
+}
+
+size_t IndexSize()
+{
+    LOCK(cs_main);
+    return mapBlockIndex.size();
+}
+
+struct Offer {
+    bool fAccepted;
+    int nDoS;
+    std::string strReason;
+    unsigned int nDeclined;
+    const CBlockIndex* pindexLast;
+};
+
+Offer OfferHeaders(const std::vector<CBlockHeader>& headers)
+{
+    Offer offer;
+    offer.pindexLast = NULL;
+    offer.nDeclined = 0;
+    CValidationState state;
+    offer.fAccepted = ProcessNewBlockHeaders(headers, state, Params(), &offer.pindexLast, &offer.nDeclined);
+    offer.nDoS = -1;
+    state.IsInvalid(offer.nDoS);
+    offer.strReason = state.GetRejectReason();
+    return offer;
+}
+
+// Puts a message in the peer's queue as the socket thread does, and processes
+// it.
+void Deliver(CConnman& connman, CNode& peer, const CSerializedNetMsg& msg)
+{
+    uint256 hash = Hash(msg.data.data(), msg.data.data() + msg.data.size());
+    CMessageHeader hdr(Params().MessageStart(), msg.command.c_str(), msg.data.size());
+    memcpy(hdr.pchChecksum, hash.begin(), CMessageHeader::CHECKSUM_SIZE);
+    std::vector<unsigned char> header;
+    CVectorWriter{SER_NETWORK, INIT_PROTO_VERSION, header, 0, hdr};
+    {
+        LOCK(peer.cs_vProcessMsg);
+        peer.vProcessMsg.emplace_back(Params().MessageStart(), SER_NETWORK, INIT_PROTO_VERSION);
+        CNetMessage& received = peer.vProcessMsg.back();
+        BOOST_REQUIRE_EQUAL(received.readHeader((const char*)header.data(), header.size()), (int)header.size());
+        BOOST_REQUIRE_EQUAL(received.readData((const char*)msg.data.data(), msg.data.size()), (int)msg.data.size());
+        BOOST_REQUIRE(received.complete());
+        peer.nProcessQueueSize += msg.data.size() + CMessageHeader::HEADER_SIZE;
+    }
+    peer.fPauseSend = false;
+    std::atomic<bool> interruptDummy(false);
+    ProcessMessages(&peer, connman, interruptDummy);
+}
+
+void DeliverHeaders(CConnman& connman, CNode& peer, const std::vector<CBlockHeader>& headers)
+{
+    std::vector<CBlock> blocks;
+    for (const CBlockHeader& header : headers)
+        blocks.push_back(CBlock(header));
+    Deliver(connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::HEADERS, blocks));
+}
+
+CNodeStateStats StatsOf(const CNode& peer)
+{
+    CNodeStateStats stats;
+    LOCK(cs_main);
+    BOOST_REQUIRE(GetNodeStateStats(peer.GetId(), stats));
+    return stats;
+}
+
+// A chain of 30 blocks whose tip is of this minute, so the node is out of
+// initial block download.
+struct SyncedChainSetup : public TestingSetup {
+    SyncedChainSetup() : TestingSetup(CBaseChainParams::REGTEST)
+    {
+        Mine(30);
+        BOOST_REQUIRE(!IsInitialBlockDownload());
+    }
+
+    const CBlockIndex* Below(int nDepth)
+    {
+        LOCK(cs_main);
+        return chainActive[chainActive.Height() - nDepth];
+    }
+
+    // Mines blocks through the production miner and connects them.
+    void Mine(int nBlocks)
+    {
+        for (int i = 0; i < nBlocks; i++) {
+            const int nHeight = chainActive.Height() + 1;
+            std::unique_ptr<CBlockTemplate> tmpl =
+                BlockAssembler(Params()).CreateNewBlock(CScript() << OP_1 << std::vector<unsigned char>(32, 0xe7), true);
+            BOOST_REQUIRE(tmpl != nullptr);
+            CBlock block = tmpl->block;
+            block.hashMerkleRoot = BlockMerkleRoot(block);
+            Solve(block);
+            BOOST_REQUIRE(ProcessNewBlock(Params(), std::make_shared<const CBlock>(block), true, nullptr));
+            BOOST_REQUIRE_EQUAL(chainActive.Height(), nHeight);
+        }
+    }
+
+    void Connect(CNode& peer)
+    {
+        peer.SetSendVersion(PROTOCOL_VERSION);
+        peer.SetRecvVersion(PROTOCOL_VERSION);
+        GetNodeSignals().InitializeNode(&peer, *connman);
+        peer.nVersion = 1;
+        peer.fSuccessfullyConnected = true;
+    }
+
+    void Disconnect(CNode& peer)
+    {
+        bool fUpdateConnectionTime = false;
+        GetNodeSignals().FinalizeNode(peer.GetId(), fUpdateConnectionTime);
+    }
+};
+
+CAddress PeerAddress(unsigned char nLast)
+{
+    struct in_addr s;
+    s.s_addr = 0x0a0b0c00 | nLast;
+    return CAddress(CService(CNetAddr(s), Params().GetDefaultPort()), NODE_NONE);
+}
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(headers_work_bound_tests)
+
+// The attack: 201 headers on a block five below the tip, each sent alone, and
+// a run of three on the same block. Each connects and passes every header
+// rule; none is stored, none is refused as invalid, and the node counts them.
+BOOST_FIXTURE_TEST_CASE(side_headers_below_the_tips_work_are_not_stored, SyncedChainSetup)
+{
+    const size_t nIndexBefore = IndexSize();
+    const uint64_t nCountBefore = GetHeadersDeclined();
+    const CBlockIndex* pindexFork = Below(5);
+
+    std::vector<CBlockHeader> sent;
+    for (uint32_t i = 0; i < 201; i++)
+        sent.push_back(HeaderOn(pindexFork, 1 + i));
+    for (const CBlockHeader& header : sent) {
+        const Offer offer = OfferHeaders({header});
+        BOOST_CHECK(!offer.fAccepted);
+        BOOST_CHECK_EQUAL(offer.nDoS, 0);
+        BOOST_CHECK_EQUAL(offer.nDeclined, 1U);
+        BOOST_CHECK(offer.pindexLast == NULL);
+        BOOST_CHECK(!Indexed(header));
+    }
+
+    const std::vector<CBlockHeader> run = Branch(pindexFork, 3, 1000);
+    const Offer offer = OfferHeaders(run);
+    BOOST_CHECK(!offer.fAccepted);
+    BOOST_CHECK_EQUAL(offer.nDoS, 0);
+    BOOST_CHECK_EQUAL(offer.nDeclined, 3U);
+
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+    BOOST_CHECK_EQUAL(GetHeadersDeclined() - nCountBefore, 204U);
+}
+
+// The same headers by the three messages a peer has: a headers message, a
+// compact block and a block it was not asked for. Nothing is stored, the peer
+// keeps a score of 0 and its link, its count rises, and a declined block
+// leaves no entry in the map of block sources.
+BOOST_FIXTURE_TEST_CASE(side_headers_by_each_message_are_declined_with_no_score, SyncedChainSetup)
+{
+    CNode peer(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(1), 0, 0, "", true);
+    Connect(peer);
+    const size_t nIndexBefore = IndexSize();
+    const uint64_t nCountBefore = GetHeadersDeclined();
+    const size_t nSourcesBefore = BlockSourceCountForTests();
+    const CBlockIndex* pindexFork = Below(5);
+
+    for (uint32_t i = 0; i < 5; i++)
+        DeliverHeaders(*connman, peer, {HeaderOn(pindexFork, 1 + i)});
+    DeliverHeaders(*connman, peer, Branch(pindexFork, 3, 100));
+    BOOST_CHECK_EQUAL(StatsOf(peer).nHeadersDeclined, 8U);
+
+    for (uint32_t i = 0; i < 5; i++) {
+        const CBlockHeaderAndShortTxIDs cmpctblock(BlockOn(pindexFork, 200 + i), true);
+        Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::CMPCTBLOCK, cmpctblock));
+    }
+    BOOST_CHECK_EQUAL(StatsOf(peer).nHeadersDeclined, 13U);
+
+    for (uint32_t i = 0; i < 5; i++)
+        Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, BlockOn(pindexFork, 300 + i)));
+    BOOST_CHECK_EQUAL(StatsOf(peer).nHeadersDeclined, 18U);
+
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+    BOOST_CHECK_EQUAL(GetHeadersDeclined() - nCountBefore, 18U);
+    BOOST_CHECK_EQUAL(BlockSourceCountForTests(), nSourcesBefore);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 0);
+    BOOST_CHECK(!peer.fDisconnect);
+    Disconnect(peer);
+}
+
+// A branch from ten below the tip: its first nine headers end below the tip's
+// work and are declined; ten end at the tip's work and are stored; the whole
+// branch of twelve, ten of them now known, is stored and its last header is
+// the one returned.
+BOOST_FIXTURE_TEST_CASE(a_branch_that_reaches_the_tips_work_is_stored_whole, SyncedChainSetup)
+{
+    const int nTipHeight = chainActive.Height();
+    const std::vector<CBlockHeader> branch = Branch(Below(10), 12, 1);
+
+    const Offer nine = OfferHeaders(std::vector<CBlockHeader>(branch.begin(), branch.begin() + 9));
+    BOOST_CHECK(!nine.fAccepted);
+    BOOST_CHECK_EQUAL(nine.nDeclined, 9U);
+    BOOST_CHECK(!Indexed(branch[0]));
+
+    const Offer ten = OfferHeaders(std::vector<CBlockHeader>(branch.begin(), branch.begin() + 10));
+    BOOST_CHECK(ten.fAccepted);
+    BOOST_CHECK_EQUAL(ten.nDeclined, 0U);
+    BOOST_REQUIRE(ten.pindexLast != NULL);
+    BOOST_CHECK_EQUAL(ten.pindexLast->nHeight, nTipHeight);
+    BOOST_CHECK(ten.pindexLast->nChainWork == chainActive.Tip()->nChainWork);
+
+    const Offer whole = OfferHeaders(branch);
+    BOOST_CHECK(whole.fAccepted);
+    BOOST_REQUIRE(whole.pindexLast != NULL);
+    BOOST_CHECK_EQUAL(whole.pindexLast->nHeight, nTipHeight + 2);
+    for (const CBlockHeader& header : branch)
+        BOOST_CHECK(Indexed(header));
+}
+
+// The race: a header at the tip's height on the tip's parent has the tip's
+// work and is stored, and so is a header built on it.
+BOOST_FIXTURE_TEST_CASE(a_header_of_the_tips_work_is_stored, SyncedChainSetup)
+{
+    const CBlockHeader rival = HeaderOn(Below(1), 1);
+    const Offer offer = OfferHeaders({rival});
+    BOOST_CHECK(offer.fAccepted);
+    BOOST_REQUIRE(offer.pindexLast != NULL);
+    BOOST_CHECK(offer.pindexLast->nChainWork == chainActive.Tip()->nChainWork);
+
+    const Offer next = OfferHeaders({HeaderOn(rival, 2)});
+    BOOST_CHECK(next.fAccepted);
+    BOOST_REQUIRE(next.pindexLast != NULL);
+    BOOST_CHECK(next.pindexLast->nChainWork > chainActive.Tip()->nChainWork);
+}
+
+// The work of a batch starts at the last header the index already holds. A
+// stored rival of an old tip followed by one new header ends below the new
+// tip: the new header is declined and counted alone, and the rival keeps its
+// entry with no failure mark. Followed by two, it ends at the tip's work.
+BOOST_FIXTURE_TEST_CASE(a_batch_is_measured_from_its_known_headers, SyncedChainSetup)
+{
+    const CBlockHeader rival = HeaderOn(Below(1), 1);
+    BOOST_REQUIRE(OfferHeaders({rival}).fAccepted);
+    Mine(2);
+
+    const std::vector<CBlockHeader> children = Branch(mapBlockIndex[rival.GetHash()], 2, 10);
+    const Offer one = OfferHeaders({rival, children[0]});
+    BOOST_CHECK(!one.fAccepted);
+    BOOST_CHECK_EQUAL(one.nDoS, 0);
+    BOOST_CHECK_EQUAL(one.nDeclined, 1U);
+    BOOST_CHECK(!Indexed(children[0]));
+    BOOST_REQUIRE(Indexed(rival));
+    BOOST_CHECK(!(mapBlockIndex[rival.GetHash()]->nStatus & BLOCK_FAILED_MASK));
+
+    const Offer two = OfferHeaders({rival, children[0], children[1]});
+    BOOST_CHECK(two.fAccepted);
+    BOOST_CHECK(Indexed(children[0]));
+    BOOST_CHECK(Indexed(children[1]));
+}
+
+// A batch whose last header claims the missing work in its target and has a
+// hash above that target: refused for that header as before the rule, and
+// the three headers before it are not stored.
+BOOST_FIXTURE_TEST_CASE(a_batch_that_claims_work_it_does_not_carry_stores_nothing, SyncedChainSetup)
+{
+    const size_t nIndexBefore = IndexSize();
+    const uint64_t nCountBefore = GetHeadersDeclined();
+    std::vector<CBlockHeader> batch = Branch(Below(5), 3, 1);
+    CBlockHeader claim = HeaderOn(batch.back(), 9);
+    claim.nBits = 0x1e0fffff;
+    while (CheckProofOfWork(claim.GetPoWHash(), claim.nBits, Params().GetConsensus(0)))
+        ++claim.nNonce;
+    batch.push_back(claim);
+
+    const Offer offer = OfferHeaders(batch);
+    BOOST_CHECK(!offer.fAccepted);
+    BOOST_CHECK_EQUAL(offer.strReason, "high-hash");
+    BOOST_CHECK_EQUAL(offer.nDoS, 50);
+    BOOST_CHECK_EQUAL(offer.nDeclined, 0U);
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+
+    // The same with two new headers, the fewest that reach the pass.
+    const CBlockHeader first = HeaderOn(Below(5), 20);
+    CBlockHeader second = HeaderOn(first, 21);
+    second.nBits = 0x1e0fffff;
+    while (CheckProofOfWork(second.GetPoWHash(), second.nBits, Params().GetConsensus(0)))
+        ++second.nNonce;
+    const Offer two = OfferHeaders({first, second});
+    BOOST_CHECK(!two.fAccepted);
+    BOOST_CHECK_EQUAL(two.strReason, "high-hash");
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+    BOOST_CHECK_EQUAL(GetHeadersDeclined(), nCountBefore);
+}
+
+// The cost the rule leaves: a last header that carries the missing work under
+// a target the retarget did not ask for. Its hash is under its own target, so
+// the batch carries the work it claims; the headers before it are stored and
+// it is refused with a score of 100.
+BOOST_FIXTURE_TEST_CASE(a_last_header_of_real_work_at_a_wrong_target_scores_100, SyncedChainSetup)
+{
+    std::vector<CBlockHeader> batch = Branch(Below(5), 3, 1);
+    CBlockHeader heavy = HeaderOn(batch.back(), 9);
+    arith_uint256 bnTarget = UintToArith256(Params().GetConsensus(0).powLimit);
+    bnTarget >>= 4;
+    heavy.nBits = bnTarget.GetCompact();
+    Solve(heavy);
+    batch.push_back(heavy);
+
+    const Offer offer = OfferHeaders(batch);
+    BOOST_CHECK(!offer.fAccepted);
+    BOOST_CHECK_EQUAL(offer.strReason, "bad-diffbits");
+    BOOST_CHECK_EQUAL(offer.nDoS, 100);
+    BOOST_CHECK_EQUAL(offer.nDeclined, 0U);
+    BOOST_CHECK(Indexed(batch[0]));
+    BOOST_CHECK(Indexed(batch[2]));
+    BOOST_CHECK(!Indexed(heavy));
+}
+
+// The handlers send one chain. A batch that is not one chain is declined
+// whole, so a header on the tip cannot carry a side header into the index. A
+// batch whose first new header has no parent in the index is left to
+// AcceptBlockHeader, which refuses it with bad-prevblk.
+BOOST_FIXTURE_TEST_CASE(a_batch_that_is_not_one_chain_is_declined, SyncedChainSetup)
+{
+    const CBlockHeader side = HeaderOn(Below(5), 1);
+    const CBlockHeader onTip = HeaderOn(Below(0), 2);
+    const Offer offer = OfferHeaders({side, onTip});
+    BOOST_CHECK(!offer.fAccepted);
+    BOOST_CHECK_EQUAL(offer.nDoS, 0);
+    BOOST_CHECK_EQUAL(offer.nDeclined, 2U);
+    BOOST_CHECK(!Indexed(side));
+    BOOST_CHECK(!Indexed(onTip));
+
+    const Offer orphan = OfferHeaders({HeaderOn(side, 3)});
+    BOOST_CHECK(!orphan.fAccepted);
+    BOOST_CHECK_EQUAL(orphan.strReason, "bad-prevblk");
+    BOOST_CHECK_EQUAL(orphan.nDoS, 10);
+    BOOST_CHECK_EQUAL(orphan.nDeclined, 0U);
+}
+
+// A declined batch connected, so it resets the count of announcements that
+// did not: nine that do not connect, a declined header, nine more, and the
+// peer has no score. The tenth in a row after that scores 20.
+BOOST_FIXTURE_TEST_CASE(a_declined_batch_resets_the_unconnecting_count, SyncedChainSetup)
+{
+    CNode peer(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(2), 0, 0, "", true);
+    Connect(peer);
+    const CBlockIndex* pindexFork = Below(5);
+    const CBlockHeader unknown = HeaderOn(pindexFork, 1);
+
+    uint32_t nSalt = 10;
+    for (int i = 0; i < 9; i++)
+        DeliverHeaders(*connman, peer, {HeaderOn(unknown, nSalt++)});
+    DeliverHeaders(*connman, peer, {HeaderOn(pindexFork, nSalt++)});
+    for (int i = 0; i < 9; i++)
+        DeliverHeaders(*connman, peer, {HeaderOn(unknown, nSalt++)});
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 0);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nHeadersDeclined, 1U);
+
+    DeliverHeaders(*connman, peer, {HeaderOn(unknown, nSalt++)});
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 20);
+    Disconnect(peer);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
