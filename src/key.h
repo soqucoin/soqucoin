@@ -155,7 +155,11 @@ public:
      */
     bool VerifyPubKey(const CPubKey& vchPubKey) const;
 
-    //! Load private key and check that public key matches.
+    //! Load an unencrypted wallet key record: the public key it names and its
+    //! private key value, which is the secret key alone or followed by the
+    //! public key. A value that carries a public key must carry the one named.
+    //! Unless fSkipCheck is true, the secret key must also produce that public
+    //! key (CheckKeyPair). Returns false and leaves the key invalid otherwise.
     bool Load(CPrivKey& privkey, CPubKey& vchPubKey, bool fSkipCheck);
 };
 
