@@ -303,6 +303,9 @@ Version rolling is not supported on this chain.
   unchanged. `-debug=net` and `-debug=1` write them. Before, each such message
   added its line to `debug.log`. An operator who reads these lines sets
   `-debug=net`.
+- A message that fails to parse for any other reason now writes one line in
+  the `net` category. Before, it wrote a block of seven lines to `debug.log`.
+  It wrote the same block to standard error.
 
 ### Fixes
 

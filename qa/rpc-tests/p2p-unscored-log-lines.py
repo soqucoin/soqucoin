@@ -16,6 +16,9 @@ The messages:
   - a ping with no payload, which is shorter than its parser reads;
   - an inv whose count is above the size limit;
   - an inv whose count is outside its shortest form;
+  - a getblocktxn with an index above 65,535, a parse failure the handler
+    does not name: it draws the same line as the two before it, and the
+    printer for unexpected exceptions writes nothing;
   - a getblocktxn for a block the node does not hold;
   - a getdata for a block off the main chain of which the node holds only the
     header, so it will not serve it;
@@ -134,6 +137,8 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
              ["ProcessMessages(inv, 5 bytes): Exception 'ReadCompactSize(): size too large"]),
             (framed(magic, b"inv", b"\xfd\x01\x00"),
              ["ProcessMessages(inv, 3 bytes): Exception 'non-canonical ReadCompactSize()"]),
+            (framed(magic, b"getblocktxn", ser_uint256(1) + b"\x01" + b"\xfe\x00\x00\x01\x00"),
+             ["ProcessMessages(getblocktxn, 38 bytes): Exception 'index overflowed 16 bits"]),
             (framed(magic, b"getblocktxn", ser_uint256(1) + b"\x00"),
              ["sent us a getblocktxn for a block we don't have"]),
             (framed(magic, b"getdata", getdata.serialize()),
@@ -155,6 +160,8 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
                 if net_log.count(line) != 1:
                     missing_with_net.append(line)
 
+        # The printer for unexpected exceptions wrote to neither log.
+        assert_equal([self.log_text(i).count("EXCEPTION:") for i in range(2)], [0, 0])
         assert_equal(written_by_default, [])
         assert_equal(missing_with_net, [])
 
