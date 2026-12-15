@@ -1239,16 +1239,24 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // An output of a waiting transaction carries the mempool's height in
         // the inputs loaded above, so nothing more is read. The rule is the
         // mempool's alone and applies at every network setting. No script
-        // has run and the sender is not scored.
+        // has run and the sender is not scored. Once an input's waiting
+        // transaction has passed, a later input from that transaction is not
+        // compared again; an input from any other waiting transaction fails
+        // at its first comparison, so the comparisons are linear in the
+        // inputs.
         if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty()) {
+            const uint256* phashPassed = nullptr;
             for (unsigned int i = 0; i < tx.vin.size(); i++) {
                 if (view.AccessCoins(tx.vin[i].prevout.hash)->nHeight != MEMPOOL_HEIGHT)
+                    continue;
+                if (phashPassed && *phashPassed == tx.vin[i].prevout.hash)
                     continue;
                 BOOST_FOREACH (const COutPoint& prevoutV6, vWitnessV6Prevouts) {
                     if (prevoutV6.hash != tx.vin[i].prevout.hash)
                         return state.DoS(0, false, REJECT_NONSTANDARD, "v6-unconfirmed-input", false,
                             strprintf("input %u spends an output of a waiting transaction that did not make each witness v6 output spent", i));
                 }
+                phashPassed = &tx.vin[i].prevout.hash;
             }
         }
 

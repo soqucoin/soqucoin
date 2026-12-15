@@ -1401,6 +1401,24 @@ BOOST_AUTO_TEST_CASE(a_spend_of_a_waiting_contract_output_takes_a_confirmed_coin
     BOOST_CHECK_EQUAL(mempool.size(), 1u);
 }
 
+// An input from a second waiting transaction is refused after an input from
+// the waiting transaction that made the contract output, and before it. The
+// rule compares the outputs once for the maker; an input of any other
+// waiting transaction is still read.
+BOOST_AUTO_TEST_CASE(an_input_of_a_second_waiting_transaction_is_refused_after_an_input_of_the_maker)
+{
+    Fund(1, 2);
+    const CMutableTransaction maker = SpendCoins(CLAIM, {PlainCoin(0)}, LOW, SIGNAL, 0, true);
+    Waits(maker);
+    const CMutableTransaction parent = SpendCoins(CLAIM, {PlainCoin(1)}, LOW, SIGNAL, 0);
+    Waits(parent);
+    for (const bool makerFirst : {true, false}) {
+        CheckRefusedWith(SpendCoins(CLAIM, Ordered(OutputOf(maker, true), OutputOf(parent), makerFirst), LOW, NO_SIGNAL, 0),
+            Unconfirmed(makerFirst ? 1 : 0), "a spend of the maker's contract output with an output of a second waiting transaction");
+    }
+    BOOST_CHECK_EQUAL(mempool.size(), 2u);
+}
+
 // The rule follows the v6 deployment, as the two rules before it do. With
 // the next block below the v6 height the claim below a waiting transaction
 // gets the verdict it had: where relay requires standard transactions, the
