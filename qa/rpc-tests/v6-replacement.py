@@ -16,13 +16,16 @@
 #         of zero is replaced by no spend that sets one.
 #   (iii) No transaction is taken that spends an output of a waiting spend of
 #         a v6 output that sets a lock time.
+#   (iv)  A spend of a v6 output that sets a lock time is taken only where
+#         its script checked a lock time above zero.
 #
 # Three nodes in a line run with -acceptnonstdtxn=0, as mainnet and stagenet
 # do: the payer's node, a node between, and a block producer. Regtest holds
 # witness v6 active from height 0. The outputs spent commit to a witness
 # script of two branches that needs no signature: OP_1 on the IF branch, the
 # claim, and a lock height under OP_CHECKLOCKTIMEVERIFY on the ELSE branch,
-# the refund. A refund therefore sets a lock time. A claim sets none.
+# the refund. A refund therefore sets a lock time. A claim sets none, and a
+# claim that sets one is refused by rule (iv).
 #
 # Sections 1 to 4: a claim takes a refund's place on every node and a refund
 # never takes a claim's; between two spends that set a lock time the fee
@@ -41,9 +44,10 @@
 # Sections 11 and 12: a claim that pays less than the refund reaches the
 # producer first. The payer's node takes it from the producer, and across a
 # node that holds the refund.
-# Sections 13 and 14: rules (i) and (iii) beside rule (ii): a claim with a
-# second input whose other spend waits toward the payer, and a claim that
-# sets a lock time with transactions below it.
+# Sections 13 and 14: rules (i), (iii) and (iv) beside rule (ii): a claim
+# with a second input whose other spend waits toward the payer; a claim that
+# sets a lock time, which enters no mempool; and a refund with transactions
+# below it.
 # Section 15: a producer whose template leaves the claim out of its block,
 # by -blockprioritysize=0 and by a full standard lane; the payer's node holds
 # the claim before and after that block.
@@ -57,10 +61,27 @@
 # before the one that makes an input of it is judged when that one arrives.
 # Section 20: a block that holds a refund is disconnected, with a spend of
 # the refund's output waiting in the mempool and with one in the same block.
+# Section 21: rule (iv). A claim that sets a lock time and names more fees
+# than the refund at a lower rate reaches the producer first, in each shape
+# and at each producer setting that kept the refund out before the rule. The
+# producer refuses it, takes the refund and mines it. The refusal from a
+# peer, under the id of a refund, from a mempool.dat, on the orphan path and
+# in testmempoolaccept.
+# Sections 22 to 25: a block is disconnected. A claim with a second input,
+# made from an output of the tip block, is refused before and after that
+# block leaves the chain, by invalidateblock and by a longer branch. A block
+# that holds such a claim leaves no spend of the v6 output behind when it is
+# disconnected, and the next refund is taken. A claim with one input returns
+# and keeps a refund out. A block's claim that sets a lock time does not
+# return, nor the spend below it.
+# Sections 26 to 28: rule (i) for a claim whose second input is an output of
+# a waiting transaction: on the orphan path, twelve times from one peer, and
+# from a mempool.dat written in each order.
 #
 
 import hashlib
 import os
+import struct
 from decimal import Decimal
 import time
 from test_framework.test_framework import BitcoinTestFramework
@@ -83,7 +104,9 @@ PLAIN_OUTPUT = CScript([OP_1, b'\x11' * 32])
 # The last witness item as the builders send it: 0x00 and 1,312 bytes.
 TRAILER = b'\x00' + b'\x11' * 1312
 FUNDED = 100 * COIN
-OUTPUTS = 40
+OUTPUTS = 64
+# An output beside the first of a spend that is made wide.
+SMALL = COIN // 50
 LOW = COIN // 100
 HIGH = COIN
 # Rates in base units a virtual byte: the relay floor, a claim below the
@@ -103,9 +126,13 @@ BELOW_LOCKED = "64: v6-locktime-parent"
 BELOW_LOCKED_LOGGED = ("v6-locktime-parent, input 0 spends an output of a waiting spend of a witness v6 output "
                        "that sets a lock time (code 64)")
 INSUFFICIENT_FEE = "66: insufficient fee"
+UNCHECKED = "64: v6-locktime-unchecked"
+UNCHECKED_LOGGED = "v6-locktime-unchecked, the script checked no lock time above zero (code 64)"
+IMPORTED = "Imported mempool transactions from disk: "
 MISSING_INPUTS = "Missing inputs"
 # The budget of a peer for refusals by scripts with no score
-# (unscored-refusal-budget.py). No rule here counts toward it.
+# (unscored-refusal-budget.py). Rule (iv) alone counts toward it here, and
+# that test holds its count.
 BUDGET = 10
 ARGS = ["-acceptnonstdtxn=0", "-debug=mempoolrej"]
 
@@ -167,14 +194,16 @@ class V6ReplacementTest(BitcoinTestFramework):
         assert self.used <= OUTPUTS
         return self.used - 1
 
-    def spend(self, n, selector, fee, lock_time, sequence=NO_SIGNAL, pay_to=PLAIN_OUTPUT, funding=None):
+    def spend(self, n, selector, fee, lock_time, sequence=NO_SIGNAL, pay_to=PLAIN_OUTPUT, funding=None, outs=0):
         """Spends output n of the funding transaction, or of `funding`, to
-        one output with the witness [selector] [witnessScript] [trailer]."""
+        one output and `outs` small ones more, with the witness [selector]
+        [witnessScript] [trailer]."""
         tx = CTransaction()
         tx.nVersion = 2
         tx.nLockTime = lock_time
         tx.vin.append(CTxIn(COutPoint((funding or self.funding).sha256, n), b'', sequence))
-        tx.vout.append(CTxOut(FUNDED - fee, pay_to))
+        tx.vout.append(CTxOut(FUNDED - fee - outs * SMALL, pay_to))
+        tx.vout.extend([CTxOut(SMALL, PLAIN_OUTPUT)] * outs)
         witness = CTxInWitness()
         witness.scriptWitness.stack = [selector, WITNESS_SCRIPT, TRAILER]
         tx.wit.vtxinwit = [witness]
@@ -206,6 +235,14 @@ class V6ReplacementTest(BitcoinTestFramework):
     def at(self, rate):
         """The fee of a spend of one v6 output at `rate` base units a virtual byte."""
         return rate * self.size
+
+    def locked_claim(self, n, rate, outs=0, lock_time=1, sequence=NO_SIGNAL):
+        """A spend of output n by the claim branch that sets a lock time, at
+        `rate` base units a virtual byte of its own size, with `outs` more
+        outputs."""
+        probe = self.spend(n, b'\x01', LOW, lock_time, sequence, outs=outs)
+        size = self.nodes[0].decoderawtransaction(bytes_to_hex_str(probe.serialize_with_witness()))['vsize']
+        return self.spend(n, b'\x01', rate * size, lock_time, sequence, outs=outs)
 
     def claim_with_coin(self, n, coin, fee, sequence=SIGNAL, parent=None):
         """A claim of output n that spends an output of the first node's
@@ -303,6 +340,49 @@ class V6ReplacementTest(BitcoinTestFramework):
         block.solve()
         return block
 
+    def block_after(self, parent, height):
+        """An empty block at `height` on the block `parent`."""
+        block = create_block(parent.sha256, create_coinbase(height), parent.nTime + 1)
+        block.nVersion = 4
+        block.nBits = parent.nBits
+        block.solve()
+        return block
+
+    def take_block(self, block):
+        """The first node takes `block` as its tip, and every node follows."""
+        assert_equal(self.nodes[0].submitblock(bytes_to_hex_str(block.serialize(True))), None)
+        sync_blocks(self.nodes)
+        for node in self.nodes:
+            assert_equal(node.getbestblockhash(), block.hash)
+
+    def write_mempool_file(self, i, txs):
+        """Writes the mempool.dat of node i, which is stopped: version 1,
+        the transactions in the order given, each with the time now and no
+        fee delta, and no deltas after them."""
+        path = os.path.join(self.options.tmpdir, "node%d" % i, "regtest", "mempool.dat")
+        with open(path, "wb") as f:
+            f.write(struct.pack("<QQ", 1, len(txs)))
+            for tx in txs:
+                f.write(tx.serialize_with_witness())
+                f.write(struct.pack("<qq", int(time.time()), 0))
+            f.write(b"\x00")
+
+    def start_second_on(self, txs, logged):
+        """The second node, which is stopped, is started on a mempool.dat
+        that holds `txs`. Its log line for the file ends with `logged`,
+        where one is given. It is linked to the other two again."""
+        self.write_mempool_file(1, txs)
+        imports = self.debug_log(1).count(IMPORTED)
+        second = self.nodes[1] = start_node(1, self.options.tmpdir, ARGS)
+        assert wait_until(lambda: self.debug_log(1).count(IMPORTED) == imports + 1, timeout=60), \
+            "the second node did not log that it read mempool.dat"
+        last = [line for line in self.debug_log(1).splitlines() if IMPORTED in line][-1]
+        assert logged is None or last.endswith(IMPORTED + logged), last
+        self.join(0, 1)
+        self.join(1, 2)
+        sync_blocks(self.nodes)
+        return second
+
     # The nodes.
 
     def orphans_then(self, orphans, parent):
@@ -340,6 +420,13 @@ class V6ReplacementTest(BitcoinTestFramework):
                 assert_equal((e.error['code'], e.error['message']), (-26, reason))
             else:
                 raise AssertionError("%s was not refused" % tx.hash)
+
+    def kept_out(self, nodes, tx, waiting):
+        """Each node refuses `tx`, by whichever rule it meets first, and
+        keeps `waiting`."""
+        for node in nodes:
+            assert_raises_jsonrpc(-26, None, node.sendrawtransaction, bytes_to_hex_str(tx.serialize_with_witness()))
+            assert_equal(node.getrawmempool(), [waiting.hash])
 
     def refused_from_peer(self, tx, reason):
         """A peer sends `tx`; the first node refuses it with `reason`, as its
@@ -424,7 +511,8 @@ class V6ReplacementTest(BitcoinTestFramework):
                     self.section_5, self.section_6, self.section_7, self.section_8, self.section_9,
                     self.section_10, self.section_11, self.section_12, self.section_13, self.section_14,
                     self.section_15, self.section_16, self.section_17, self.section_18, self.section_19,
-                    self.section_20]
+                    self.section_20, self.section_21, self.section_22, self.section_23, self.section_24,
+                    self.section_25, self.section_26, self.section_27, self.section_28]
         ran = []
         for number, section in enumerate(sections, 1):
             if number >= self.options.from_section and section not in ran:
@@ -757,19 +845,25 @@ class V6ReplacementTest(BitcoinTestFramework):
 
     def section_14(self):
         first, second = self.nodes[0], self.nodes[1]
-        # 14. The claim that sets a lock time. The mempool cannot tell it
-        #     from a refund, so rule (ii) does not carry it. It waits on
-        #     every node and pays the first node's wallet. Twenty-four
-        #     transactions in a line below it would name more fees than a
-        #     refund pays. The first is refused on every node and from a
-        #     peer, and each after it has no input to spend. A refund that
-        #     pays more than the claim alone takes its place on every node
-        #     and is mined.
+        # 14. The claim that sets a lock time. Its script checked none, so
+        #     rule (iv) refuses it on every node and from a peer, with code
+        #     64 and its reason and no score. A waiting spend that sets a
+        #     lock time is then a refund. One waits on every node and pays
+        #     the first node's wallet. Twenty-four transactions in a line
+        #     below it would name more fees than a second refund pays. The
+        #     first is refused on every node and from a peer, and each after
+        #     it has no input to spend. A second refund that pays more than
+        #     the first alone takes its place on every node and is mined.
         n = self.output()
         locked_claim = self.spend(n, b'\x01', LOW, 1, NO_SIGNAL, self.wallet_script())
-        self.send(first, locked_claim)
-        self.wait_for_pools([locked_claim])
-        below = self.wallet_child(locked_claim, 1)
+        self.refused(self.nodes, locked_claim, UNCHECKED)
+        self.refused_from_peer(locked_claim, UNCHECKED_LOGGED)
+        assert_equal(self.peer.rejects[-1], (64, b"v6-locktime-unchecked", locked_claim.sha256))
+        assert_equal(sum(self.scores(first)), 0)
+        waiting_refund = self.refund(n, LOW, pay_to=self.wallet_script())
+        self.send(first, waiting_refund)
+        self.wait_for_pools([waiting_refund])
+        below = self.wallet_child(waiting_refund, 1)
         self.refused(self.nodes, below, BELOW_LOCKED)
         self.refused_from_peer(below, BELOW_LOCKED_LOGGED)
         assert_equal(self.peer.rejects[-1], (64, b"v6-locktime-parent", below.sha256))
@@ -779,7 +873,7 @@ class V6ReplacementTest(BitcoinTestFramework):
             parent = self.wallet_child(parent, 1)
             assert_raises_jsonrpc(-25, MISSING_INPUTS, first.sendrawtransaction,
                                   bytes_to_hex_str(parent.serialize_with_witness()))
-        self.wait_for_pools([locked_claim])
+        self.wait_for_pools([waiting_refund])
         refund = self.refund(n, 4 * LOW)
         self.send(first, refund)
         self.wait_for_pools([refund])
@@ -1004,6 +1098,329 @@ class V6ReplacementTest(BitcoinTestFramework):
         self.send(third, floor_claim)
         self.wait_for_pools([floor_claim])
         self.mine(third, [floor_claim])
+
+    def section_21(self):
+        first, second, third = self.nodes
+        # 21. Rule (iv): the claim that sets a lock time and reaches the
+        #     producer first. The payer's node and the node between hold the
+        #     refund, which pays the higher rate. The claim is larger and
+        #     names more fees at a lower rate, so before the rule the nodes
+        #     that held the refund refused the claim by its rate and the
+        #     producer that held the claim refused every refund by its fee.
+        #     The producer refuses the claim, in each shape: wide at 300
+        #     base units a virtual byte, at 999 and at the relay floor; with
+        #     the refund's own lock time; signalling; with a lock time not
+        #     reached and a final sequence; of the refund's size just below
+        #     its rate; and at twice the refund's rate, which the fee rules
+        #     would let take the refund's place. The nodes that hold the
+        #     refund keep it. Linked again, the producer takes the refund and
+        #     its next block holds it. The producer runs with
+        #     -blockprioritysize=0, then with -blockmintxfee=0.00001, then
+        #     with its default template and a payment ahead of the claim.
+        wide = [dict(rate=CLAIM_RATE, outs=240),
+                dict(rate=999, outs=70),
+                dict(rate=FLOOR_RATE, outs=1100),
+                dict(rate=CLAIM_RATE, outs=240, lock_time=LOCK_HEIGHT),
+                dict(rate=CLAIM_RATE, outs=240, sequence=SIGNAL),
+                dict(rate=CLAIM_RATE, outs=240, lock_time=499999999, sequence=0xffffffff),
+                dict(rate=REFUND_RATE - 5),
+                dict(rate=2 * REFUND_RATE)]
+        for setting, shapes in ((["-blockprioritysize=0"], wide),
+                                (["-blockmintxfee=0.00001"], [dict(rate=FLOOR_RATE + 10, outs=1120)]),
+                                ([], [dict(rate=CLAIM_RATE, outs=1120)])):
+            stop_node(self.nodes[2], 2)
+            third = self.nodes[2] = start_node(2, self.options.tmpdir, ARGS + setting)
+            self.join(1, 2)
+            sync_blocks(self.nodes)
+            for shape in shapes:
+                n = self.output()
+                self.cut(1, 2)
+                refund = self.refund(n, self.at(REFUND_RATE))
+                self.send(first, refund)
+                self.wait_for_pools([refund], [first, second])
+                claim = self.locked_claim(n, **shape)
+                self.refused([third], claim, UNCHECKED)
+                assert_equal(third.getrawmempool(), [])
+                self.kept_out([first, second], claim, refund)
+                waiting = [refund]
+                if not setting:
+                    waiting.append(self.coin_alone(first.listunspent()[0], Decimal("0.1")))
+                    self.send(third, waiting[1])
+                self.join(1, 2)
+                for tx, holder in zip(waiting, (second, third)):
+                    self.announce(holder, tx)
+                self.wait_for_pools(waiting)
+                self.mine(third, waiting)
+
+        #     From a peer, with nothing waiting: code 64 and the reason, no
+        #     score, and the peer stays connected.
+        n = self.output()
+        claim = self.locked_claim(n, 2 * REFUND_RATE)
+        answered = len(self.peer.rejects)
+        self.refused_from_peer(claim, UNCHECKED_LOGGED)
+        assert_equal(self.peer.rejects[-1], (64, b"v6-locktime-unchecked", claim.sha256))
+        assert_equal(len(self.peer.rejects), answered + 1)
+        assert_equal(sum(self.scores(first)), 0)
+        self.wait_for_pools([])
+
+        #     Under the id of a refund. A spend by the claim branch with the
+        #     refund's lock time, sequence and output has the refund's id
+        #     and another witness. A peer of its own sends it first. The
+        #     node refuses it and does not remember the id as refused: the
+        #     refund, sent by the other peer, is taken on every node.
+        refund = self.refund(n, self.at(REFUND_RATE))
+        twin = self.spend(n, b'\x01', self.at(REFUND_RATE), LOCK_HEIGHT)
+        assert_equal(twin.hash, refund.hash)
+        sender = Peer()
+        sender.add_connection(NodeConn('127.0.0.1', p2p_port(0), first, sender, services=NODE_NETWORK | NODE_WITNESS))
+        sender.wait_for_verack()
+        sender.send_message(msg_witness_tx(twin))
+        refusal = "%s from peer=" % twin.hash
+        assert wait_until(lambda: refusal in self.debug_log(0), timeout=60), "the first node did not refuse the copy"
+        lines = [line for line in self.debug_log(0).splitlines() if refusal in line]
+        assert_equal(len(lines), 1)
+        assert "was not accepted: %s" % UNCHECKED_LOGGED in lines[0], lines[0]
+        assert_equal(first.getrawmempool(), [])
+        self.peer.send_and_ping(msg_witness_tx(refund))
+        self.wait_for_pools([refund])
+        self.mine(second, [refund])
+
+        #     From a mempool.dat: the second node is started on a file that
+        #     holds a refund of one output and such a claim of another. It
+        #     loads the refund alone.
+        a, b = self.output(), self.output()
+        refund = self.refund(a, self.at(REFUND_RATE))
+        claim = self.locked_claim(b, 2 * REFUND_RATE)
+        stop_node(self.nodes[1], 1)
+        second = self.start_second_on([refund, claim], "1 successes, 1 failed, 0 expired")
+        assert_equal(second.getrawmempool(), [refund.hash])
+        self.announce(second, refund)
+        self.wait_for_pools([refund])
+        self.mine(second, [refund])
+
+        #     On the orphan path: the claim arrives before the transaction
+        #     that makes the v6 output, and is refused when that one
+        #     arrives. The peer has no score and stays connected.
+        funding = self.wallet_funding(max(first.listunspent(), key=lambda coin: coin['amount']))
+        claim = self.spend(0, b'\x01', self.at(2 * REFUND_RATE), 1, funding=funding)
+        self.orphans_then([claim], funding)
+        self.wait_for_pools([funding])
+        self.mine(second, [funding])
+
+        #     testmempoolaccept, given such a claim over a waiting refund,
+        #     answers with the refusal and leaves the refund on every node.
+        n = self.output()
+        refund = self.refund(n, self.at(REFUND_RATE))
+        self.send(first, refund)
+        self.wait_for_pools([refund])
+        claim = self.locked_claim(n, 2 * REFUND_RATE)
+        answer = first.testmempoolaccept([bytes_to_hex_str(claim.serialize_with_witness())])
+        assert_equal((answer[0]['allowed'], answer[0]['reject-reason']), (False, UNCHECKED))
+        self.wait_for_pools([refund])
+        self.mine(second, [refund])
+
+    def section_22(self):
+        first, second, third = self.nodes
+        # 22. A claim with a second input, made from an output of the tip
+        #     block. A refund waits on every node. The first node's wallet
+        #     spends a coin, and a block made by hand holds that spend alone.
+        #     The claim spends the v6 output and the spend's output, now in
+        #     a block. It is refused on every node and from a peer by rule
+        #     (i), at no score, and the refund keeps its place. The block
+        #     then leaves the chain, by invalidateblock and then by a branch
+        #     of two blocks: the wallet's spend returns to every mempool
+        #     beside the refund, and the claim is refused again. A second
+        #     spend of the coin replaces the first. The refund waits through
+        #     all of it and the producer's block holds it.
+        for by_branch in (False, True):
+            n = self.output()
+            refund = self.refund(n, LOW)
+            self.send(first, refund)
+            self.wait_for_pools([refund])
+            coin = first.listunspent()[0]
+            parent, parent_output = self.wallet_spend(coin, Decimal(LOW) / COIN)
+            height = first.getblockcount()
+            side = self.block_with([])
+            block = self.block_with([parent])
+            self.take_block(block)
+            self.wait_for_pools([refund])
+            claim = self.claim_with_coin(n, parent_output, HIGH, parent=parent)
+            self.refused(self.nodes, claim, MULTI_INPUT)
+            self.refused_from_peer(claim, multi_input_logged(2, 1))
+            assert_equal(sum(self.scores(first)), 0)
+            self.wait_for_pools([refund])
+            if by_branch:
+                first.submitblock(bytes_to_hex_str(side.serialize(True)))
+                self.take_block(self.block_after(side, height + 2))
+            else:
+                for node in self.nodes:
+                    node.invalidateblock(block.hash)
+            self.wait_for_pools([refund, parent])
+            self.refused(self.nodes, claim, MULTI_INPUT)
+            again = self.coin_alone(coin, 2)
+            self.send(first, again)
+            self.wait_for_pools([refund, again])
+            self.mine(third, [refund, again])
+
+    def section_23(self):
+        first, second, third = self.nodes
+        # 23. A block that holds a claim with a second input, as a producer
+        #     without rule (i) mines one. A refund waits on every node. The
+        #     block holds a wallet spend and a claim of the v6 output and of
+        #     that spend's output. Every node takes it and the refund leaves
+        #     every mempool. Every node then disconnects it: the wallet
+        #     spend returns and the claim does not, so no spend of the v6
+        #     output waits anywhere, and no peer is scored. The payer's next
+        #     refund is taken on every node and mined. It is a new
+        #     transaction: a node does not announce one id to a peer twice.
+        n = self.output()
+        refund = self.refund(n, LOW)
+        self.send(first, refund)
+        self.wait_for_pools([refund])
+        parent, parent_output = self.wallet_spend(first.listunspent()[0], Decimal(LOW) / COIN)
+        claim = self.claim_with_coin(n, parent_output, HIGH, parent=parent)
+        block = self.block_with([parent, claim])
+        self.take_block(block)
+        self.wait_for_pools([])
+        for node in self.nodes:
+            node.invalidateblock(block.hash)
+        self.wait_for_pools([parent])
+        for node in self.nodes:
+            assert node.gettxout(self.funding.hash, n, True) is not None
+            assert_equal(sum(self.scores(node)), 0)
+        next_refund = self.refund(n, 2 * LOW)
+        self.send(first, next_refund)
+        self.wait_for_pools([parent, next_refund])
+        self.mine(third, [parent, next_refund])
+
+    def section_24(self):
+        first, second, third = self.nodes
+        # 24. A claim with one input in the tip block. Every node
+        #     disconnects the block: the claim returns to every mempool, and
+        #     a refund that pays more is refused on every node as a
+        #     conflict. The claim is mined again.
+        n = self.output()
+        claim = self.claim(n, LOW)
+        self.send(first, claim)
+        self.wait_for_pools([claim])
+        mined = self.mine(second, [claim])
+        for node in self.nodes:
+            node.invalidateblock(mined)
+        self.wait_for_pools([claim])
+        self.refused(self.nodes, self.refund(n, HIGH), CONFLICT)
+        self.mine(third, [claim])
+
+    def section_25(self):
+        first, second, third = self.nodes
+        # 25. A block that holds a claim that sets a lock time, and a spend
+        #     of the claim's output. A block may hold them. A refund waits
+        #     on every node and leaves every mempool when the block
+        #     connects. Every node then disconnects the block: rule (iv)
+        #     refuses the claim on its way back, the spend below it leaves
+        #     with it, and no mempool holds anything. The payer's next
+        #     refund is taken on every node and mined.
+        n = self.output()
+        refund = self.refund(n, self.at(REFUND_RATE))
+        self.send(first, refund)
+        self.wait_for_pools([refund])
+        locked_claim = self.spend(n, b'\x01', LOW, 1, NO_SIGNAL, self.wallet_script())
+        below = self.wallet_child(locked_claim, 1)
+        block = self.block_with([locked_claim, below])
+        self.take_block(block)
+        self.wait_for_pools([])
+        for node in self.nodes:
+            node.invalidateblock(block.hash)
+        for node in self.nodes:
+            assert_equal(node.getrawmempool(), [])
+            assert node.gettxout(self.funding.hash, n, True) is not None
+            assert_equal(sum(self.scores(node)), 0)
+        next_refund = self.refund(n, self.at(REFUND_RATE + 10))
+        self.send(first, next_refund)
+        self.wait_for_pools([next_refund])
+        self.mine(third, [next_refund])
+
+    def section_26(self):
+        first, second = self.nodes[0], self.nodes[1]
+        # 26. The claim as an orphan. No spend of the v6 output waits. A
+        #     peer sends a claim that spends it and an output of a wallet
+        #     spend the node does not hold, and then that spend, which
+        #     signals. The node takes the spend, judges the claim and
+        #     refuses it by rule (i): no mempool holds the claim, and the
+        #     peer keeps its score of 0 and its link. A refund sent then is
+        #     taken on every node. A second spend of the coin replaces the
+        #     first, the refund keeps its place and is mined.
+        n = self.output()
+        coin = first.listunspent()[0]
+        parent, parent_output = self.wallet_spend(coin, Decimal(LOW) / COIN)
+        orphan_claim = self.claim_with_coin(n, parent_output, HIGH, parent=parent)
+        self.orphans_then([orphan_claim], parent)
+        self.wait_for_pools([parent])
+        refund = self.refund(n, LOW)
+        self.send(first, refund)
+        self.wait_for_pools([parent, refund])
+        again = self.coin_alone(coin, 2)
+        self.send(first, again)
+        self.wait_for_pools([refund, again])
+        self.mine(second, [refund, again])
+
+    def section_27(self):
+        first, second = self.nodes[0], self.nodes[1]
+        # 27. Rule (i) costs a peer nothing for a claim below a waiting
+        #     transaction. A spend of the first node's wallet waits. One
+        #     peer sends BUDGET + 2 different claims of a v6 output and of
+        #     that spend's output. Each is refused and answered with code
+        #     64 and the reason, the ban scores stay 0 and the peer stays
+        #     connected, past the budget for refusals by scripts. The node
+        #     then takes a claim of the v6 output alone from the peer, and
+        #     it is mined with the wallet's spend.
+        n = self.output()
+        parent, parent_output = self.wallet_spend(first.listunspent()[0], Decimal(LOW) / COIN)
+        self.send(first, parent)
+        self.wait_for_pools([parent])
+        answered = len(self.peer.rejects)
+        for i in range(BUDGET + 2):
+            claim_below = self.claim_with_coin(n, parent_output, HIGH + i)
+            self.refused_from_peer(claim_below, multi_input_logged(2, 1))
+            assert_equal(self.peer.rejects[-1], (64, b"v6-multi-input", claim_below.sha256))
+            assert_equal(sum(self.scores(first)), 0)
+        assert_equal(len(self.peer.rejects), answered + BUDGET + 2)
+        taken = self.claim(n, LOW)
+        self.peer.send_and_ping(msg_witness_tx(taken))
+        self.wait_for_pools([parent, taken])
+        self.mine(second, [parent, taken])
+
+    def section_28(self):
+        first, second = self.nodes[0], self.nodes[1]
+        # 28. A mempool file that holds a claim below a waiting transaction,
+        #     as a node without rule (i) writes one. The second node is
+        #     stopped and its mempool.dat is written by hand, with the
+        #     wallet's spend ahead of the claim and then with the claim
+        #     ahead of it. Started on each, the node loads the spend and not
+        #     the claim. Read after the spend, the claim is refused by rule
+        #     (i) and the node logs one transaction as failed. Read before
+        #     it, the claim has an input the node cannot find; the node's
+        #     count of failures leaves that case out, so the mempool alone
+        #     is read there. A refund of the v6 output is then taken on
+        #     every node, a second spend of the coin replaces the first, and
+        #     the refund is mined.
+        n = self.output()
+        coin = first.listunspent()[0]
+        parent, parent_output = self.wallet_spend(coin, Decimal(LOW) / COIN)
+        claim_below = self.claim_with_coin(n, parent_output, HIGH, parent=parent)
+        for order, logged in (([parent, claim_below], "1 successes, 1 failed, 0 expired"),
+                              ([claim_below, parent], None)):
+            stop_node(self.nodes[1], 1)
+            second = self.start_second_on(order, logged)
+            assert_equal(second.getrawmempool(), [parent.hash])
+        self.announce(second, parent)
+        self.wait_for_pools([parent])
+        refund = self.refund(n, LOW)
+        self.send(second, refund)
+        self.wait_for_pools([parent, refund])
+        again = self.coin_alone(coin, 2)
+        self.send(first, again)
+        self.wait_for_pools([refund, again])
+        self.mine(second, [refund, again])
 
 
 if __name__ == '__main__':
