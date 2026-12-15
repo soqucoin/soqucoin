@@ -5,52 +5,45 @@
 
 from test_framework.test_framework import ComparisonTestFramework
 from test_framework.util import *
-from test_framework.mininode import ToHex, CTransaction, NetworkThread
-from test_framework.blocktools import create_coinbase, create_block
-from test_framework.comptool import TestInstance, TestManager
-from test_framework.script import *
-from io import BytesIO
+from test_framework.mininode import CTransaction, CTxIn, CTxOut, COutPoint, CTxInWitness, NetworkThread, COIN
+from test_framework.blocktools import create_coinbase, create_block, add_witness_commitment
+from test_framework.comptool import TestInstance, TestManager, RejectResult
+from test_framework.script import CScript, OP_1, OP_11, OP_12, OP_CHECKSEQUENCEVERIFY, OP_DROP, sha256
+import copy
 import time
 
 '''
-This test is meant to exercise activation of the first version bits soft fork
-This soft fork will activate the following BIPS:
-BIP 68  - nSequence relative lock times
-BIP 112 - CHECKSEQUENCEVERIFY
-BIP 113 - MedianTimePast semantics for nLockTime
+BIP68, BIP112 and BIP113 on this chain, enforced from genesis.
 
-regtest lock-in with 108/144 block signalling
-activation after a further 144 blocks
+Every network has DEPLOYMENT_CSV ALWAYS_ACTIVE, regtest included
+(src/chainparams.cpp:1041-1043), so the rules are tested from the first
+spendable height with no activation phase:
+- BIP68: a version 2 or higher transaction's input sequence numbers are
+  relative locks, enforced in ConnectBlock (LOCKTIME_VERIFY_SEQUENCE,
+  src/validation.cpp:3811-3814; CalculateSequenceLocks, :327-376).
+- BIP113: a block's transactions are final against the median time past of
+  the previous block (LOCKTIME_MEDIAN_TIME_PAST, src/validation.cpp:7762-7764).
+- BIP112: OP_CHECKSEQUENCEVERIFY runs in witness version 6 and 11 scripts
+  (EvalScript, src/script/interpreter.cpp:1133-1144; CheckSequence,
+  :2825-2863). Version 11 needs no signature: the program is the SHA-256 of
+  the sub-version byte 0xc0 and the script, the witness that item and the
+  one-byte trailer 0x00.
 
-mine 82 blocks whose coinbases will be used to generate inputs for our tests
-mine 61 blocks to transition from DEFINED to STARTED
-mine 144 blocks only 100 of which are signaling readiness in order to fail to change state this period
-mine 144 blocks with 108 signaling and verify STARTED->LOCKED_IN
-mine 140 blocks and seed block chain with the 82 inputs will use for our tests at height 572
-mine 3 blocks and verify still at LOCKED_IN and test that enforcement has not triggered
-mine 1 block and test that enforcement has triggered (which triggers ACTIVE)
-Test BIP 113 is enforced
-Mine 4 blocks so next height is 580 and test BIP 68 is enforced for time and height
-Mine 1 block so next height is 581 and test BIP 68 now passes time but not height
-Mine 1 block so next height is 582 and test BIP 68 now passes time and height
-Test that BIP 112 is enforced
+Constants from the inherited test, checked against this tree:
+SEQUENCE_LOCKTIME_DISABLE_FLAG 1<<31, SEQUENCE_LOCKTIME_TYPE_FLAG 1<<22,
+SEQUENCE_LOCKTIME_MASK 0xffff, SEQUENCE_LOCKTIME_GRANULARITY 9, so a time
+lock of 10 is 5,120 seconds (src/primitives/transaction.h:86,91,95,104);
+bits 25 and 18 lie outside the mask and the type flag, so they carry no
+meaning. Coinbase maturity on regtest is 60 (src/chainparams.cpp:1169).
 
-Various transactions will be used to test that the BIPs rules are not enforced before the soft fork activates
-And that after the soft fork activates transactions pass and fail as they should according to the rules.
-For each BIP, transactions of versions 1 and 2 will be tested.
-----------------
-BIP 113:
-bip113tx - modify the nLocktime variable
-
-BIP 68:
-bip68txs - 16 txs with nSequence relative locktime of 10 with various bits set as per the relative_locktimes below
-
-BIP 112:
-bip112txs_vary_nSequence - 16 txs with nSequence relative_locktimes of 10 evaluated against 10 OP_CSV OP_DROP
-bip112txs_vary_nSequence_9 - 16 txs with nSequence relative_locktimes of 9 evaluated against 10 OP_CSV OP_DROP
-bip112txs_vary_OP_CSV - 16 txs with nSequence = 10 evaluated against varying {relative_locktimes of 10} OP_CSV OP_DROP
-bip112txs_vary_OP_CSV_9 - 16 txs with nSequence = 9 evaluated against varying {relative_locktimes of 10} OP_CSV OP_DROP
-bip112tx_special - test negative argument to OP_CSV
+The bead's probe comes first: a version 2 transaction whose input carries
+an unmet relative lock of 10 blocks, mined by submitblock in the block after
+its input, is refused bad-txns-nonfinal. Then the inherited matrix: 16
+sequence numbers (the lock 10 with each mix of bits 31, 25, 22 and 18) in
+version 1 and version 2 transactions, for BIP68 and for BIP112 with the
+sequence or the OP_CHECKSEQUENCEVERIFY argument varied, and BIP113 at the
+median time past. Blocks are 600 seconds apart, so the median time past of a
+block is the time of the block five below it.
 '''
 
 base_relative_locktime = 10
@@ -92,15 +85,40 @@ def all_rlt_txs(txarray):
                     txs.append(txarray[b31][b25][b22][b18])
     return txs
 
+# A witness program of a version no rule assigns (12 to 16) is anyone-can-spend
+# by consensus (VerifyScript).
+ANYONE_CAN_SPEND = CScript([OP_12, b'\x00' * 32])
+ANYONE_CAN_SPEND_WITNESS = [b'\x00']
+
+def v11_committed(script):
+    return b'\xc0' + bytes(script)
+
+def v11_output(script):
+    return CScript([OP_11, sha256(v11_committed(script))])
+
+def csv_script(arg):
+    return CScript([arg, OP_CHECKSEQUENCEVERIFY, OP_DROP, OP_1])
+
+NONFINAL = RejectResult(16, b'bad-txns-nonfinal')
+CSV_FAILED = RejectResult(16, b'mandatory-script-verify-flag-failed (Locktime requirement not satisfied)')
+CSV_NEGATIVE = RejectResult(16, b'mandatory-script-verify-flag-failed (Negative locktime)')
+
+CHAIN_ID_BITS = 0x620000  # create_block's chain id
+BLOCK_SPACING = 600
+NEGATIVE_ARG = -2
+INPUT_VALUE = 1000 * COIN
+SPEND_VALUE = INPUT_VALUE - COIN
+
 class BIP68_112_113Test(ComparisonTestFramework):
     def __init__(self):
         super().__init__()
         self.num_nodes = 1
 
     def setup_network(self):
-        # Must set the blockversion for this test
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir,
-                                 extra_args=[['-debug', '-whitelist=127.0.0.1', '-blockversion=4']],
+                                 # -par=1: scripts checked in one thread, so the
+                                 # block's reject message carries the script error.
+                                 extra_args=[['-debug', '-whitelist=127.0.0.1', '-par=1']],
                                  binary=[self.options.testbinary])
 
     def run_test(self):
@@ -109,44 +127,49 @@ class BIP68_112_113Test(ComparisonTestFramework):
         NetworkThread().start() # Start up network handling in another thread
         test.run()
 
-    def send_generic_input_tx(self, node, coinbases):
-        amount = Decimal("49.99")
-        return node.sendrawtransaction(ToHex(self.sign_transaction(node, self.create_transaction(node, node.getblock(coinbases.pop())['tx'][0], self.nodeaddress, amount))))
-
-    def create_transaction(self, node, txid, to_address, amount):
-        inputs = [{ "txid" : txid, "vout" : 0}]
-        outputs = { to_address : amount }
-        rawtx = node.createrawtransaction(inputs, outputs)
-        tx = CTransaction()
-        f = BytesIO(hex_str_to_bytes(rawtx))
-        tx.deserialize(f)
-        return tx
-
-    def sign_transaction(self, node, unsignedtx):
-        rawtx = ToHex(unsignedtx)
-        signresult = node.signrawtransaction(rawtx)
-        tx = CTransaction()
-        f = BytesIO(hex_str_to_bytes(signresult['hex']))
-        tx.deserialize(f)
-        return tx
-
-    def generate_blocks(self, number, version, test_blocks = []):
-        for i in range(number):
-            block = self.create_test_block([], version)
-            test_blocks.append([block, True])
-            self.last_block_time += 600
-            self.tip = block.sha256
-            self.tipheight += 1
-        return test_blocks
-
-    def create_test_block(self, txs, version = 536870912):
-        block = create_block(self.tip, create_coinbase(self.tipheight + 1), self.last_block_time + 600)
-        block.nVersion = version
+    def create_test_block(self, txs, fees=0):
+        coinbase = create_coinbase(self.tipheight + 1)
+        coinbase.vout[0].scriptPubKey = ANYONE_CAN_SPEND
+        coinbase.vout[0].nValue += fees
+        coinbase.rehash()
+        block = create_block(self.tip, coinbase, self.last_block_time + BLOCK_SPACING)
+        block.nVersion = CHAIN_ID_BITS | 4
         block.vtx.extend(txs)
-        block.hashMerkleRoot = block.calc_merkle_root()
-        block.rehash()
+        if txs:
+            add_witness_commitment(block)
+        else:
+            block.hashMerkleRoot = block.calc_merkle_root()
         block.solve()
         return block
+
+    def accepted(self, block):
+        self.tip = block.sha256
+        self.tipheight += 1
+        self.last_block_time += BLOCK_SPACING
+
+    def generate_blocks(self, number):
+        test_blocks = []
+        for i in range(number):
+            block = self.create_test_block([])
+            test_blocks.append([block, True])
+            self.accepted(block)
+        return TestInstance(test_blocks, sync_every_block=False)
+
+    def spend(self, outpoint, txversion, nsequence, witness_stack, nlocktime=0):
+        tx = CTransaction()
+        tx.nVersion = txversion
+        tx.vin.append(CTxIn(outpoint, b'', nsequence))
+        tx.vout.append(CTxOut(SPEND_VALUE, ANYONE_CAN_SPEND))
+        tx.nLockTime = nlocktime
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = witness_stack
+        tx.rehash()
+        return tx
+
+    def take_output(self, script):
+        n = len(self.funding_outputs)
+        self.funding_outputs.append(CTxOut(INPUT_VALUE, script))
+        return n
 
     def create_bip68txs(self, bip68inputs, txversion, locktime_delta = 0):
         txs = []
@@ -159,22 +182,14 @@ class BIP68_112_113Test(ComparisonTestFramework):
                 for b22 in range(2):
                     b18txs = []
                     for b18 in range(2):
-                        tx =  self.create_transaction(self.nodes[0], bip68inputs[i], self.nodeaddress, Decimal("49.98"))
+                        b18txs.append(self.spend(bip68inputs[i], txversion,
+                                                 relative_locktimes[b31][b25][b22][b18] + locktime_delta,
+                                                 ANYONE_CAN_SPEND_WITNESS))
                         i += 1
-                        tx.nVersion = txversion
-                        tx.vin[0].nSequence = relative_locktimes[b31][b25][b22][b18] + locktime_delta
-                        b18txs.append(self.sign_transaction(self.nodes[0], tx))
                     b22txs.append(b18txs)
                 b25txs.append(b22txs)
             txs.append(b25txs)
         return txs
-
-    def create_bip112special(self, input, txversion):
-        tx = self.create_transaction(self.nodes[0], input, self.nodeaddress, Decimal("49.98"))
-        tx.nVersion = txversion
-        signtx = self.sign_transaction(self.nodes[0], tx)
-        signtx.vin[0].scriptSig = CScript([-1, OP_CHECKSEQUENCEVERIFY, OP_DROP] + list(CScript(signtx.vin[0].scriptSig)))
-        return signtx
 
     def create_bip112txs(self, bip112inputs, varyOP_CSV, txversion, locktime_delta = 0):
         txs = []
@@ -187,112 +202,78 @@ class BIP68_112_113Test(ComparisonTestFramework):
                 for b22 in range(2):
                     b18txs = []
                     for b18 in range(2):
-                        tx =  self.create_transaction(self.nodes[0], bip112inputs[i], self.nodeaddress, Decimal("49.98"))
-                        i += 1
                         if (varyOP_CSV): # if varying OP_CSV, nSequence is fixed
-                            tx.vin[0].nSequence = base_relative_locktime + locktime_delta
+                            nsequence = base_relative_locktime + locktime_delta
+                            script = csv_script(relative_locktimes[b31][b25][b22][b18])
                         else: # vary nSequence instead, OP_CSV is fixed
-                            tx.vin[0].nSequence = relative_locktimes[b31][b25][b22][b18] + locktime_delta
-                        tx.nVersion = txversion
-                        signtx = self.sign_transaction(self.nodes[0], tx)
-                        if (varyOP_CSV):
-                            signtx.vin[0].scriptSig = CScript([relative_locktimes[b31][b25][b22][b18], OP_CHECKSEQUENCEVERIFY, OP_DROP] + list(CScript(signtx.vin[0].scriptSig)))
-                        else:
-                            signtx.vin[0].scriptSig = CScript([base_relative_locktime, OP_CHECKSEQUENCEVERIFY, OP_DROP] + list(CScript(signtx.vin[0].scriptSig)))
-                        b18txs.append(signtx)
+                            nsequence = relative_locktimes[b31][b25][b22][b18] + locktime_delta
+                            script = csv_script(base_relative_locktime)
+                        b18txs.append(self.spend(bip112inputs[i], txversion, nsequence,
+                                                 [v11_committed(script), b'\x00']))
+                        i += 1
                     b22txs.append(b18txs)
                 b25txs.append(b22txs)
             txs.append(b25txs)
         return txs
 
+    def median_time_past(self):
+        return self.nodes[0].getblockheader('%064x' % self.tip)['mediantime']
+
     def get_tests(self):
-        long_past_time = int(time.time()) - 600 * 1000 # enough to build up to 1000 blocks 10 minutes apart without worrying about getting into the future
-        self.nodes[0].setmocktime(long_past_time - 100) # enough so that the generated blocks will still all be before long_past_time
-        self.coinbase_blocks = self.nodes[0].generate(1 + 16 + 2*32 + 1) # 82 blocks generated for inputs
-        self.nodes[0].setmocktime(0) # set time back to present so yielded blocks aren't in the future as we advance last_block_time
-        self.tipheight = 82 # height of the next block to build
-        self.last_block_time = long_past_time
-        self.tip = int("0x" + self.nodes[0].getbestblockhash(), 0)
-        self.nodeaddress = self.nodes[0].getnewaddress()
+        # 600-second blocks from about 17 hours ago: the last block stays in the
+        # past and the tip is never older than the node's 24-hour tip age.
+        self.last_block_time = int(time.time()) - BLOCK_SPACING * 100
+        self.tip = int(self.nodes[0].getbestblockhash(), 16)
+        self.tipheight = self.nodes[0].getblockcount()
+        assert_equal(self.tipheight, 0)
 
-        assert_equal(get_bip9_status(self.nodes[0], 'csv')['status'], 'defined')
-        test_blocks = self.generate_blocks(61, 4)
-        yield TestInstance(test_blocks, sync_every_block=False) # 1
-        # Advanced from DEFINED to STARTED, height = 143
-        assert_equal(get_bip9_status(self.nodes[0], 'csv')['status'], 'started')
+        # Block 1's coinbase matures at block 61.
+        block1 = self.create_test_block([])
+        yield TestInstance([[block1, True]])
+        self.accepted(block1)
+        yield self.generate_blocks(60)
 
-        # Fail to achieve LOCKED_IN 100 out of 144 signal bit 0
-        # using a variety of bits to simulate multiple parallel softforks
-        test_blocks = self.generate_blocks(50, 536870913) # 0x20000001 (signalling ready)
-        test_blocks = self.generate_blocks(20, 4, test_blocks) # 0x00000004 (signalling not)
-        test_blocks = self.generate_blocks(50, 536871169, test_blocks) # 0x20000101 (signalling ready)
-        test_blocks = self.generate_blocks(24, 536936448, test_blocks) # 0x20010000 (signalling not)
-        yield TestInstance(test_blocks, sync_every_block=False) # 2
-        # Failed to advance past STARTED, height = 287
-        assert_equal(get_bip9_status(self.nodes[0], 'csv')['status'], 'started')
+        # One funding transaction at height 62 holds every input of the test.
+        # Inputs are shared by the version 1 and version 2 transactions, which
+        # are tested in separate blocks.
+        self.funding_outputs = []
+        # 16 anyone-can-spend inputs
+        bip68outputs = [self.take_output(ANYONE_CAN_SPEND) for i in range(16)]
+        # 2 sets of 16 inputs under 10 OP_CSV OP_DROP OP_1
+        bip112basicoutputs = [[self.take_output(v11_output(csv_script(base_relative_locktime))) for i in range(16)]
+                              for j in range(2)]
+        # 2 sets of 16 inputs under (relative_lock_time) OP_CSV OP_DROP OP_1
+        bip112diverseoutputs = [[self.take_output(v11_output(csv_script(rlt))) for rlt in
+                                 [relative_locktimes[b31][b25][b22][b18]
+                                  for b31 in range(2) for b25 in range(2) for b22 in range(2) for b18 in range(2)]]
+                                for j in range(2)]
+        # 1 input under -2 OP_CSV OP_DROP OP_1. The inherited test used -1, which
+        # encodes as OP_1NEGATE, an opcode outside the witness v6 and v11 script set
+        # (src/script/interpreter.cpp:2020); -2 is a one-byte data push.
+        bip112specialoutput = self.take_output(v11_output(csv_script(NEGATIVE_ARG)))
+        # 1 anyone-can-spend input
+        bip113output = self.take_output(ANYONE_CAN_SPEND)
 
-        # 108 out of 144 signal bit 0 to achieve lock-in
-        # using a variety of bits to simulate multiple parallel softforks
-        test_blocks = self.generate_blocks(58, 536870913) # 0x20000001 (signalling ready)
-        test_blocks = self.generate_blocks(26, 4, test_blocks) # 0x00000004 (signalling not)
-        test_blocks = self.generate_blocks(50, 536871169, test_blocks) # 0x20000101 (signalling ready)
-        test_blocks = self.generate_blocks(10, 536936448, test_blocks) # 0x20010000 (signalling not)
-        yield TestInstance(test_blocks, sync_every_block=False) # 3
-        # Advanced from STARTED to LOCKED_IN, height = 431
-        assert_equal(get_bip9_status(self.nodes[0], 'csv')['status'], 'locked_in')
+        funding_tx = CTransaction()
+        funding_tx.vin.append(CTxIn(COutPoint(block1.vtx[0].sha256, 0), b'', 0xffffffff))
+        funding_tx.vout = self.funding_outputs
+        funding_tx.wit.vtxinwit = [CTxInWitness()]
+        funding_tx.wit.vtxinwit[0].scriptWitness.stack = ANYONE_CAN_SPEND_WITNESS
+        funding_tx.rehash()
+        funded = INPUT_VALUE * len(self.funding_outputs)
+        input_block = self.create_test_block([funding_tx], fees=block1.vtx[0].vout[0].nValue - funded)
+        yield TestInstance([[input_block, True]])
+        self.accepted(input_block)
+        input_height = self.tipheight
+        assert_equal(input_height, 62)
 
-        # 140 more version 4 blocks
-        test_blocks = self.generate_blocks(140, 4)
-        yield TestInstance(test_blocks, sync_every_block=False) # 4
-
-        ### Inputs at height = 572
-        # Put inputs for all tests in the chain at height 572 (tip now = 571) (time increases by 600s per block)
-        # Note we reuse inputs for v1 and v2 txs so must test these separately
-        # 16 normal inputs
-        bip68inputs = []
-        for i in range(16):
-            bip68inputs.append(self.send_generic_input_tx(self.nodes[0], self.coinbase_blocks))
-        # 2 sets of 16 inputs with 10 OP_CSV OP_DROP (actually will be prepended to spending scriptSig)
-        bip112basicinputs = []
-        for j in range(2):
-            inputs = []
-            for i in range(16):
-                inputs.append(self.send_generic_input_tx(self.nodes[0], self.coinbase_blocks))
-            bip112basicinputs.append(inputs)
-        # 2 sets of 16 varied inputs with (relative_lock_time) OP_CSV OP_DROP (actually will be prepended to spending scriptSig)
-        bip112diverseinputs = []
-        for j in range(2):
-            inputs = []
-            for i in range(16):
-                inputs.append(self.send_generic_input_tx(self.nodes[0], self.coinbase_blocks))
-            bip112diverseinputs.append(inputs)
-        # 1 special input with -1 OP_CSV OP_DROP (actually will be prepended to spending scriptSig)
-        bip112specialinput = self.send_generic_input_tx(self.nodes[0], self.coinbase_blocks)
-        # 1 normal input
-        bip113input = self.send_generic_input_tx(self.nodes[0], self.coinbase_blocks)
-
-        self.nodes[0].setmocktime(self.last_block_time + 600)
-        inputblockhash = self.nodes[0].generate(1)[0] # 1 block generated for inputs to be in chain at height 572
-        self.nodes[0].setmocktime(0)
-        self.tip = int("0x" + inputblockhash, 0)
-        self.tipheight += 1
-        self.last_block_time += 600
-        assert_equal(len(self.nodes[0].getblock(inputblockhash,True)["tx"]), 82+1)
-
-        # 2 more version 4 blocks
-        test_blocks = self.generate_blocks(2, 4)
-        yield TestInstance(test_blocks, sync_every_block=False) # 5
-        # Not yet advanced to ACTIVE, height = 574 (will activate for block 576, not 575)
-        assert_equal(get_bip9_status(self.nodes[0], 'csv')['status'], 'locked_in')
-
-        # Test both version 1 and version 2 transactions for all tests
-        # BIP113 test transaction will be modified before each use to put in appropriate block time
-        bip113tx_v1 = self.create_transaction(self.nodes[0], bip113input, self.nodeaddress, Decimal("49.98"))
-        bip113tx_v1.vin[0].nSequence = 0xFFFFFFFE
-        bip113tx_v1.nVersion = 1
-        bip113tx_v2 = self.create_transaction(self.nodes[0], bip113input, self.nodeaddress, Decimal("49.98"))
-        bip113tx_v2.vin[0].nSequence = 0xFFFFFFFE
-        bip113tx_v2.nVersion = 2
+        def outpoints(ns):
+            return [COutPoint(funding_tx.sha256, n) for n in ns]
+        bip68inputs = outpoints(bip68outputs)
+        bip112basicinputs = [outpoints(ns) for ns in bip112basicoutputs]
+        bip112diverseinputs = [outpoints(ns) for ns in bip112diverseoutputs]
+        bip112specialinput = COutPoint(funding_tx.sha256, bip112specialoutput)
+        bip113input = COutPoint(funding_tx.sha256, bip113output)
 
         # For BIP68 test all 16 relative sequence locktimes
         bip68txs_v1 = self.create_bip68txs(bip68inputs, 1)
@@ -311,89 +292,40 @@ class BIP68_112_113Test(ComparisonTestFramework):
         # sequence lock time of 9 against 16 (relative_lock_time) OP_CSV OP_DROP inputs
         bip112txs_vary_OP_CSV_9_v1 = self.create_bip112txs(bip112diverseinputs[1], True, 1, -1)
         bip112txs_vary_OP_CSV_9_v2 = self.create_bip112txs(bip112diverseinputs[1], True, 2, -1)
-        # -1 OP_CSV OP_DROP input
-        bip112tx_special_v1 = self.create_bip112special(bip112specialinput, 1)
-        bip112tx_special_v2 = self.create_bip112special(bip112specialinput, 2)
+        # -2 OP_CSV OP_DROP input
+        special_witness = [v11_committed(csv_script(NEGATIVE_ARG)), b'\x00']
+        bip112tx_special_v1 = self.spend(bip112specialinput, 1, 0xffffffff, special_witness)
+        bip112tx_special_v2 = self.spend(bip112specialinput, 2, 0xffffffff, special_witness)
 
+        ### The bead's probe ###
+        # A version 2 transaction with a relative lock of 10 blocks on an input
+        # one block deep, mined by submitblock: refused.
+        probe = self.create_test_block([bip68txs_v2[0][0][0][0]])
+        assert_equal(self.nodes[0].submitblock(bytes_to_hex_str(probe.serialize(True))), 'bad-txns-nonfinal')
+        assert_equal(self.nodes[0].getbestblockhash(), '%064x' % self.tip)
 
-        ### TESTING ###
-        ##################################
-        ### Before Soft Forks Activate ###
-        ##################################
-        # All txs should pass
-        ### Version 1 txs ###
-        success_txs = []
-        # add BIP113 tx and -1 CSV tx
-        bip113tx_v1.nLockTime = self.last_block_time - 600 * 5 # = MTP of prior block (not <) but < time put on current block
-        bip113signed1 = self.sign_transaction(self.nodes[0], bip113tx_v1)
-        success_txs.append(bip113signed1)
-        success_txs.append(bip112tx_special_v1)
-        # add BIP 68 txs
-        success_txs.extend(all_rlt_txs(bip68txs_v1))
-        # add BIP 112 with seq=10 txs
-        success_txs.extend(all_rlt_txs(bip112txs_vary_nSequence_v1))
-        success_txs.extend(all_rlt_txs(bip112txs_vary_OP_CSV_v1))
-        # try BIP 112 with seq=9 txs
-        success_txs.extend(all_rlt_txs(bip112txs_vary_nSequence_9_v1))
-        success_txs.extend(all_rlt_txs(bip112txs_vary_OP_CSV_9_v1))
-        yield TestInstance([[self.create_test_block(success_txs), True]]) # 6
-        self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
-
-        ### Version 2 txs ###
-        success_txs = []
-        # add BIP113 tx and -1 CSV tx
-        bip113tx_v2.nLockTime = self.last_block_time - 600 * 5 # = MTP of prior block (not <) but < time put on current block
-        bip113signed2 = self.sign_transaction(self.nodes[0], bip113tx_v2)
-        success_txs.append(bip113signed2)
-        success_txs.append(bip112tx_special_v2)
-        # add BIP 68 txs
-        success_txs.extend(all_rlt_txs(bip68txs_v2))
-        # add BIP 112 with seq=10 txs
-        success_txs.extend(all_rlt_txs(bip112txs_vary_nSequence_v2))
-        success_txs.extend(all_rlt_txs(bip112txs_vary_OP_CSV_v2))
-        # try BIP 112 with seq=9 txs
-        success_txs.extend(all_rlt_txs(bip112txs_vary_nSequence_9_v2))
-        success_txs.extend(all_rlt_txs(bip112txs_vary_OP_CSV_9_v2))
-        yield TestInstance([[self.create_test_block(success_txs), True]]) # 7
-        self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
-
-
-        # 1 more version 4 block to get us to height 575 so the fork should now be active for the next block
-        test_blocks = self.generate_blocks(1, 4)
-        yield TestInstance(test_blocks, sync_every_block=False) # 8
-        assert_equal(get_bip9_status(self.nodes[0], 'csv')['status'], 'active')
-
-
-        #################################
-        ### After Soft Forks Activate ###
-        #################################
         ### BIP 113 ###
-        # BIP 113 tests should now fail regardless of version number if nLockTime isn't satisfied by new rules
-        bip113tx_v1.nLockTime = self.last_block_time - 600 * 5 # = MTP of prior block (not <) but < time put on current block
-        bip113signed1 = self.sign_transaction(self.nodes[0], bip113tx_v1)
-        bip113tx_v2.nLockTime = self.last_block_time - 600 * 5 # = MTP of prior block (not <) but < time put on current block
-        bip113signed2 = self.sign_transaction(self.nodes[0], bip113tx_v2)
-        for bip113tx in [bip113signed1, bip113signed2]:
-            yield TestInstance([[self.create_test_block([bip113tx]), False]]) # 9,10
-        # BIP 113 tests should now pass if the locktime is < MTP
-        bip113tx_v1.nLockTime = self.last_block_time - 600 * 5 - 1 # < MTP of prior block
-        bip113signed1 = self.sign_transaction(self.nodes[0], bip113tx_v1)
-        bip113tx_v2.nLockTime = self.last_block_time - 600 * 5 - 1 # < MTP of prior block
-        bip113signed2 = self.sign_transaction(self.nodes[0], bip113tx_v2)
-        for bip113tx in [bip113signed1, bip113signed2]:
-            yield TestInstance([[self.create_test_block([bip113tx]), True]]) # 11,12
+        # Not final when nLockTime is the median time past of the previous block,
+        # though below the block's own time; final one second earlier. Both versions.
+        mtp = self.median_time_past()
+        assert(mtp < self.last_block_time + BLOCK_SPACING)
+        for txversion in [1, 2]:
+            tx = self.spend(bip113input, txversion, 0xfffffffe, ANYONE_CAN_SPEND_WITNESS, nlocktime=mtp)
+            yield TestInstance([[self.create_test_block([tx]), NONFINAL]]) # 4, 5
+        for txversion in [1, 2]:
+            tx = self.spend(bip113input, txversion, 0xfffffffe, ANYONE_CAN_SPEND_WITNESS, nlocktime=mtp - 1)
+            yield TestInstance([[self.create_test_block([tx]), True]]) # 6, 7
             self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
 
-        # Next block height = 580 after 4 blocks of random version
-        test_blocks = self.generate_blocks(4, 1234)
-        yield TestInstance(test_blocks, sync_every_block=False) # 13
+        # Next block height = input_height + 8
+        yield self.generate_blocks(7) # 8
 
         ### BIP 68 ###
         ### Version 1 txs ###
-        # All still pass
+        # All pass
         success_txs = []
         success_txs.extend(all_rlt_txs(bip68txs_v1))
-        yield TestInstance([[self.create_test_block(success_txs), True]]) # 14
+        yield TestInstance([[self.create_test_block(success_txs), True]]) # 9
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
 
         ### Version 2 txs ###
@@ -403,7 +335,7 @@ class BIP68_112_113Test(ComparisonTestFramework):
             for b22 in range(2):
                 for b18 in range(2):
                     bip68success_txs.append(bip68txs_v2[1][b25][b22][b18])
-        yield TestInstance([[self.create_test_block(bip68success_txs), True]]) # 15
+        yield TestInstance([[self.create_test_block(bip68success_txs), True]]) # 10
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
         # All txs without flag fail as we are at delta height = 8 < 10 and delta time = 8 * 600 < 10 * 512
         bip68timetxs = []
@@ -411,39 +343,40 @@ class BIP68_112_113Test(ComparisonTestFramework):
             for b18 in range(2):
                 bip68timetxs.append(bip68txs_v2[0][b25][1][b18])
         for tx in bip68timetxs:
-            yield TestInstance([[self.create_test_block([tx]), False]]) # 16 - 19
+            yield TestInstance([[self.create_test_block([tx]), NONFINAL]]) # 11 - 14
         bip68heighttxs = []
         for b25 in range(2):
             for b18 in range(2):
                 bip68heighttxs.append(bip68txs_v2[0][b25][0][b18])
         for tx in bip68heighttxs:
-            yield TestInstance([[self.create_test_block([tx]), False]]) # 20 - 23
+            yield TestInstance([[self.create_test_block([tx]), NONFINAL]]) # 15 - 18
 
-        # Advance one block to 581
-        test_blocks = self.generate_blocks(1, 1234)
-        yield TestInstance(test_blocks, sync_every_block=False) # 24
+        # Advance one block to input_height + 9
+        yield self.generate_blocks(1) # 19
 
         # Height txs should fail and time txs should now pass 9 * 600 > 10 * 512
         bip68success_txs.extend(bip68timetxs)
-        yield TestInstance([[self.create_test_block(bip68success_txs), True]]) # 25
+        yield TestInstance([[self.create_test_block(bip68success_txs), True]]) # 20
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
         for tx in bip68heighttxs:
-            yield TestInstance([[self.create_test_block([tx]), False]]) # 26 - 29
+            yield TestInstance([[self.create_test_block([tx]), NONFINAL]]) # 21 - 24
 
-        # Advance one block to 582
-        test_blocks = self.generate_blocks(1, 1234)
-        yield TestInstance(test_blocks, sync_every_block=False) # 30
+        # Advance one block to input_height + 10
+        yield self.generate_blocks(1) # 25
 
         # All BIP 68 txs should pass
         bip68success_txs.extend(bip68heighttxs)
-        yield TestInstance([[self.create_test_block(bip68success_txs), True]]) # 31
+        yield TestInstance([[self.create_test_block(bip68success_txs), True]]) # 26
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
 
 
         ### BIP 112 ###
+        # Next block height = input_height + 11: every sequence lock of 10 is met.
+        yield self.generate_blocks(1) # 27
+
         ### Version 1 txs ###
-        # -1 OP_CSV tx should fail
-        yield TestInstance([[self.create_test_block([bip112tx_special_v1]), False]]) #32
+        # -2 OP_CSV tx should fail
+        yield TestInstance([[self.create_test_block([bip112tx_special_v1]), CSV_NEGATIVE]]) # 28
         # If SEQUENCE_LOCKTIME_DISABLE_FLAG is set in argument to OP_CSV, version 1 txs should still pass
         success_txs = []
         for b25 in range(2):
@@ -451,7 +384,7 @@ class BIP68_112_113Test(ComparisonTestFramework):
                 for b18 in range(2):
                     success_txs.append(bip112txs_vary_OP_CSV_v1[1][b25][b22][b18])
                     success_txs.append(bip112txs_vary_OP_CSV_9_v1[1][b25][b22][b18])
-        yield TestInstance([[self.create_test_block(success_txs), True]]) # 33
+        yield TestInstance([[self.create_test_block(success_txs), True]]) # 29
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
 
         # If SEQUENCE_LOCKTIME_DISABLE_FLAG is unset in argument to OP_CSV, version 1 txs should now fail
@@ -465,11 +398,11 @@ class BIP68_112_113Test(ComparisonTestFramework):
                     fail_txs.append(bip112txs_vary_OP_CSV_9_v1[0][b25][b22][b18])
 
         for tx in fail_txs:
-            yield TestInstance([[self.create_test_block([tx]), False]]) # 34 - 81
+            yield TestInstance([[self.create_test_block([tx]), CSV_FAILED]]) # 30 - 77
 
         ### Version 2 txs ###
-        # -1 OP_CSV tx should fail
-        yield TestInstance([[self.create_test_block([bip112tx_special_v2]), False]]) #82
+        # -2 OP_CSV tx should fail
+        yield TestInstance([[self.create_test_block([bip112tx_special_v2]), CSV_NEGATIVE]]) # 78
 
         # If SEQUENCE_LOCKTIME_DISABLE_FLAG is set in argument to OP_CSV, version 2 txs should pass (all sequence locks are met)
         success_txs = []
@@ -479,7 +412,7 @@ class BIP68_112_113Test(ComparisonTestFramework):
                     success_txs.append(bip112txs_vary_OP_CSV_v2[1][b25][b22][b18]) # 8/16 of vary_OP_CSV
                     success_txs.append(bip112txs_vary_OP_CSV_9_v2[1][b25][b22][b18]) # 8/16 of vary_OP_CSV_9
 
-        yield TestInstance([[self.create_test_block(success_txs), True]]) # 83
+        yield TestInstance([[self.create_test_block(success_txs), True]]) # 79
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
 
         ## SEQUENCE_LOCKTIME_DISABLE_FLAG is unset in argument to OP_CSV for all remaining txs ##
@@ -492,7 +425,7 @@ class BIP68_112_113Test(ComparisonTestFramework):
                     fail_txs.append(bip112txs_vary_OP_CSV_9_v2[0][b25][b22][b18]) # 16/16 of vary_OP_CSV_9
 
         for tx in fail_txs:
-            yield TestInstance([[self.create_test_block([tx]), False]]) # 84 - 107
+            yield TestInstance([[self.create_test_block([tx]), CSV_FAILED]]) # 80 - 103
 
         # If SEQUENCE_LOCKTIME_DISABLE_FLAG is set in nSequence, tx should fail
         fail_txs = []
@@ -501,7 +434,7 @@ class BIP68_112_113Test(ComparisonTestFramework):
                 for b18 in range(2):
                     fail_txs.append(bip112txs_vary_nSequence_v2[1][b25][b22][b18]) # 8/16 of vary_nSequence
         for tx in fail_txs:
-            yield TestInstance([[self.create_test_block([tx]), False]]) # 108-115
+            yield TestInstance([[self.create_test_block([tx]), CSV_FAILED]]) # 104 - 111
 
         # If sequencelock types mismatch, tx should fail
         fail_txs = []
@@ -510,7 +443,7 @@ class BIP68_112_113Test(ComparisonTestFramework):
                 fail_txs.append(bip112txs_vary_nSequence_v2[0][b25][1][b18]) # 12/16 of vary_nSequence
                 fail_txs.append(bip112txs_vary_OP_CSV_v2[0][b25][1][b18]) # 12/16 of vary_OP_CSV
         for tx in fail_txs:
-            yield TestInstance([[self.create_test_block([tx]), False]]) # 116-123
+            yield TestInstance([[self.create_test_block([tx]), CSV_FAILED]]) # 112 - 119
 
         # Remaining txs should pass, just test masking works properly
         success_txs = []
@@ -518,18 +451,18 @@ class BIP68_112_113Test(ComparisonTestFramework):
             for b18 in range(2):
                 success_txs.append(bip112txs_vary_nSequence_v2[0][b25][0][b18]) # 16/16 of vary_nSequence
                 success_txs.append(bip112txs_vary_OP_CSV_v2[0][b25][0][b18]) # 16/16 of vary_OP_CSV
-        yield TestInstance([[self.create_test_block(success_txs), True]]) # 124
+        yield TestInstance([[self.create_test_block(success_txs), True]]) # 120
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
 
         # Additional test, of checking that comparison of two time types works properly
         time_txs = []
         for b25 in range(2):
             for b18 in range(2):
-                tx = bip112txs_vary_OP_CSV_v2[0][b25][1][b18]
+                tx = copy.deepcopy(bip112txs_vary_OP_CSV_v2[0][b25][1][b18])
                 tx.vin[0].nSequence = base_relative_locktime | seq_type_flag
-                signtx = self.sign_transaction(self.nodes[0], tx)
-                time_txs.append(signtx)
-        yield TestInstance([[self.create_test_block(time_txs), True]]) # 125
+                tx.rehash()
+                time_txs.append(tx)
+        yield TestInstance([[self.create_test_block(time_txs), True]]) # 121
         self.nodes[0].invalidateblock(self.nodes[0].getbestblockhash())
 
         ### Missing aspects of test

@@ -208,12 +208,14 @@ public:
         // Dogecoin block hashes included). Soqucoin is NOT a fork: it has its own
         // genesis and starts at height 0, so those numbers were not history, they
         // were activation heights for rules that would not have activated for years.
-        // SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY is gated on BIP65Height, so OP_CLTV
-        // would have been a NOP until block 3,464,751 — roughly 6.6 years at
-        // 1-minute blocks. The genesis binary shipped the CLTV vehicles (witness v6
-        // P2WSH-Dilithium, V6_CONTROLFLOW) NOT_SCHEDULED; this release sets them at
-        // mainnet block 131000. The inherited heights would leave CLTV a NOP with
-        // either active: an eLTOO/HTLC timeout would lose funds. Stagenet, our own
+        // BIP66Height and BIP65Height set the block version floors
+        // (ContextualCheckBlockHeader); the inherited BIP65Height would have left
+        // its floor unenforced until block 3,464,751, roughly 6.6 years at
+        // 1-minute blocks. BIP65Height does not gate OP_CHECKLOCKTIMEVERIFY: the
+        // flag it sets, SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, is read by no script
+        // code. CLTV runs in witness v6 scripts under V6_CONTROLFLOW, which the
+        // genesis binary shipped NOT_SCHEDULED and this release sets at mainnet
+        // block 131000, and in witness v11 scripts (EvalScript). Stagenet, our own
         // mainnet rehearsal network, already used 0/0/100 — so every soak result
         // carried an assumption mainnet did not honour. See bead zz2f.
         //
@@ -1031,9 +1033,14 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 999999999999ULL;
+        // CSV (BIP68, BIP112, BIP113) from genesis, as on every other network. A
+        // BIP9 deployment here never activated: the regtest block version carries
+        // the chain id in its top bits, which never read as the 001 that version
+        // bits signalling needs (src/versionbits.cpp), so regtest blocks enforced
+        // neither BIP68 sequence locks nor BIP113 median time past.
         consensus.vDeployments[Consensus::DEPLOYMENT_CSV].bit = 0;
-        consensus.vDeployments[Consensus::DEPLOYMENT_CSV].nStartTime = 0;
-        consensus.vDeployments[Consensus::DEPLOYMENT_CSV].nTimeout = 999999999999ULL;
+        consensus.vDeployments[Consensus::DEPLOYMENT_CSV].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_CSV].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].bit = 1;
         consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_SEGWIT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;

@@ -18,10 +18,14 @@ static const unsigned int DEFAULT_MAX_ORPHAN_TRANSACTIONS = 100;
 static const int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
 /** Minimum time between orphan transactions expire time checks in seconds */
 static const int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
-/** The number of transactions a peer may send in one connection that the
- *  scripts refuse with no score. The next one disconnects the peer, with no
- *  ban, unless it is whitelisted or added with -addnode. */
+/** The number of transactions a peer may send at one tip that the scripts
+ *  refuse with no score. After the next one the node takes no transaction from
+ *  the peer until the tip changes and keeps its link, with no ban, unless the
+ *  peer is whitelisted or added with -addnode. */
 static const int MAX_UNSCORED_SCRIPT_REFUSALS = 10;
+/** The most wtxids of such refusals kept until the tip changes; the oldest go
+ *  first. */
+static const size_t MAX_SCRIPT_REFUSALS_RECORDED = 10000;
 /** Default number of orphan+recently-replaced txn to keep around for block reconstruction */
 static const unsigned int DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN = 100;
 /** Headers download timeout expressed in microseconds
@@ -74,8 +78,9 @@ bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats);
 void Misbehaving(NodeId nodeid, int howmuch);
 /** Whether a refusal is one the scripts gave with no score. */
 bool IsUnscoredScriptRefusal(const CValidationState& state);
-/** Count a refusal the scripts gave with no score against a peer, and
- *  disconnect it past MAX_UNSCORED_SCRIPT_REFUSALS. Requires cs_main. */
+/** Count a refusal the scripts gave with no score against a peer at this tip,
+ *  and past MAX_UNSCORED_SCRIPT_REFUSALS pause its transactions until the tip
+ *  changes. Requires cs_main. */
 void CountUnscoredScriptRefusal(CNode* pnode);
 
 /** Process protocol messages received from a given node */
