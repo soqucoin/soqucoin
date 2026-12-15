@@ -36,6 +36,7 @@ struct COrphanTx {
     CTransactionRef tx;
     NodeId fromPeer;
     int64_t nTimeExpire;
+    std::set<NodeId> announcers;
 };
 extern std::map<uint256, COrphanTx> mapOrphanTransactions;
 
@@ -288,6 +289,43 @@ BOOST_AUTO_TEST_CASE(a_leaving_senders_orphans_stop_at_its_first_unscored_script
     bool fUpdateConnectionTime = false;
     GetNodeSignals().FinalizeNode(sender.GetId(), fUpdateConnectionTime);
     GetNodeSignals().FinalizeNode(resolver.GetId(), fUpdateConnectionTime);
+}
+
+// An orphan keeps the peers that announced its txid while it was held, to ask
+// them again if it leaves the pool unaccepted. A peer that leaves is taken out
+// of every orphan's set at FinalizeNode, so the sets hold connected peers only.
+BOOST_AUTO_TEST_CASE(a_leaving_announcer_is_taken_out_of_every_orphan)
+{
+    CAddress senderAddr(ip(0xa0b0c008), NODE_NONE);
+    CNode sender(id++, NODE_NETWORK, 0, INVALID_SOCKET, senderAddr, 10, 10, "", true);
+    GetNodeSignals().InitializeNode(&sender, *connman);
+    CAddress announcerAddr(ip(0xa0b0c009), NODE_NONE);
+    CNode announcer(id++, NODE_NETWORK, 0, INVALID_SOCKET, announcerAddr, 11, 11, "", true);
+    GetNodeSignals().InitializeNode(&announcer, *connman);
+
+    CMutableTransaction tx;
+    tx.vin.resize(1);
+    tx.vin[0].prevout = COutPoint(GetRandHash(), 0);
+    tx.vout.resize(1);
+    tx.vout[0].nValue = COIN;
+    tx.vout[0].scriptPubKey = CScript() << OP_1;
+    const CTransactionRef ptx = MakeTransactionRef(tx);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(AddOrphanTx(ptx, sender.GetId()));
+        mapOrphanTransactions.at(ptx->GetHash()).announcers.insert(announcer.GetId());
+    }
+
+    bool fUpdateConnectionTime = false;
+    GetNodeSignals().FinalizeNode(announcer.GetId(), fUpdateConnectionTime);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE_EQUAL(mapOrphanTransactions.count(ptx->GetHash()), (size_t)1);
+        BOOST_CHECK(mapOrphanTransactions.at(ptx->GetHash()).announcers.empty());
+    }
+    GetNodeSignals().FinalizeNode(sender.GetId(), fUpdateConnectionTime);
+    LOCK(cs_main);
+    BOOST_CHECK_EQUAL(mapOrphanTransactions.count(ptx->GetHash()), (size_t)0);
 }
 
 // Puts a message in the node's queue as the socket thread does, and processes

@@ -558,6 +558,17 @@ public:
         }
     }
 
+    std::vector<NodeId> GetCandidatePeers(const uint256& txhash) const
+    {
+        std::vector<NodeId> peers;
+        auto it = m_index.get<ByTxHash>().lower_bound(ByTxHashView{txhash, State::CANDIDATE_DELAYED, 0});
+        while (it != m_index.get<ByTxHash>().end() && it->m_txhash == txhash && it->m_state != State::COMPLETED) {
+            peers.push_back(it->m_peer);
+            ++it;
+        }
+        return peers;
+    }
+
     void ReceivedInv(NodeId peer, const uint256& txhash, bool preferred, int64_t reqtime)
     {
         // Bail out if we already have a CANDIDATE_BEST announcement for this (txhash, peer) combination. The case
@@ -698,6 +709,10 @@ TxRequestTracker::TxRequestTracker(bool deterministic) :
 TxRequestTracker::~TxRequestTracker() = default;
 
 void TxRequestTracker::ForgetTxHash(const uint256& txhash) { m_impl->ForgetTxHash(txhash); }
+std::vector<NodeId> TxRequestTracker::GetCandidatePeers(const uint256& txhash) const
+{
+    return m_impl->GetCandidatePeers(txhash);
+}
 void TxRequestTracker::DisconnectedPeer(NodeId peer) { m_impl->DisconnectedPeer(peer); }
 size_t TxRequestTracker::CountInFlight(NodeId peer) const { return m_impl->CountInFlight(peer); }
 size_t TxRequestTracker::CountCandidates(NodeId peer) const { return m_impl->CountCandidates(peer); }
