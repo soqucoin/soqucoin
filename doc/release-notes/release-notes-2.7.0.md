@@ -294,6 +294,15 @@ Version rolling is not supported on this chain.
   connection. The line `connected to self at <address>, disconnecting` is now
   in the `net` log category. `-debug=net` and `-debug=1` write it. Before,
   every such connection added the line to `debug.log`.
+- The node writes a log line for some messages it refuses and does not
+  score. These lines are now in the `net` log category. They cover a message
+  header with errors and a wrong checksum. They cover a message that does not
+  parse and the line `FAILED peer=` after it. They cover a `getblocktxn` or
+  `getdata` request for a block the node does not serve. They cover an invalid
+  header in a `headers` message or a compact block. The text of each line is
+  unchanged. `-debug=net` and `-debug=1` write them. Before, each such message
+  added its line to `debug.log`. An operator who reads these lines sets
+  `-debug=net`.
 
 ### Fixes
 
