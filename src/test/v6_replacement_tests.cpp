@@ -412,6 +412,31 @@ struct ReplacementSetup : public DilithiumChainSetup {
     //! refuses it where no earlier rule does.
     CMutableTransaction Locked(unsigned int n, CAmount fee, uint32_t sequence = NO_SIGNAL) const { return Spend(CLAIM, {n}, fee, sequence, 1); }
 
+    //! A spend of contract output n in the form CheckInputs runs no input
+    //! script for where an asset authority is loaded: an output of witness
+    //! version 5 and, in the witness, a third item of the one byte 0x55 and a
+    //! fifth of a signature's length. `selector` chooses the branch. No key
+    //! signs it.
+    CMutableTransaction AuthorityForm(unsigned int n, CAmount fee, uint32_t lockTime, const valtype& selector) const
+    {
+        CMutableTransaction S;
+        S.nVersion = 2;
+        S.nLockTime = lockTime;
+        S.vin.push_back(CTxIn(COutPoint(F.GetHash(), n), CScript(), NO_SIGNAL));
+        S.vout.push_back(CTxOut(each - fee - LOW, coinbaseSpk));
+        S.vout.push_back(CTxOut(LOW, CScript() << OP_5 << valtype(32, 0x05)));
+        std::vector<valtype>& stack = S.vin[0].scriptWitness.stack;
+        stack.push_back(valtype(1, 0x01));
+        stack.push_back(valtype(1, 0x02));
+        stack.push_back(valtype(1, 0x55));
+        stack.push_back(valtype(1, 0x04));
+        stack.push_back(valtype(2420, 0x05));
+        stack.push_back(selector);
+        stack.push_back(valtype(ws.begin(), ws.end()));
+        stack.push_back(PrefixedPubkey(payer.pub));
+        return S;
+    }
+
     //! Gives the transaction to the mempool, which keeps it when it accepts.
     //! With `fromPeer` the fee floor of relay is asked, as of a transaction a
     //! peer or an RPC sends.
@@ -1662,6 +1687,51 @@ BOOST_AUTO_TEST_CASE(rule_iv_is_asked_at_every_relay_setting)
     ScopedRequireStandard notRequired(false);
     CheckRefusedWith(Locked(0, LOW), UNCHECKED, "a spend by the claim branch that sets a lock time, where standard transactions are optional,");
     Waits(Refund(0, LOW));
+}
+
+// Rule (iv) runs the script itself and takes nothing from the runs before
+// it. CheckInputs runs no input script for a transaction in the form of an
+// asset authority's while the asset deployment is active and a key set is
+// loaded: regtest with a key set and stagenet, and no height on mainnet. A
+// spend of the contract output in that form that sets a lock time reaches
+// rule (iv) with no script run. Rule (iv) refuses it where its script fails:
+// before the script reaches a lock-time check, where the check fails, and
+// after the check has passed and recorded the lock time. The refusal has no
+// score and a waiting refund keeps its place. With no key set loaded
+// CheckInputs refuses the form, at a score of 100, and rule (iv) is not
+// reached.
+BOOST_AUTO_TEST_CASE(rule_iv_refuses_a_script_that_fails_where_no_run_before_it_ran_the_script)
+{
+    Fund(1);
+    const valtype claimBranch(1, 0x01), refundBranch;
+    {
+        const RelayVerdict v = Relay(AuthorityForm(0, HIGH, 1, claimBranch));
+        BOOST_CHECK_MESSAGE(!v.accepted && v.score == 100 && v.reason.compare(0, 32, "bad-usdsoq-authority-unavailable") == 0,
+            "with no key set loaded the form must be refused before rule (iv); got: " << v.reason << ", score " << v.score);
+    }
+
+    const UsdsoqTestAuthority authority;
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+    struct Form {
+        uint32_t lockTime;
+        valtype selector;
+        std::string error;
+    };
+    const Form forms[] = {
+        {1, claimBranch, "Script failed an OP_EQUALVERIFY operation"},
+        {1, refundBranch, "Locktime requirement not satisfied"},
+        {(uint32_t)REFUND_HEIGHT, refundBranch, "OP_CHECKDILITHIUMKEYHASH verification failed (keyhash mismatch or bad signature)"},
+    };
+    for (const Form& form : forms) {
+        for (const bool fromPeer : {false, true}) {
+            CheckRefusedWith(AuthorityForm(0, HIGH, form.lockTime, form.selector),
+                "v6-locktime-unchecked, the script failed (" + form.error + ") (code 64)",
+                "a spend that sets a lock time, whose script fails and no run before rule (iv) ran it,", fromPeer);
+            BOOST_CHECK(Pending(refund));
+            BOOST_CHECK_EQUAL(mempool.size(), 1u);
+        }
+    }
 }
 
 // The refusal by rule (iv) comes after the scripts. What the chain state
