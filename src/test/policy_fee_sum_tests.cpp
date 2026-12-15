@@ -27,7 +27,11 @@
 #include <boost/test/unit_test.hpp>
 
 #include <limits>
+#include <map>
 #include <set>
+#include <string>
+
+extern std::map<std::string, std::string> mapArgs; // util.cpp
 
 namespace {
 
@@ -36,6 +40,27 @@ const CAmount AMOUNT_MIN = std::numeric_limits<CAmount>::min();
 
 //! What each spend pays back to the fixture's key; above the output cost floor.
 const CAmount OUT_VALUE = COIN;
+
+//! Turns the mempool log category on for its scope, so LogPrint("mempool", ...)
+//! evaluates its arguments; puts the arguments and fDebug back after.
+struct MempoolLogOn {
+    const std::map<std::string, std::string> savedArgs = mapArgs;
+    const bool fSavedDebug = fDebug;
+    MempoolLogOn()
+    {
+        const char* argv[] = {"test_soqucoin", "-debug=mempool"};
+        ParseParameters(2, argv);
+        mapArgs = savedArgs;
+        fDebug = true;
+    }
+    ~MempoolLogOn()
+    {
+        fDebug = fSavedDebug;
+        const char* argv[] = {"test_soqucoin"};
+        ParseParameters(1, argv);
+        mapArgs = savedArgs;
+    }
+};
 
 struct Coin {
     COutPoint out;
@@ -531,6 +556,42 @@ BOOST_AUTO_TEST_CASE(a_replacement_is_weighed_against_a_saturated_sum)
     BOOST_CHECK_EQUAL(Send(replacement), "insufficient fee");
     BOOST_CHECK(InMempool(parent));
     BOOST_CHECK_EQUAL(mempool.size(), 6u);
+    CheckMempool();
+}
+
+// The same shape with the five descendants prioritised down: the conflicts'
+// sum reads as the lowest end, the replacement pays more and is accepted, and
+// the mempool log line that states the additional fees is formatted.
+BOOST_AUTO_TEST_CASE(a_replacement_over_a_sum_at_the_low_end_is_logged)
+{
+    MempoolLogOn logOn;
+    BOOST_REQUIRE(LogAcceptCategory("mempool"));
+
+    const Coin coin = Seed(20 * COIN);
+    CMutableTransaction parent;
+    parent.nVersion = 2;
+    parent.vin.push_back(CTxIn(coin.out, CScript(), 0));
+    for (int i = 0; i < 6; i++)
+        parent.vout.push_back(CTxOut(3 * COIN, coinbaseSpk));
+    parent.vout[5].nValue = 4 * COIN;
+    SignInput(parent, 0, coinbaseSpk, coin.value);
+    BOOST_REQUIRE_EQUAL(Send(parent), "");
+    for (unsigned int i = 0; i < 5; i++) {
+        const CMutableTransaction child = Spend({{COutPoint(parent.GetHash(), i), 3 * COIN}});
+        BOOST_REQUIRE_EQUAL(Send(child), "");
+        Prioritise(child, -MAX_MONEY);
+    }
+    BOOST_CHECK_EQUAL(DescendantFees(parent), -AMOUNT_MAX);
+
+    CMutableTransaction replacement;
+    replacement.nVersion = 2;
+    replacement.vin.push_back(CTxIn(coin.out, CScript(), 0));
+    replacement.vout.push_back(CTxOut(10 * COIN, coinbaseSpk));
+    SignInput(replacement, 0, coinbaseSpk, coin.value);
+    BOOST_CHECK_EQUAL(Send(replacement), "");
+    BOOST_CHECK(InMempool(replacement));
+    BOOST_CHECK(!InMempool(parent));
+    BOOST_CHECK_EQUAL(mempool.size(), 1u);
     CheckMempool();
 }
 
