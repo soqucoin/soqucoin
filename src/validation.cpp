@@ -1197,18 +1197,22 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             return state.DoS(0, false, REJECT_NONSTANDARD, "dormant-witness-version");
 
         // The witness v6 outputs this transaction spends, kept on its mempool
-        // entry for the conflict rule above and the two rules after it here.
+        // entry for the conflict rule above, the two rules after it here and
+        // the rule after the script checks.
         const std::vector<COutPoint> vWitnessV6Prevouts = WitnessV6Prevouts(tx, view);
 
         // A transaction that spends a witness v6 output has that one input,
         // while the v6 rules are active for the next block. Its only conflict
-        // in the mempool is then another spend of that output, and nothing it
-        // spends is an output of a waiting transaction that a replacement
-        // could remove from above it. A spend of two contract outputs goes as
-        // one transaction for each, and a spend pays its fee from the output
-        // it spends. The rule is the mempool's alone and applies at every
-        // network setting, as the conflict rules do: a block may hold another
-        // form. No script has run and the sender is not scored.
+        // in the mempool is then another spend of that output. The one
+        // waiting transaction it can stand below is the one that made the
+        // output it spends, and when that one is replaced the output leaves
+        // with it. A disconnected block changes neither. A spend of two
+        // contract outputs goes as one transaction for each, and a spend
+        // pays its fee from the output it spends. The rule is the mempool's
+        // alone and applies at every network setting, as the conflict rules
+        // do: a block may hold another form, and a transaction of that form
+        // does not return to the mempool when its block is disconnected. No
+        // script has run and the sender is not scored.
         if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty() && tx.vin.size() != 1)
             return state.DoS(0, false, REJECT_NONSTANDARD, "v6-multi-input", false,
                 strprintf("%u inputs, %u of them witness v6 outputs", (unsigned int)tx.vin.size(), (unsigned int)vWitnessV6Prevouts.size()));
@@ -2092,6 +2096,40 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         if (!CheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, txdata)) {
             return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against MANDATORY but not STANDARD flags %s, %s",
                 __func__, hash.ToString(), FormatStateMessage(state));
+        }
+
+        // A spend of a witness v6 output that sets a lock time is taken only
+        // where its script checked a lock time above zero, while the v6
+        // rules are active for the next block. The rules above read the lock
+        // time of a waiting spend as the mark of a time-locked branch: such
+        // a spend has no opt-out, a spend with a lock time of zero takes its
+        // place whatever either pays, and nothing waits below it. A spend by
+        // a branch with no time lock could set a lock time all the same,
+        // wait as a time-locked one does, and keep the spend of the
+        // time-locked branch out by the fee rules. With this rule the lock
+        // time of a waiting spend says what those rules take it to say.
+        //
+        // The scripts have passed. The script of the one input (above) runs
+        // once more, with the flags and the coin of that check, through a
+        // checker that records a lock-time check that passed. The signatures
+        // were stored by the first run and are not verified again. The run
+        // can only refuse: nothing has been removed or added yet. The
+        // refusal comes after a script ran and carries no score, so it
+        // counts toward the sender's budget of such refusals
+        // (IsUnscoredScriptRefusal in net_processing.cpp). The rule is the
+        // mempool's alone and applies at every network setting: a block may
+        // hold such a spend, and it does not return when that block is
+        // disconnected.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty() && tx.nLockTime != 0) {
+            const CCoins* coins = view.AccessCoins(tx.vin[0].prevout.hash);
+            assert(coins);
+            const CTxOut& spent = coins->vout[tx.vin[0].prevout.n];
+            LockTimeRecordingSignatureChecker checker(&tx, 0, spent.nValue, txdata);
+            ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+            const bool fRan = VerifyScript(tx.vin[0].scriptSig, spent.scriptPubKey, &tx.vin[0].scriptWitness, scriptVerifyFlags, checker, &serror);
+            if (!fRan || !checker.LockTimeChecked())
+                return state.DoS(0, false, REJECT_NONSTANDARD, "v6-locktime-unchecked", false,
+                    fRan ? "the script checked no lock time above zero" : strprintf("the script failed (%s)", ScriptErrorString(serror)));
         }
 
         // Remove conflicting transactions from the mempool

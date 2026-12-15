@@ -16,12 +16,19 @@
 // refund.
 // The rule is the mempool's alone: a block may hold either spend.
 //
-// Two rules stand beside it, under the same v6 height. A transaction that
+// More rules stand beside it, under the same v6 height. A transaction that
 // takes the place of a waiting spend of a v6 output spends that output too:
 // one that reaches the waiting spend through an input of another kind is
-// refused, so after a replacement a spend of the v6 output still waits. And a
-// transaction that spends two or more v6 outputs is taken only with a lock
-// time of zero and no replacement signal, the form that is never replaced.
+// refused, so after a replacement a spend of the v6 output still waits.
+// Rule (i): a transaction that spends a v6 output has that one input.
+// Rule (ii): a spend with a lock time of zero takes the place of a waiting
+// spend that sets a lock time whatever either pays, and a waiting spend with
+// a lock time of zero is replaced by no spend that sets one.
+// Rule (iii): no transaction is taken below a waiting spend that sets a lock
+// time.
+// Rule (iv): a spend that sets a lock time is taken only where its script
+// checked a lock time above zero, so the lock time of a waiting spend is the
+// mark of a time-locked branch, which the other rules take it for.
 //
 // The suite funds the hashed time-lock template in a mined regtest block and
 // gives the mempool its refund and its claim in both orders, with the fee
@@ -41,6 +48,7 @@
 #include "pubkey.h"
 #include "script/interpreter.h"
 #include "script/script.h"
+#include "script/sigcache.h"
 #include "test/dilithium_chain_setup.h"
 #include "test/test_bitcoin.h"
 #include "txmempool.h"
@@ -48,6 +56,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -78,6 +87,8 @@ std::string Inputs(unsigned int inputs, unsigned int v6)
 {
     return strprintf("v6-multi-input, %u inputs, %u of them witness v6 outputs (code 64)", inputs, v6);
 }
+//! Rule (iv): the script passed and checked no lock time above zero.
+const std::string UNCHECKED = "v6-locktime-unchecked, the script checked no lock time above zero (code 64)";
 std::string BelowLocked(unsigned int input)
 {
     return strprintf("v6-locktime-parent, input %u spends an output of a waiting spend of a witness v6 output that sets a lock time (code 64)", input);
@@ -156,15 +167,15 @@ struct Party {
 };
 
 //! The hashed time-lock template: the claim on the IF branch, the refund on
-//! the ELSE branch.
-CScript HtlcScript(const valtype& H, const Party& payee, const Party& payer)
+//! the ELSE branch, which checks the lock time `refundLock`.
+CScript HtlcScript(const valtype& H, const Party& payee, const Party& payer, int64_t refundLock = REFUND_HEIGHT)
 {
     CScript s;
     s << OP_IF
         << OP_SIZE << CScriptNum(32) << OP_EQUALVERIFY
         << OP_SHA256 << H << OP_EQUALVERIFY << payee.keyhash << OP_CHECKDILITHIUMKEYHASH << OP_1
       << OP_ELSE
-        << CScriptNum(REFUND_HEIGHT) << OP_CHECKLOCKTIMEVERIFY << OP_DROP
+        << CScriptNum(refundLock) << OP_CHECKLOCKTIMEVERIFY << OP_DROP
         << payer.keyhash << OP_CHECKDILITHIUMKEYHASH << OP_1
       << OP_ENDIF;
     return s;
@@ -284,10 +295,16 @@ struct ReplacementSetup : public DilithiumChainSetup {
     //! `value` by `branch`.
     void SignContract(CMutableTransaction& S, unsigned int i, CAmount value, Branch branch) const
     {
+        SignScript(ws, S, i, value, branch);
+    }
+
+    //! The same for an output of `script`, a template of HtlcScript.
+    void SignScript(const CScript& script, CMutableTransaction& S, unsigned int i, CAmount value, Branch branch) const
+    {
         const Party& signer = branch == CLAIM ? payee : payer;
         std::vector<valtype>& stack = S.vin[i].scriptWitness.stack;
         stack.clear();
-        stack.push_back(signer.Sign(ws, S, i, value));
+        stack.push_back(signer.Sign(script, S, i, value));
         stack.push_back(signer.pub);
         if (branch == CLAIM) {
             stack.push_back(secret);
@@ -295,7 +312,7 @@ struct ReplacementSetup : public DilithiumChainSetup {
         } else {
             stack.push_back(valtype());
         }
-        stack.push_back(valtype(ws.begin(), ws.end()));
+        stack.push_back(valtype(script.begin(), script.end()));
         stack.push_back(PrefixedPubkey(signer.pub));
     }
 
@@ -306,6 +323,32 @@ struct ReplacementSetup : public DilithiumChainSetup {
         CAmount value;
         bool contract;
     };
+
+    //! Spends plain output j of F to one output of `script`, a template of
+    //! HtlcScript with another lock, in a mined block. Returns that output.
+    Coin FundScript(const CScript& script, unsigned int j)
+    {
+        CMutableTransaction T;
+        T.nVersion = 2;
+        T.vin.push_back(CTxIn(COutPoint(F.GetHash(), Plain(j)), CScript(), CTxIn::SEQUENCE_FINAL));
+        T.vout.push_back(CTxOut(each - LOW, V6ProgramFor(script)));
+        SignInput(T, 0, coinbaseSpk, each);
+        const CBlock block = CreateAndProcessBlock(std::vector<CMutableTransaction>(1, T), coinbaseSpk);
+        BOOST_REQUIRE_MESSAGE(chainActive.Tip()->GetBlockHash() == block.GetHash(), "the block that funds the script must connect");
+        return Coin{COutPoint(T.GetHash(), 0), each - LOW, true};
+    }
+
+    //! A spend of `coin`, an output of `script`, by `branch`.
+    CMutableTransaction SpendScript(const CScript& script, const Coin& coin, Branch branch, CAmount fee, uint32_t sequence, uint32_t lockTime) const
+    {
+        CMutableTransaction S;
+        S.nVersion = 2;
+        S.nLockTime = lockTime;
+        S.vin.push_back(CTxIn(coin.out, CScript(), sequence));
+        S.vout.push_back(CTxOut(coin.value - fee, coinbaseSpk));
+        SignScript(script, S, 0, coin.value, branch);
+        return S;
+    }
 
     Coin Contract(unsigned int n) const { return Coin{COutPoint(F.GetHash(), n), each, true}; }
     Coin PlainCoin(unsigned int j) const { return Coin{COutPoint(F.GetHash(), Plain(j)), each, false}; }
@@ -365,7 +408,8 @@ struct ReplacementSetup : public DilithiumChainSetup {
     }
 
     //! A spend of contract output n by the claim branch that sets a lock time
-    //! the next block meets. The mempool reads the lock time and no branch.
+    //! the next block meets. Its script checks no lock time, so rule (iv)
+    //! refuses it where no earlier rule does.
     CMutableTransaction Locked(unsigned int n, CAmount fee, uint32_t sequence = NO_SIGNAL) const { return Spend(CLAIM, {n}, fee, sequence, 1); }
 
     //! Gives the transaction to the mempool, which keeps it when it accepts.
@@ -554,13 +598,15 @@ BOOST_AUTO_TEST_CASE(a_claim_that_waits_is_not_replaced)
 // The lock time of the waiting transaction is what the rule reads, in every
 // form a transaction can carry one: a spend that sets a lock time has no
 // opt-out, whether its sequences leave the lock time in force (0xfffffffe) or
-// switch it off (0xffffffff).
+// switch it off (0xffffffff). Rule (iv) takes neither form of a claim, so
+// each is placed in the mempool past acceptance, as one taken before the v6
+// height waits.
 BOOST_AUTO_TEST_CASE(a_waiting_spend_with_a_lock_time_has_no_opt_out)
 {
     Fund(1);
     for (const uint32_t sequence : {NO_SIGNAL, CTxIn::SEQUENCE_FINAL}) {
         const CMutableTransaction locked = Spend(CLAIM, {0}, LOW, sequence, 1);
-        Waits(locked);
+        Place(locked, LOW);
         CheckReplaces(Refund(0, HIGH), locked, "a refund that pays more than a claim that set a lock time");
         mempool.clear();
     }
@@ -687,39 +733,40 @@ BOOST_AUTO_TEST_CASE(a_refused_conflict_leaves_no_entry_in_the_coins_cache)
 }
 
 // Between two spends that set a lock time the fee rules of replacement
-// decide, as they did before rule (ii). A spend by the claim branch that sets
-// a lock time is such a spend to the mempool. It is the larger transaction,
-// so at the refund's fee its rate is lower; at a higher rate it is refused
-// while it adds less than the relay increment for its size, and taken when it
-// adds the increment.
+// decide, as they did before rule (ii). Under rule (iv) both are refunds. A
+// second refund is the first one's size, so at the first one's fee its rate
+// is no higher; above it, it is refused while it adds less than the relay
+// increment for its size, and taken when it adds the increment. A spend by
+// the claim branch that sets a lock time and pays that much is refused by
+// rule (iv), and the refund stays.
 BOOST_AUTO_TEST_CASE(the_fee_rules_decide_between_two_spends_that_set_a_lock_time)
 {
     Fund(1);
     const CMutableTransaction refund = Refund(0, LOW);
     Waits(refund);
     const size_t refundSize = SizeInPool(refund);
+    const uint32_t later = (uint32_t)REFUND_HEIGHT + 1;
 
     for (const CAmount fee : {LOW / 2, LOW}) {
-        const RelayVerdict v = Relay(Locked(0, fee));
+        const RelayVerdict v = Relay(Spend(REFUND, {0}, fee, NO_SIGNAL, later));
         BOOST_CHECK_MESSAGE(!v.accepted && v.reason.find("insufficient fee") != std::string::npos &&
                             v.reason.find("new feerate") != std::string::npos,
-            "a spend with a lock time paying " << fee << " over a refund paying " << LOW << " must be refused on its rate; got: " << v.reason);
+            "a second refund paying " << fee << " over a refund paying " << LOW << " must be refused on its rate; got: " << v.reason);
         BOOST_CHECK(Pending(refund));
     }
 
-    const size_t lockedSize = (size_t)GetVirtualTransactionSize(CTransaction(Locked(0, LOW)));
-    BOOST_REQUIRE(lockedSize > refundSize);
-    const CAmount increment = ::incrementalRelayFee.GetFee(lockedSize);
+    BOOST_REQUIRE_EQUAL((size_t)GetVirtualTransactionSize(CTransaction(Spend(REFUND, {0}, LOW, NO_SIGNAL, later))), refundSize);
+    const CAmount increment = ::incrementalRelayFee.GetFee(refundSize);
     BOOST_REQUIRE(increment > 1);
-    const CAmount short1 = LOW + increment - 1;
-    BOOST_REQUIRE_MESSAGE(CFeeRate(short1, lockedSize) > CFeeRate(LOW, refundSize),
-        "the spend one unit short of the increment must already pay the higher rate");
-    const RelayVerdict shortBy1 = Relay(Locked(0, short1));
+    const RelayVerdict shortBy1 = Relay(Spend(REFUND, {0}, LOW + increment - 1, NO_SIGNAL, later));
     BOOST_CHECK_MESSAGE(!shortBy1.accepted && shortBy1.reason.find("not enough additional fees to relay") != std::string::npos,
-        "a spend with a lock time one unit short of the increment must be refused; got: " << shortBy1.reason);
+        "a second refund one unit short of the increment must be refused; got: " << shortBy1.reason);
     BOOST_CHECK(Pending(refund));
 
-    CheckReplaces(Locked(0, LOW + increment), refund, "a spend with a lock time that adds the increment");
+    CheckRefusedWith(Locked(0, 2 * (LOW + increment)), UNCHECKED, "a spend by the claim branch that sets a lock time and pays for the refund's place");
+    BOOST_CHECK(Pending(refund));
+
+    CheckReplaces(Spend(REFUND, {0}, LOW + increment, NO_SIGNAL, later), refund, "a second refund that adds the increment");
 }
 
 // Rule (ii). A spend of a contract output with a lock time of zero takes the
@@ -777,9 +824,9 @@ BOOST_AUTO_TEST_CASE(a_claim_below_the_minimum_fee_of_the_mempool_is_refused_and
 
 // What waits below a refund leaves with it. Rule (iii) takes no transaction
 // below a waiting refund, so one is placed there past acceptance, as below a
-// refund taken before the v6 height. A spend that sets a lock time pays for
-// the refund and for what waits below it, as before. A claim takes the place
-// of both at the relay floor.
+// refund taken before the v6 height. A second refund pays for the first and
+// for what waits below it, as before. A claim takes the place of both at the
+// relay floor.
 BOOST_AUTO_TEST_CASE(a_claim_takes_the_place_of_a_refund_and_of_what_waits_below_it)
 {
     Fund(1);
@@ -789,9 +836,9 @@ BOOST_AUTO_TEST_CASE(a_claim_takes_the_place_of_a_refund_and_of_what_waits_below
     Waits(refund);
     Place(child, 2 * HIGH);
 
-    const RelayVerdict v = Relay(Locked(0, HIGH));
+    const RelayVerdict v = Relay(Spend(REFUND, {0}, HIGH, NO_SIGNAL, (uint32_t)REFUND_HEIGHT + 1));
     BOOST_CHECK_MESSAGE(!v.accepted && v.reason.find("less fees than conflicting txs") != std::string::npos,
-        "a spend with a lock time that pays more than the refund and less than the refund and its child must be refused; got: " << v.reason);
+        "a second refund that pays more than the refund and less than the refund and its child must be refused; got: " << v.reason);
     BOOST_CHECK(Pending(refund) && Pending(child));
 
     const CMutableTransaction claim = Claim(0, floor);
@@ -1142,10 +1189,11 @@ BOOST_AUTO_TEST_CASE(a_refusal_by_rule_i_leaves_no_entry_in_the_coins_cache)
 
 // Rule (iii). No transaction is taken that spends an output of a waiting
 // spend of a contract output that sets a lock time: a refund of either
-// sequence, and a spend by the claim branch that sets a lock time. The child
-// is refused with a sequence that signals and with one that does not, and
-// with the refund's output as its second input. The waiting spend stays
-// alone.
+// sequence, and a spend by the claim branch that sets a lock time, which
+// rule (iv) does not take and which is placed past acceptance, as one taken
+// before the v6 height waits. The child is refused with a sequence that
+// signals and with one that does not, and with the refund's output as its
+// second input. The waiting spend stays alone.
 BOOST_AUTO_TEST_CASE(no_transaction_is_taken_below_a_waiting_spend_that_sets_a_lock_time)
 {
     Fund(1, 1);
@@ -1162,7 +1210,10 @@ BOOST_AUTO_TEST_CASE(no_transaction_is_taken_below_a_waiting_spend_that_sets_a_l
     };
     for (const Form& form : forms) {
         const CMutableTransaction waiting = Spend(form.branch, {0}, LOW, form.sequence, form.lockTime);
-        Waits(waiting);
+        if (form.branch == REFUND)
+            Waits(waiting);
+        else
+            Place(waiting, LOW);
         for (const uint32_t sequence : {CTxIn::SEQUENCE_FINAL, SIGNAL})
             CheckRefusedWith(Child(waiting, HIGH, sequence), BelowLocked(0), "a child of a waiting spend that sets a lock time");
         CheckRefusedWith(SpendCoins(CLAIM, {PlainCoin(0), OutputOf(waiting)}, HIGH, NO_SIGNAL, 0), BelowLocked(1),
@@ -1190,17 +1241,18 @@ BOOST_AUTO_TEST_CASE(a_child_of_a_waiting_claim_is_taken)
     Waits(Child(plain, HIGH));
 }
 
-// Rule (iii) beside rule (ii). A spend by the claim branch that sets a lock
-// time is not carried ahead of a refund, since the mempool cannot tell it
-// from one. The fees of a transaction below it would count against a refund.
-// No transaction is taken below it, and a refund that pays more than it
-// alone takes its place.
+// Rule (iii) beside rule (ii), for a spend by the claim branch that sets a
+// lock time and waits from before the v6 height: rule (iv) takes none, so it
+// is placed past acceptance. It is not carried ahead of a refund, and the
+// fees of a transaction below it would count against a refund. No
+// transaction is taken below it, and a refund that pays more than it alone
+// takes its place.
 BOOST_AUTO_TEST_CASE(a_refund_that_pays_more_replaces_a_claim_with_a_lock_time_that_nothing_waits_below)
 {
     Fund(1);
     for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
         const CMutableTransaction locked = Locked(0, LOW, sequence);
-        Waits(locked);
+        Place(locked, LOW);
         const CMutableTransaction below = Child(locked, 4 * HIGH);
         CheckRefusedWith(below, BelowLocked(0), "a transaction below a claim with a lock time");
         CheckReplaces(Refund(0, HIGH), locked, "a refund that pays more than a claim with a lock time");
@@ -1446,6 +1498,325 @@ BOOST_AUTO_TEST_CASE(with_replacement_switched_off_a_conflict_is_refused_as_befo
     CheckRefusedWith(Spend(REFUND, {Plain(0)}, HIGH, NO_SIGNAL, 0), OPTED_OUT,
         "a spend of the second input with -mempoolreplacement=0");
     BOOST_CHECK(Pending(claim));
+}
+
+// Rule (iv). A spend of a contract output that sets a lock time is taken
+// only where its script checked a lock time above zero. A spend by the claim
+// branch checks none. It is refused in every form: a lock time of 1, the
+// refund's own, one not reached with a final sequence, a time; with a signal
+// and without; at a low fee and a high one; from a peer and from the node's
+// own caller; with nothing waiting, and over a waiting refund that it
+// outbids, which keeps its place. The refusal has no score. A refund, with a
+// signal or without and with a later lock time, is taken, and so is a claim
+// with a lock time of zero at each sequence.
+BOOST_AUTO_TEST_CASE(a_spend_that_sets_a_lock_time_is_taken_only_where_its_script_checked_one)
+{
+    Fund(1);
+    struct Form {
+        uint32_t sequence;
+        uint32_t lockTime;
+    };
+    const Form forms[] = {
+        {NO_SIGNAL, 1},
+        {SIGNAL, 1},
+        {NO_SIGNAL, (uint32_t)REFUND_HEIGHT},
+        {CTxIn::SEQUENCE_FINAL, 1},
+        {CTxIn::SEQUENCE_FINAL, 499999999},
+        {NO_SIGNAL, LOCKTIME_THRESHOLD},
+    };
+    for (const Form& form : forms) {
+        for (const CAmount fee : {LOW, HIGH}) {
+            for (const bool fromPeer : {false, true}) {
+                CheckRefusedWith(Spend(CLAIM, {0}, fee, form.sequence, form.lockTime), UNCHECKED,
+                    "a spend by the claim branch that sets a lock time", fromPeer);
+                BOOST_CHECK_EQUAL(mempool.size(), 0u);
+            }
+        }
+    }
+
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+    for (const Form& form : forms) {
+        CheckRefusedWith(Spend(CLAIM, {0}, HIGH, form.sequence, form.lockTime), UNCHECKED,
+            "a spend by the claim branch that sets a lock time and outbids a waiting refund");
+        BOOST_CHECK(Pending(refund));
+        BOOST_CHECK_EQUAL(mempool.size(), 1u);
+    }
+    mempool.clear();
+
+    for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+        Waits(Spend(REFUND, {0}, LOW, sequence, REFUND_HEIGHT));
+        mempool.clear();
+    }
+    Waits(Spend(REFUND, {0}, LOW, NO_SIGNAL, (uint32_t)REFUND_HEIGHT + 1));
+    mempool.clear();
+    for (const uint32_t sequence : {NO_SIGNAL, SIGNAL, CTxIn::SEQUENCE_FINAL}) {
+        Waits(Spend(CLAIM, {0}, LOW, sequence, 0));
+        mempool.clear();
+    }
+}
+
+// What counts as a lock time checked. A branch that waits for a time checks
+// one: its spend is taken, and a spend by the other branch that sets the
+// same time is refused. A branch whose operand is zero passes for every
+// height and is no time lock: its spend is refused when it sets a lock time
+// and taken with a lock time of zero.
+BOOST_AUTO_TEST_CASE(a_time_lock_is_a_lock_time_checked_and_an_operand_of_zero_is_none)
+{
+    Fund(1, 2);
+    const CScript timed = HtlcScript(Sha256(secret), payee, payer, LOCKTIME_THRESHOLD);
+    const Coin timedCoin = FundScript(timed, 0);
+    CheckRefusedWith(SpendScript(timed, timedCoin, CLAIM, LOW, NO_SIGNAL, LOCKTIME_THRESHOLD + 1), UNCHECKED,
+        "a spend by the claim branch that sets a time");
+    Waits(SpendScript(timed, timedCoin, REFUND, LOW, NO_SIGNAL, LOCKTIME_THRESHOLD + 1));
+    mempool.clear();
+
+    const CScript unlocked = HtlcScript(Sha256(secret), payee, payer, 0);
+    const Coin unlockedCoin = FundScript(unlocked, 1);
+    for (const uint32_t lockTime : {1u, (uint32_t)REFUND_HEIGHT})
+        CheckRefusedWith(SpendScript(unlocked, unlockedCoin, REFUND, LOW, NO_SIGNAL, lockTime), UNCHECKED,
+            "a spend by a branch with an operand of zero that sets a lock time");
+    Waits(SpendScript(unlocked, unlockedCoin, REFUND, LOW, NO_SIGNAL, 0));
+}
+
+// The record itself. The checker records a lock-time check once it has
+// passed with an operand above zero: a check that fails (a lock time not
+// reached, the other kind of lock, a final sequence) records nothing, a
+// check of zero records nothing, and a later failed check leaves an earlier
+// record as it is.
+BOOST_AUTO_TEST_CASE(the_checker_records_a_lock_time_check_only_once_it_has_passed)
+{
+    struct Step {
+        uint32_t lockTime;
+        uint32_t sequence;
+        int64_t operand;
+        bool passes;
+        bool recorded;
+    };
+    const Step steps[] = {
+        {100, NO_SIGNAL, 101, false, false},
+        {100, NO_SIGNAL, LOCKTIME_THRESHOLD, false, false},
+        {LOCKTIME_THRESHOLD, NO_SIGNAL, 100, false, false},
+        {100, CTxIn::SEQUENCE_FINAL, 100, false, false},
+        {100, NO_SIGNAL, 0, true, false},
+        {0, NO_SIGNAL, 0, true, false},
+        {100, NO_SIGNAL, 100, true, true},
+        {100, NO_SIGNAL, 1, true, true},
+        {100, SIGNAL, 100, true, true},
+        {LOCKTIME_THRESHOLD + 1, NO_SIGNAL, LOCKTIME_THRESHOLD, true, true},
+    };
+    CMutableTransaction mtx;
+    mtx.nVersion = 2;
+    mtx.vin.push_back(CTxIn(COutPoint(uint256S("01"), 0), CScript(), NO_SIGNAL));
+    mtx.vout.push_back(CTxOut(1, CScript() << OP_1));
+    for (const Step& step : steps) {
+        mtx.nLockTime = step.lockTime;
+        mtx.vin[0].nSequence = step.sequence;
+        const CTransaction tx(mtx);
+        PrecomputedTransactionData txdata(tx);
+        const LockTimeRecordingSignatureChecker checker(&tx, 0, 1, txdata);
+        BOOST_CHECK_MESSAGE(!checker.LockTimeChecked(), "a checker that ran nothing has no record");
+        BOOST_CHECK_MESSAGE(checker.CheckLockTime(CScriptNum(step.operand)) == step.passes,
+            "operand " << step.operand << " with lock time " << step.lockTime << " and sequence " << step.sequence << " must " << (step.passes ? "pass" : "fail"));
+        BOOST_CHECK_MESSAGE(checker.LockTimeChecked() == step.recorded,
+            "operand " << step.operand << " with lock time " << step.lockTime << " and sequence " << step.sequence << " must " << (step.recorded ? "be recorded" : "leave no record"));
+    }
+
+    mtx.nLockTime = 100;
+    mtx.vin[0].nSequence = NO_SIGNAL;
+    const CTransaction tx(mtx);
+    PrecomputedTransactionData txdata(tx);
+    const LockTimeRecordingSignatureChecker checker(&tx, 0, 1, txdata);
+    BOOST_CHECK(checker.CheckLockTime(CScriptNum(0)) && !checker.LockTimeChecked());
+    BOOST_CHECK(!checker.CheckLockTime(CScriptNum(101)) && !checker.LockTimeChecked());
+    BOOST_CHECK(checker.CheckLockTime(CScriptNum(100)) && checker.LockTimeChecked());
+    BOOST_CHECK(!checker.CheckLockTime(CScriptNum(101)) && checker.LockTimeChecked());
+}
+
+// Rule (iv) follows the v6 deployment. With the next block below the v6
+// height a spend by the claim branch that sets a lock time gets the verdict
+// it had: where relay requires standard transactions, the refusal of a
+// dormant witness version, and where it does not, the mempool takes it.
+BOOST_AUTO_TEST_CASE(rule_iv_waits_for_the_v6_height)
+{
+    Fund(1);
+    const CMutableTransaction locked = Locked(0, LOW);
+    CheckRefusedWith(locked, UNCHECKED, "a spend by the claim branch that sets a lock time");
+
+    ScopedV6ActivationHeight notScheduled(Consensus::BIP9Deployment::NOT_SCHEDULED);
+    CheckRefusedWith(locked, "dormant-witness-version (code 64)", "the same spend while the v6 deployment is dormant");
+    ScopedRequireStandard notRequired(false);
+    Waits(locked);
+}
+
+// Rule (iv) is asked at every relay setting, as rule (i) is: with
+// replacement switched off, and where relay does not require standard
+// transactions. A refund is taken there too.
+BOOST_AUTO_TEST_CASE(rule_iv_is_asked_at_every_relay_setting)
+{
+    Fund(1);
+    {
+        ScopedReplacement off(false);
+        CheckRefusedWith(Locked(0, LOW), UNCHECKED, "a spend by the claim branch that sets a lock time, with -mempoolreplacement=0,");
+    }
+    ScopedRequireStandard notRequired(false);
+    CheckRefusedWith(Locked(0, LOW), UNCHECKED, "a spend by the claim branch that sets a lock time, where standard transactions are optional,");
+    Waits(Refund(0, LOW));
+}
+
+// The refusal by rule (iv) comes after the scripts. What the chain state
+// loaded for the refused transaction leaves the coins cache again.
+BOOST_AUTO_TEST_CASE(a_refusal_by_rule_iv_leaves_no_entry_in_the_coins_cache)
+{
+    Fund(1);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(pcoinsTip->Flush());
+        BOOST_REQUIRE(!pcoinsTip->HaveCoinsInCache(F.GetHash()));
+    }
+    CheckRefusedWith(Locked(0, LOW), UNCHECKED, "a spend by the claim branch that sets a lock time, with the cache empty,");
+    LOCK(cs_main);
+    BOOST_CHECK_MESSAGE(!pcoinsTip->HaveCoinsInCache(F.GetHash()),
+        "the refusal must leave the funding transaction out of the coins cache");
+}
+
+// Rule (iv) is the mempool's alone. A block holds a spend by the claim
+// branch that sets a lock time, a spend of its output, and a refund of a
+// second contract output, and connects. When that block is disconnected the
+// refund returns to the mempool; the claim does not, and the spend of its
+// output leaves with it.
+BOOST_AUTO_TEST_CASE(a_block_may_hold_a_claim_that_sets_a_lock_time_and_it_does_not_return_to_the_mempool)
+{
+    Fund(2);
+    const CMutableTransaction locked = Locked(0, LOW);
+    const CMutableTransaction below = Child(locked, LOW);
+    const CMutableTransaction refund = Refund(1, LOW);
+    CheckRefusedWith(locked, UNCHECKED, "a spend by the claim branch that sets a lock time");
+
+    const CBlock block = CreateAndProcessBlock({locked, below, refund}, coinbaseSpk);
+    BOOST_REQUIRE_MESSAGE(chainActive.Tip()->GetBlockHash() == block.GetHash(), "the block with the claim that sets a lock time must connect");
+    BOOST_CHECK(!Unspent(0) && !Unspent(1));
+
+    DisconnectTip();
+    BOOST_CHECK(Unspent(0) && Unspent(1));
+    BOOST_CHECK_MESSAGE(Pending(refund), "the refund must return to the mempool");
+    BOOST_CHECK_MESSAGE(!Pending(locked), "the claim that sets a lock time must not return to the mempool");
+    BOOST_CHECK_MESSAGE(!Pending(below), "the spend of its output must not return to the mempool");
+    BOOST_CHECK_EQUAL(mempool.size(), 1u);
+}
+
+// What the second run costs, as a measure and no verdict, at the limits of
+// a standard spend: a script of 3,600 bytes that checks 50 signatures, the
+// most that 100 satisfaction items hold, and then the lock time. The spend
+// is accepted, which runs rule (iv) and stores the signature checks. The run
+// of rule (iv) is then timed over many repeats, beside a run of a spend the
+// cache has not seen, which verifies its signatures. Printed with
+// --log_level=message.
+BOOST_AUTO_TEST_CASE(the_second_run_of_the_largest_standard_script_reads_the_signature_cache)
+{
+    Fund(1, 1);
+    const unsigned int checks = MAX_STANDARD_V6_SATISFACTION_ITEMS / 2;
+    CScript large;
+    for (unsigned int i = 0; i < checks; ++i)
+        large << payer.keyhash << OP_CHECKDILITHIUMKEYHASH;
+    large << CScriptNum(REFUND_HEIGHT) << OP_CHECKLOCKTIMEVERIFY << OP_DROP;
+    while (large.size() + 1 < MAX_STANDARD_V6_SCRIPT_SIZE) {
+        const size_t room = MAX_STANDARD_V6_SCRIPT_SIZE - 1 - large.size();
+        // A push of 520 bytes and OP_DROP take 524 bytes; the last push
+        // takes what is left.
+        const size_t n = room >= 1048 ? 520 : room > 524 ? 260 : room - 4;
+        BOOST_REQUIRE(n > 255 && n <= MAX_SCRIPT_ELEMENT_SIZE);
+        large << valtype(n, 0x42) << OP_DROP;
+    }
+    large << OP_1;
+    BOOST_REQUIRE_EQUAL(large.size(), (size_t)MAX_STANDARD_V6_SCRIPT_SIZE);
+    const Coin coin = FundScript(large, 0);
+
+    const auto spendOf = [&](CAmount fee) {
+        CMutableTransaction S;
+        S.nVersion = 2;
+        S.nLockTime = REFUND_HEIGHT;
+        S.vin.push_back(CTxIn(coin.out, CScript(), NO_SIGNAL));
+        S.vout.push_back(CTxOut(coin.value - fee, coinbaseSpk));
+        const valtype sig = payer.Sign(large, S, 0, coin.value);
+        std::vector<valtype>& stack = S.vin[0].scriptWitness.stack;
+        for (unsigned int i = 0; i < checks; ++i) {
+            stack.push_back(sig);
+            stack.push_back(payer.pub);
+        }
+        stack.push_back(valtype(large.begin(), large.end()));
+        stack.push_back(PrefixedPubkey(payer.pub));
+        return S;
+    };
+    const CMutableTransaction spend = spendOf(5 * HIGH);
+    Waits(spend);
+
+    const unsigned int flags = STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2WSH_DILITHIUM |
+                               SCRIPT_VERIFY_DILITHIUM_KEYHASH | SCRIPT_VERIFY_V6_CONTROLFLOW;
+    const CScript program = V6ProgramFor(large);
+    const CTransaction tx(spend);
+    PrecomputedTransactionData txdata(tx);
+    const int repeats = 100;
+    const auto warmStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < repeats; ++i) {
+        const LockTimeRecordingSignatureChecker checker(&tx, 0, coin.value, txdata);
+        ScriptError serror;
+        BOOST_REQUIRE(VerifyScript(tx.vin[0].scriptSig, program, &tx.vin[0].scriptWitness, flags, checker, &serror));
+        BOOST_REQUIRE(checker.LockTimeChecked());
+    }
+    const double warm = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - warmStart).count() / repeats;
+
+    const int coldRepeats = 5;
+    double cold = 0;
+    for (int i = 0; i < coldRepeats; ++i) {
+        const CTransaction other(spendOf(5 * HIGH + 2 + i));
+        PrecomputedTransactionData otherData(other);
+        const CachingTransactionSignatureChecker checker(&other, 0, coin.value, false, otherData);
+        ScriptError serror;
+        const auto start = std::chrono::steady_clock::now();
+        BOOST_REQUIRE(VerifyScript(other.vin[0].scriptSig, program, &other.vin[0].scriptWitness, flags, checker, &serror));
+        cold += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    }
+    cold /= coldRepeats;
+    BOOST_TEST_MESSAGE("the second run of a script of " << large.size() << " bytes with " << checks << " signature checks, a transaction of "
+        << GetVirtualTransactionSize(tx) << " virtual bytes: " << warm << " microseconds; a run that verifies the signatures: " << cold << " microseconds");
+    BOOST_CHECK_MESSAGE(warm < cold, "the second run must cost less than a run that verifies the signatures: " << warm << " against " << cold);
+}
+
+// A claim with a second input, made from an output of the tip block. A
+// refund waits, and a block holds a spend of another coin. A claim of the
+// contract output and of that spend's output is refused by rule (i), in
+// either order of its inputs, with a signal and without, and the refund
+// keeps its place. The block is disconnected: the spend returns to the
+// mempool beside the refund and the claim is refused again. A second spend
+// of the coin replaces the first, and the refund still waits.
+BOOST_AUTO_TEST_CASE(a_claim_that_brings_an_output_of_the_tip_block_is_refused_before_and_after_the_block_is_disconnected)
+{
+    Fund(1, 1);
+    const CMutableTransaction refund = Refund(0, LOW);
+    Waits(refund);
+    const CMutableTransaction parent = SpendCoins(REFUND, {PlainCoin(0)}, LOW, SIGNAL, 0);
+    const CBlock block = CreateAndProcessBlock({parent}, coinbaseSpk);
+    BOOST_REQUIRE_MESSAGE(chainActive.Tip()->GetBlockHash() == block.GetHash(), "the block with the spend of the coin must connect");
+    BOOST_REQUIRE(Pending(refund) && !Pending(parent));
+
+    for (const bool disconnected : {false, true}) {
+        if (disconnected) {
+            DisconnectTip();
+            BOOST_REQUIRE_MESSAGE(Pending(parent), "the spend of the coin must return to the mempool");
+        }
+        for (const uint32_t sequence : {NO_SIGNAL, SIGNAL}) {
+            for (const bool contractFirst : {true, false}) {
+                CheckRefusedWith(SpendCoins(CLAIM, Ordered(Contract(0), OutputOf(parent), contractFirst), HIGH, sequence, 0), Inputs(2, 1),
+                    disconnected ? "a claim that brings an output of a block that left the chain" : "a claim that brings an output of the tip block");
+                BOOST_CHECK(Pending(refund) && SpendWaits(0));
+            }
+        }
+    }
+
+    CheckReplaces(SpendCoins(REFUND, {PlainCoin(0)}, HIGH, NO_SIGNAL, 0), parent, "a second spend of the coin");
+    BOOST_CHECK_MESSAGE(Pending(refund) && SpendWaits(0), "the refund must keep its place");
+    BOOST_CHECK_EQUAL(mempool.size(), 2u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
