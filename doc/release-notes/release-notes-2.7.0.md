@@ -213,20 +213,31 @@ is required, as on mainnet and stagenet.
 - No transaction may spend an output of a waiting version 6 spend that sets a
   lock time. It is refused with `v6-locktime-parent`. Spend a refund's output
   once a block holds the refund. A child of a claim with a lock time of zero
-  is still accepted. After a reorg a spend of a refund's output does not
-  return to the mempool. Send it again once a block holds the refund.
+  is still accepted. After a reorg a spend of a refund's output that the
+  block held does not return to the mempool. One that waited in the mempool
+  stays below the refund until a claim takes the place of both or the node
+  restarts.
+- A spend of a version 6 output that sets a lock time is relayed only when
+  its script checked a lock time above zero. A claim sets no lock time. One
+  that sets a lock time is refused with `v6-locktime-unchecked`. The refusal
+  comes after the scripts ran. It counts toward the limit of ten above. A
+  block may hold such a claim. After a reorg it does not return to the
+  mempool.
 - A transaction that conflicts with a waiting version 6 spend must spend that
   output too. One that conflicts through another input is refused with
   `txn-mempool-conflict-v6-spend-kept`. Such a waiting spend can date from
   before the version 6 height.
-- The six rules above hold while version 6 is active. A peer that sends a
+- The seven rules above hold while version 6 is active. A peer that sends a
   transaction they refuse gets no score.
 - The rules leave some cases open. A relay rule binds no block producer. A
   producer that keeps a claim to itself can hold a refund out of its own
-  blocks. So can a producer that takes no refund.
-- A claim that sets a lock time is not carried ahead of a refund. It keeps a
-  refund out of a mempool only while it pays at least the refund's rate. It is
-  then in the next block unless the standard lane is full above it.
+  blocks. So can a producer that takes no refund. A producer that takes a
+  claim with a lock time from its sender can keep a refund out of its own
+  blocks.
+- A block may hold a claim that relay refuses. If that block leaves the
+  chain, the claim does not return to the mempool. The nodes that held the
+  block no longer hold the refund it displaced. The payer's next refund is
+  taken there.
 - A payer that reads blocks alone does not see a waiting claim. From the lock
   height, read the node's mempool at each block.
 - A node may never be sent the claim. Its peers may all run an earlier
