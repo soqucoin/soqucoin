@@ -321,12 +321,17 @@ brings it with enough work.
 
 The rule covers headers messages, compact blocks and blocks the node didn't
 request. It's off during initial block download. Blocks from local RPC,
-`-reindex` and `-loadblock` are exempt. No block's validity changes. The rule
-keeps headers below the tip's work out of the node's memory and disk.
+`-reindex` and `-loadblock` are exempt. So are full blocks from a whitelisted
+peer. No block's validity changes.
 
-A branch announced one header at a time takes one more round trip. The node
-asks the peer for headers. It stores the branch once its work reaches the
-tip's.
+Apart from one case, a peer's headers below the tip's work aren't stored. A
+batch may end with a header whose proof of work meets a wrong target. That
+header must carry the work the batch lacks. The headers before it are then
+stored and the peer gets a score of 100.
+
+A branch announced up to eight headers at a time takes one more round trip.
+The node asks the peer for headers. It stores the branch once its work
+reaches the tip's.
 
 ### Block assembly
 
