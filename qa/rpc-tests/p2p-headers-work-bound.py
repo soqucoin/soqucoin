@@ -15,6 +15,7 @@ from test_framework.mininode import (
     msg_block,
     msg_cmpctblock,
     msg_headers,
+    uint256_from_compact,
     wait_until,
 )
 from test_framework.test_framework import BitcoinTestFramework
@@ -192,6 +193,10 @@ class HeadersWorkBoundTest(BitcoinTestFramework):
         blocks = self.branch(node, 5, 4)
         blocks[3].nBits = 0x1e0fffff
         blocks[3].rehash()
+        # Its hash must be above the target it claims.
+        while blocks[3].scrypt256 <= uint256_from_compact(blocks[3].nBits):
+            blocks[3].nNonce += 1
+            blocks[3].rehash()
         peer.send_headers(blocks)
         assert peer.sync_with_ping()
 
