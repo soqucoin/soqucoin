@@ -370,6 +370,16 @@ Version rolling is not supported on this chain.
   Before this release each call read the whole chain first.
 - `getprivacystatus` reads the deployment by height, as block validation
   does. When it answers, `latticebp_active` is true.
+- `estimatefee` and `estimatesmartfee` never answer below `-blockmintxfee`.
+  That floor is 0.01 SOQ per kB by default. With no estimate they now answer
+  the floor. They answered -1 before. A client that read -1 often paid the
+  relay fee of 0.001 SOQ per kB. A default template takes a transaction at
+  that rate only in the space it keeps for priority. A node whose floor is
+  zero still answers -1 when it has no estimate and the lane has room.
+- `getblockchaininfo` now reports `verificationprogress` below 1 while a
+  mainnet node syncs. The chain's transaction statistics are pinned at block
+  92,364. A synced node reads below 0.9995 only after about three hours
+  with no new block.
 
 ### Wallet
 
@@ -487,9 +497,6 @@ Known limitations
   enforced. The block weight limit and the sigop budget bound the verification
   work a block can demand. Peer limits and ban thresholds cover the rest. A fix
   is planned for a later release.
-- `getblockchaininfo` reports `verificationprogress` as 1.0 whatever the sync
-  state. The chain's transaction statistics are not yet pinned. Read
-  `initialblockdownload` instead. Compare `headers` against `blocks` too.
 - The manual pages under `doc/man/` still describe an earlier release.
 
 Credits

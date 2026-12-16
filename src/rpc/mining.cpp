@@ -869,6 +869,14 @@ UniValue submitblock(const JSONRPCRequest& request)
     return BIP22ValidationResult(sc.state);
 }
 
+//! The lowest rate estimatefee and estimatesmartfee answer: the lane's rate,
+//! and never below -blockmintxfee, the lowest rate block assembly takes
+//! outside the space kept for priority.
+static CFeeRate FeeEstimateFloor()
+{
+    return std::max(EstimateLaneFeeRate(), GetBlockMinFeeRate());
+}
+
 UniValue estimatefee(const JSONRPCRequest& request)
 {
     if (request.fHelp || request.params.size() != 1)
@@ -882,16 +890,19 @@ UniValue estimatefee(const JSONRPCRequest& request)
             "\nResult:\n"
             "n              (numeric) estimated fee-per-kilobyte\n"
             "\n"
-            "A negative value is returned if not enough transactions and blocks\n"
-            "have been observed to make an estimate. For any nblocks, the result is no\n"
-            "lower than the rate a transaction of weight 10476 (a swap claim) with no\n"
-            "unconfirmed parent needs to enter the standard lane (-blocklaneweight) of the\n"
-            "next block this node would build. That rate covers any lighter transaction.\n"
-            "It is zero while the lane and the block have room, and never above\n"
-            "-blockbulktxfee while the block has room, which a heavier transaction may\n"
-            "need. When the block has none, it is one step above the lowest rate the block\n"
-            "takes while it still has room, and never below -blockbulktxfee. For\n"
-            "nblocks == 1 it is the only estimate, and -1 is returned when it is zero.\n"
+            "The result is never below -blockmintxfee, the lowest rate block assembly\n"
+            "takes outside the space kept for priority. It is that floor when not enough\n"
+            "transactions and blocks have been observed to make an estimate, and -1 only\n"
+            "when the floor is zero, there is no estimate and the lane has room.\n"
+            "For any nblocks, the result is also no lower than the rate a transaction of\n"
+            "weight 10476 (a swap claim) with no unconfirmed parent needs to enter the\n"
+            "standard lane (-blocklaneweight) of the next block this node would build.\n"
+            "That rate covers any lighter transaction. It is zero while the lane and the\n"
+            "block have room, and never above -blockbulktxfee while the block has room,\n"
+            "which a heavier transaction may need. When the block has none, it is one\n"
+            "step above the lowest rate the block takes while it still has room, and\n"
+            "never below -blockbulktxfee. For nblocks == 1 the floor and that rate are the\n"
+            "only estimates.\n"
             "\nExample:\n" +
             HelpExampleCli("estimatefee", "6"));
 
@@ -902,9 +913,9 @@ UniValue estimatefee(const JSONRPCRequest& request)
         nBlocks = 1;
 
     CFeeRate feeRate = mempool.estimateFee(nBlocks);
-    const CFeeRate laneRate = EstimateLaneFeeRate();
-    if (laneRate > feeRate)
-        feeRate = laneRate;
+    const CFeeRate floorRate = FeeEstimateFloor();
+    if (floorRate > feeRate)
+        feeRate = floorRate;
     if (feeRate == CFeeRate(0))
         return -1.0;
 
@@ -955,18 +966,20 @@ UniValue estimatesmartfee(const JSONRPCRequest& request)
             "  \"blocks\" : n         (numeric) block number where estimate was found\n"
             "}\n"
             "\n"
-            "A negative value is returned if not enough transactions and blocks\n"
-            "have been observed to make an estimate for any number of blocks.\n"
-            "However it will not return a value below the mempool reject fee.\n"
-            "The feerate is no lower than the rate a transaction of weight 10476 (a swap\n"
-            "claim) with no unconfirmed parent needs to enter the standard lane\n"
+            "The feerate is never below -blockmintxfee, the lowest rate block assembly\n"
+            "takes outside the space kept for priority. It is that floor when not enough\n"
+            "transactions and blocks have been observed to make an estimate for any number\n"
+            "of blocks, and -1 only when the floor is zero, there is no estimate and the\n"
+            "lane has room. It is not below the mempool reject fee either.\n"
+            "The feerate is also no lower than the rate a transaction of weight 10476 (a\n"
+            "swap claim) with no unconfirmed parent needs to enter the standard lane\n"
             "(-blocklaneweight) of the next block this node would build. That rate covers\n"
             "any lighter transaction. It is zero while the lane and the block have room,\n"
             "and never above -blockbulktxfee while the block has room, which a heavier\n"
             "transaction may need. When the block has none, it is one step above the\n"
             "lowest rate the block takes while it still has room, and never below\n"
-            "-blockbulktxfee. When it is the higher of the two, blocks is the target asked\n"
-            "for.\n"
+            "-blockbulktxfee. When the floor or that rate is the answer, blocks is the\n"
+            "target asked for.\n"
             "\nExample:\n" +
             HelpExampleCli("estimatesmartfee", "6"));
 
@@ -977,10 +990,11 @@ UniValue estimatesmartfee(const JSONRPCRequest& request)
     UniValue result(UniValue::VOBJ);
     int answerFound;
     CFeeRate feeRate = mempool.estimateSmartFee(nBlocks, &answerFound);
-    const CFeeRate laneRate = EstimateLaneFeeRate();
-    if (laneRate > feeRate) {
-        // The lane's rate is for the next template, so it answers the target asked for.
-        feeRate = laneRate;
+    const CFeeRate floorRate = FeeEstimateFloor();
+    if (floorRate > CFeeRate(0) && !(feeRate > floorRate)) {
+        // The floor and the lane's rate are for the next template, so they
+        // answer the target asked for, also when the estimate equals them.
+        feeRate = floorRate;
         answerFound = nBlocks;
     }
     result.pushKV("feerate", feeRate == CFeeRate(0) ? -1.0 : ValueFromAmount(feeRate.GetFeePerK()));

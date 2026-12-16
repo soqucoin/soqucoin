@@ -75,8 +75,7 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
     return nNewTime - nOldTime;
 }
 
-//! -blockmintxfee, the floor of the standard lane.
-static CFeeRate BlockMinFeeRateFromArgs()
+CFeeRate GetBlockMinFeeRate()
 {
     if (IsArgSet("-blockmintxfee")) {
         CAmount n = 0;
@@ -107,7 +106,7 @@ BlockAssembler::BlockAssembler(const CChainParams& _chainparams)
             nBlockMaxWeight = nBlockMaxSize * WITNESS_SCALE_FACTOR;
         }
     }
-    blockMinFeeRate = BlockMinFeeRateFromArgs();
+    blockMinFeeRate = GetBlockMinFeeRate();
     blockBulkFeeRate = GetBlockBulkFeeRate();
     nBlockLaneWeight = GetBlockLaneWeight();
 

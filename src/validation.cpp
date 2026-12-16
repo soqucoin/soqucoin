@@ -9419,7 +9419,8 @@ double GuessVerificationProgress(const ChainTxData& data, CBlockIndex* pindex)
         fTxTotal = pindex->nChainTx + (nNow - pindex->GetBlockTime()) * data.dTxRate;
     }
 
-    return pindex->nChainTx / fTxTotal;
+    // A tip dated ahead of the clock would read above 1.
+    return std::min<double>(pindex->nChainTx / fTxTotal, 1.0);
 }
 
 class CMainCleanup
