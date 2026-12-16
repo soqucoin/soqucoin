@@ -365,6 +365,11 @@ Version rolling is not supported on this chain.
   Before this release each call read the whole chain first.
 - `getprivacystatus` reads the deployment by height, as block validation
   does. When it answers, `latticebp_active` is true.
+- `estimatefee` and `estimatesmartfee` never answer below `-blockmintxfee`.
+  That floor is 0.01 SOQ per kB by default. With no estimate they now answer
+  the floor. They answered -1 before. A client that read -1 often paid the
+  relay fee of 0.001 SOQ per kB. A default template never takes a
+  transaction at that rate. A node whose floor is zero still answers -1.
 
 ### Fixes
 
