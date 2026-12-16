@@ -204,6 +204,8 @@ testScripts = [
     'listsinceblock.py',
     'p2p-leaktests.py',
     'p2p-socket-exception.py',
+    'p2p-self-connection-log.py',
+    'p2p-unscored-log-lines.py',
     'p2p-block-without-witness.py',
     'replace-by-fee.py',
     'rescan.py',

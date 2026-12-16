@@ -250,7 +250,8 @@ BITCOIN_TESTS += \
   wallet/test/wallet_lane_bound_tests.cpp \
   wallet/test/crypto_tests.cpp \
   wallet/test/pqderive_seed_tests.cpp \
-  wallet/test/pqwallet_rpc_tests.cpp
+  wallet/test/pqwallet_rpc_tests.cpp \
+  wallet/test/key_record_tests.cpp
 endif
 
 test_test_soqucoin_SOURCES = $(BITCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)

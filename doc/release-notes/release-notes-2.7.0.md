@@ -371,6 +371,40 @@ Version rolling is not supported on this chain.
 - `getprivacystatus` reads the deployment by height, as block validation
   does. When it answers, `latticebp_active` is true.
 
+### Wallet
+
+- The wallet checks each unencrypted key record when it loads. A record
+  that names one public key and holds another is refused. A record stored
+  without its hash is refused when its private key does not produce its
+  public key. Before this release both loaded, and a payment to such a key
+  could be unspendable. Every record this wallet has written passes. A wallet
+  with a refused record stops at start. `debug.log` then reads `Error reading
+  wallet database: CPrivKey corrupt`. `-salvagewallet` writes a new wallet
+  file without the record and keeps the old file as `wallet.<time>.bak`.
+  An encrypted wallet already checked its keys at unlock.
+
+### Peer-to-peer
+
+- A node that reads its own nonce in an inbound version message drops that
+  connection. The line `connected to self at <address>, disconnecting` is now
+  in the `net` log category. `-debug=net` and `-debug=1` write it. Before,
+  every such connection added the line to `debug.log`.
+- The node writes a log line for some messages it refuses and does not
+  score. These lines are now in the `net` log category. They cover a message
+  header with errors and a wrong checksum. They cover a message that does not
+  parse. They cover a `getblocktxn` or `getdata` request for a block the node
+  does not serve. They cover an invalid header in a `headers` message or a
+  compact block when the refusal adds no score. A refusal that adds a score
+  keeps its line in `debug.log`. The text of each line is unchanged.
+  `-debug=net` and `-debug=1` write them. Before, each such message added its
+  line to `debug.log`. An operator who reads these lines sets `-debug=net`.
+- The line `FAILED peer=` follows every message the node fails to process. It
+  is now in the `net` category for all of them, a message that adds a score
+  included. The line that states the score stays in `debug.log`.
+- A message that fails to parse for any other reason now writes one line in
+  the `net` category. Before, it wrote a block of seven lines to `debug.log`.
+  It wrote the same block to standard error.
+
 ### Fixes
 
 - Six functions computed a value through a step C++ leaves undefined. They
