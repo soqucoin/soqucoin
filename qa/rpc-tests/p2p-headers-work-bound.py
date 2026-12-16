@@ -52,13 +52,17 @@ height plus its length.
    and the answer is the branch so far: declined while it ends below the tip,
    stored whole when it reaches the tip's work. Eleven announcements in a row
    do not connect and the peer still has a score of 0.
-6. Local RPC and reindex are exempt: submitblock stores a block on a block
+6. A peer whose two headers were declined announces the eight blocks it
+   built on them, the most a headers announcement carries. They do not
+   connect, so the node asks for headers with no score, stores the branch
+   the answer carries and reorganises to it.
+7. Local RPC and reindex are exempt: submitblock stores a block on a block
    five below the tip, and it is still known after -reindex.
-7. A new node syncs more than one batch of 2,000 headers. Restarted with a
+8. A new node syncs more than one batch of 2,000 headers. Restarted with a
    clock 25 hours later it is in initial block download again and stores a
    side header; once it has caught up it declines the next one.
 
-With --horizon every node runs with -maxreorgdepth=288 and parts 6 and 7,
+With --horizon every node runs with -maxreorgdepth=288 and parts 7 and 8,
 which the horizon does not touch, are left out.
 '''
 
@@ -243,6 +247,27 @@ class HeadersWorkBoundTest(BitcoinTestFramework):
         # The first header alone, then the answers of 2 to 11 headers.
         assert_equal(info['headers_declined'], 1 + sum(range(2, 12)))
 
+    def test_announcement_of_eight(self, node):
+        peer = self.connect_peer(0)
+        assert wait_until(lambda: peer.getheaders_count > 0, timeout=30)
+        blocks = self.branch(node, 5, 10)
+        for block in blocks:
+            peer.blocks[block.sha256] = block
+        # Two headers below the tip: declined. The peer takes them as sent.
+        peer.send_headers(blocks[:2])
+        assert peer.sync_with_ping()
+        assert not self.known(node, blocks[1])
+
+        peer.reply = blocks
+        asked = peer.getheaders_count
+        peer.send_headers(blocks[2:])
+        assert wait_until(lambda: peer.getheaders_count > asked, timeout=30)
+        assert wait_until(lambda: node.getbestblockhash() == blocks[-1].hash, timeout=60)
+
+        info = self.peer_info(node, peer)
+        assert_equal(info['banscore'], 0)
+        assert_equal(info['headers_declined'], 2)
+
     def test_exemptions(self):
         node = self.nodes[0]
         side = self.side_blocks(node, 5, 1)[0]
@@ -304,6 +329,7 @@ class HeadersWorkBoundTest(BitcoinTestFramework):
         self.test_race(node, peer)
         self.test_branch_in_one_batch(node, peer)
         self.test_branch_one_header_at_a_time(node)
+        self.test_announcement_of_eight(node)
         if not self.options.horizon:
             self.test_exemptions()
             self.test_sync_and_restart()
