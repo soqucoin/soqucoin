@@ -162,7 +162,8 @@ jobs:
             block_lane_options.py v6-height-relay-score.py lane_bulk_rate_relay.py \
             bip68-112-113-p2p.py v2-output-mempool.py p2p-orphan-copy-reannounce.py p2p-orphan-stripped-copy.py \
             v6-time-lock-refunds.py estimate_fee_floor.py \
-            p2p-headers-work-bound.py "p2p-headers-work-bound.py --horizon"
+            p2p-headers-work-bound.py "p2p-headers-work-bound.py --horizon" \
+            p2p-mutated-blocks.py p2p-blocktxn-witness.py
 
   # ============================================
   # Linux ARM64 (cross-compile)
