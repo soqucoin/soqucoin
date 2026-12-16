@@ -19,8 +19,10 @@
 # 1. The copy is held, the parent comes and the copy is refused. A peer then
 #    announces the child, is asked for it and the child is accepted.
 # 2. As in 1, and another peer sends the child with its witness removed
-#    while the copy is held. The announcement after the parent is still
-#    asked for and the child is accepted.
+#    while the copy is held. That peer is recorded as an announcer of the
+#    txid and is asked first; it does not answer. The announcement after the
+#    parent is asked for once that request times out (30 s), and the child is
+#    accepted.
 #
 
 from io import BytesIO
@@ -68,9 +70,9 @@ class OrphanStrippedCopyTest(BitcoinTestFramework):
 
     def setup_network(self, split=False):
         self.is_network_split = False
-        # -bind=127.0.0.1 makes the peers' address a local one, which the node
+        # The peers connect from 127.0.0.1, a local address, which the node
         # disconnects and does not ban, so one scored peer does not close the others.
-        self.nodes = start_nodes(self.num_nodes, self.options.tmpdir, [["-acceptnonstdtxn=0", "-bind=127.0.0.1"]])
+        self.nodes = start_nodes(self.num_nodes, self.options.tmpdir, [["-acceptnonstdtxn=0"]])
         # The sender of a copy for cases 1 and 2, the peer that strips, the
         # peer that announces for each case, and the peer that sends parents.
         self.senders = [Peer() for _ in range(2)]
@@ -144,9 +146,12 @@ class OrphanStrippedCopyTest(BitcoinTestFramework):
         assert parent.hash in node.getrawmempool()
         self.senders[n].wait_for_close()
         assert child.hash not in node.getrawmempool()
+        if strip:
+            assert wait_until(lambda: self.stripper.request_count(child.sha256) >= 1, timeout=30), \
+                "the node did not ask the peer that sent the stripped copy"
         announcer = self.announcers[n]
         announcer.announce(child)
-        assert wait_until(lambda: announcer.request_count(child.sha256) >= 1, timeout=60), \
+        assert wait_until(lambda: announcer.request_count(child.sha256) >= 1, timeout=90), \
             "the node did not ask for a child announced after its copy was refused" + \
             (" and a stripped copy came while the copy was held" if strip else "")
         announcer.send_and_ping(msg_witness_tx(child))
