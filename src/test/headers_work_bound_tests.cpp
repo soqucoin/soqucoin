@@ -430,6 +430,77 @@ BOOST_FIXTURE_TEST_CASE(a_batch_that_claims_work_it_does_not_carry_stores_nothin
     BOOST_CHECK_EQUAL(GetHeadersDeclined(), nCountBefore);
 }
 
+// A batch on the tip whose first new header is refused by its context with no
+// score: the proof-of-work pass is not run, so the batch costs one
+// proof-of-work check however long it is. It is refused for that header as
+// before the rule, ahead of the later header whose hash is above its target.
+BOOST_FIXTURE_TEST_CASE(a_batch_refused_at_its_first_new_header_skips_the_pass, SyncedChainSetup)
+{
+    const size_t nIndexBefore = IndexSize();
+    CBlockHeader early = HeaderOn(Below(0), 1);
+    early.nTime = GetAdjustedTime() + 2 * 60 * 60 + 600;
+    Solve(early);
+    std::vector<CBlockHeader> batch{early, HeaderOn(early, 2)};
+    CBlockHeader unsolved = HeaderOn(batch.back(), 3);
+    unsolved.nBits = 0x1e0fffff;
+    while (CheckProofOfWork(unsolved.GetPoWHash(), unsolved.nBits, Params().GetConsensus(0)))
+        ++unsolved.nNonce;
+    batch.push_back(unsolved);
+
+    const Offer offer = OfferHeaders(batch);
+    BOOST_CHECK(!offer.fAccepted);
+    BOOST_CHECK_EQUAL(offer.strReason, "time-too-new");
+    BOOST_CHECK_EQUAL(offer.nDoS, 0);
+    BOOST_CHECK_EQUAL(offer.nDeclined, 0U);
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+
+    // A stored header ahead of it changes nothing: the first new header is
+    // still the one judged.
+    const CBlockHeader tip = Below(0)->GetBlockHeader(Params().GetConsensus(Below(0)->nHeight));
+    const Offer known = OfferHeaders({tip, early, batch[1], unsolved});
+    BOOST_CHECK_EQUAL(known.strReason, "time-too-new");
+    BOOST_CHECK_EQUAL(known.nDoS, 0);
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+}
+
+// The same for a first new header refused by the status of what it builds on:
+// a parent marked failed draws bad-prevblk, a stored header marked failed
+// ahead of it draws duplicate, each ahead of a later header whose hash is
+// above its target.
+BOOST_FIXTURE_TEST_CASE(a_batch_on_a_failed_header_skips_the_pass, SyncedChainSetup)
+{
+    CBlockIndex* pindexFailed = const_cast<CBlockIndex*>(Below(0));
+    const CBlockHeader failed = pindexFailed->GetBlockHeader(Params().GetConsensus(pindexFailed->nHeight));
+    {
+        LOCK(cs_main);
+        CValidationState stateInvalidate;
+        BOOST_REQUIRE(InvalidateBlock(stateInvalidate, Params(), pindexFailed));
+    }
+    BOOST_REQUIRE(pindexFailed->nStatus & BLOCK_FAILED_MASK);
+    const size_t nIndexBefore = IndexSize();
+
+    std::vector<CBlockHeader> batch{HeaderOn(pindexFailed, 1)};
+    batch.push_back(HeaderOn(batch.back(), 2));
+    CBlockHeader unsolved = HeaderOn(batch.back(), 3);
+    unsolved.nBits = 0x1e0fffff;
+    while (CheckProofOfWork(unsolved.GetPoWHash(), unsolved.nBits, Params().GetConsensus(0)))
+        ++unsolved.nNonce;
+    batch.push_back(unsolved);
+
+    const Offer onFailed = OfferHeaders(batch);
+    BOOST_CHECK(!onFailed.fAccepted);
+    BOOST_CHECK_EQUAL(onFailed.strReason, "bad-prevblk");
+    BOOST_CHECK_EQUAL(onFailed.nDoS, 100);
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+
+    batch.insert(batch.begin(), failed);
+    const Offer afterFailed = OfferHeaders(batch);
+    BOOST_CHECK(!afterFailed.fAccepted);
+    BOOST_CHECK_EQUAL(afterFailed.strReason, "duplicate");
+    BOOST_CHECK_EQUAL(afterFailed.nDoS, 0);
+    BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
+}
+
 // The cost the rule leaves: a last header that carries the missing work under
 // a target the retarget did not ask for. Its hash is under its own target, so
 // the batch carries the work it claims; the headers before it are stored and
