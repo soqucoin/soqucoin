@@ -172,10 +172,11 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
         run: |
           # The wallet needs Berkeley DB 5.3. Homebrew's berkeley-db@5 has no
-          # static archives, so the job builds the version, source and
-          # changes of depends/packages/bdb.mk, which the Linux and Windows
-          # archives use. Clang makes an implicit declaration an error, which
-          # would fail configure's tests that were written without one.
+          # static archives, so the job builds the version and source of
+          # depends/packages/bdb.mk, which the Linux and Windows archives use,
+          # with its edits that apply outside Windows. Clang makes an implicit
+          # function declaration and an implicit int errors; configure's tests
+          # were written with both, and would fail.
           recipe="$GITHUB_WORKSPACE/depends/packages/bdb.mk"
           version=$(sed -n 's/^$(package)_version=//p' "$recipe")
           hash=$(sed -n 's/^$(package)_sha256_hash=//p' "$recipe")
