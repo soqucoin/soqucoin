@@ -385,12 +385,21 @@ void FinalizeNode(NodeId nodeid, bool& fUpdateConnectionTime) {
     }
 }
 
+/** For MarkBlockAsReceived: the request is cleared whichever peer holds it. */
+static const NodeId ANY_PEER = -1;
+
 // Requires cs_main.
-// Returns a bool indicating whether we requested this block.
+// Returns a bool indicating whether the block's request was cleared.
 // Also used if a block was /not/ received and timed out or started with another peer
-bool MarkBlockAsReceived(const uint256& hash) {
+// With from_peer other than ANY_PEER the request is cleared only when that
+// peer holds it, so what one peer sends leaves another peer's download as it was.
+bool MarkBlockAsReceived(const uint256& hash, NodeId from_peer) {
     std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator itInFlight = mapBlocksInFlight.find(hash);
     if (itInFlight != mapBlocksInFlight.end()) {
+        if (from_peer != ANY_PEER && itInFlight->second.first != from_peer) {
+            // The block is in flight from another peer.
+            return false;
+        }
         CNodeState *state = State(itInFlight->second.first);
         state->nBlocksInFlightValidHeaders -= itInFlight->second.second->fValidatedHeaders;
         if (state->nBlocksInFlightValidHeaders == 0 && itInFlight->second.second->fValidatedHeaders) {
@@ -425,7 +434,7 @@ bool MarkBlockAsInFlight(NodeId nodeid, const uint256& hash, const Consensus::Pa
     }
 
     // Make sure it's not listed somewhere already.
-    MarkBlockAsReceived(hash);
+    MarkBlockAsReceived(hash, ANY_PEER);
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
             {hash, pindex, pindex != NULL, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool) : NULL)});
@@ -2569,7 +2578,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 PartiallyDownloadedBlock& partialBlock = *(*queuedBlockIt)->partialBlock;
                 ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
                 if (status == READ_STATUS_INVALID) {
-                    MarkBlockAsReceived(pindex->GetBlockHash()); // Reset in-flight state in case of whitelist
+                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom->GetId()); // Reset in-flight state in case of whitelist
                     Misbehaving(pfrom->GetId(), 100);
                     LogPrintf("Peer %d sent us invalid compact block\n", pfrom->id);
                     return true;
@@ -2609,7 +2618,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                     return true;
                 }
                 std::vector<CTransactionRef> dummy;
-                status = tempBlock.FillBlock(*pblock, dummy);
+                status = tempBlock.FillBlock(*pblock, dummy, IsWitnessCommitmentExpected(pindex->pprev));
                 if (status == READ_STATUS_OK) {
                     fBlockReconstructed = true;
                 }
@@ -2657,7 +2666,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // process from some other peer.  We do this after calling
                 // ProcessNewBlock so that a malleated cmpctblock announcement
                 // can't be used to interfere with block relay.
-                MarkBlockAsReceived(pblock->GetHash());
+                MarkBlockAsReceived(pblock->GetHash(), ANY_PEER);
             }
         }
 
@@ -2681,14 +2690,20 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             }
 
             PartiallyDownloadedBlock& partialBlock = *it->second.second->partialBlock;
-            ReadStatus status = partialBlock.FillBlock(*pblock, resp.txn);
+            // A block is in flight with a partial block only once its header
+            // is in the index, and the request carries that index entry.
+            const CBlockIndex* pindexBlock = it->second.second->pindex;
+            ReadStatus status = partialBlock.FillBlock(*pblock, resp.txn, IsWitnessCommitmentExpected(pindexBlock ? pindexBlock->pprev : NULL));
             if (status == READ_STATUS_INVALID) {
-                MarkBlockAsReceived(resp.blockhash); // Reset in-flight state in case of whitelist
+                MarkBlockAsReceived(resp.blockhash, pfrom->GetId()); // Reset in-flight state in case of whitelist
                 Misbehaving(pfrom->GetId(), 100);
                 LogPrintf("Peer %d sent us invalid compact block/non-matching block transactions\n", pfrom->id);
                 return true;
             } else if (status == READ_STATUS_FAILED) {
                 // Might have collided, fall back to getdata now :(
+                // The transactions are not the ones the header commits to,
+                // witnesses included, whether by a collision or by the reply.
+                // The request stays with this peer on its first timer.
                 std::vector<CInv> invs;
                 invs.push_back(CInv(MSG_BLOCK | GetFetchFlags(pfrom, chainActive.Tip(), chainparams.GetConsensus(chainActive.Height())), resp.blockhash));
                 connman.PushMessage(pfrom, msgMaker.Make(NetMsgType::GETDATA, invs));
@@ -2698,9 +2713,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // Note that CheckBlock can only fail for one of a few reasons:
                 // 1. bad-proof-of-work (impossible here, because we've already
                 //    accepted the header)
-                // 2. merkleroot doesn't match the transactions given (already
-                //    caught in FillBlock with READ_STATUS_FAILED, so
-                //    impossible here)
+                // 2. merkleroot or witness commitment doesn't match the
+                //    transactions given (already caught in FillBlock with
+                //    READ_STATUS_FAILED, so impossible here)
                 // 3. the block is otherwise invalid (eg invalid coinbase,
                 //    block is too big, too many legacy sigops, etc).
                 // So if CheckBlock failed, #3 is the only possibility.
@@ -2710,7 +2725,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // though the block was successfully read, and rely on the
                 // handling in ProcessNewBlock to ensure the block index is
                 // updated, reject messages go out, etc.
-                MarkBlockAsReceived(resp.blockhash); // it is now an empty pointer
+                MarkBlockAsReceived(resp.blockhash, pfrom->GetId()); // it is now an empty pointer
                 fBlockRead = true;
                 // mapBlockSource is only used for sending reject messages and DoS scores,
                 // so the race between here and cs_main in ProcessNewBlock is fine.
@@ -2917,11 +2932,45 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // conditions in AcceptBlock().
         bool forceProcessing = pfrom->fWhitelisted && !IsInitialBlockDownload();
         const uint256 hash(pblock->GetHash());
+
+        // The hash covers the header alone. A block whose transactions or
+        // witnesses are not the ones the header commits to is refused here,
+        // before any download state is read or cleared and before validation:
+        // the sender is answered and scored as ProcessNewBlock would have it,
+        // and loses only its own request. The witness rule is read from the
+        // previous block, so the check waits for a block that connects.
+        bool fPrevKnown = false;
+        bool fExpectWitnessCommitment = false;
+        {
+            LOCK(cs_main);
+            BlockMap::iterator miPrev = mapBlockIndex.find(pblock->hashPrevBlock);
+            if (miPrev != mapBlockIndex.end()) {
+                fPrevKnown = true;
+                fExpectWitnessCommitment = IsWitnessCommitmentExpected(miPrev->second);
+            }
+        }
+        CValidationState stateMutation;
+        if (fPrevKnown && IsBlockMutated(*pblock, fExpectWitnessCommitment, stateMutation)) {
+            LOCK(cs_main);
+            LogPrintf("Peer %d sent us a mutated block %s: %s\n", pfrom->id, hash.ToString(), FormatStateMessage(stateMutation));
+            MarkBlockAsReceived(hash, pfrom->GetId());
+            CBlockReject reject = {(unsigned char)stateMutation.GetRejectCode(), stateMutation.GetRejectReason().substr(0, MAX_REJECT_MESSAGE_LENGTH), hash};
+            State(pfrom->GetId())->rejects.push_back(reject);
+            int nDoS = 0;
+            if (stateMutation.IsInvalid(nDoS) && nDoS > 0)
+                Misbehaving(pfrom->GetId(), nDoS);
+            return true;
+        }
+
         {
             LOCK(cs_main);
             // Also always process if we requested the block explicitly, as we may
             // need it even though it is not a candidate for a new best tip.
-            forceProcessing |= MarkBlockAsReceived(hash);
+            // A request held by another peer counts and stays: the AuxPoW
+            // proof travels beside the header and the check above does not
+            // read it, so this block may yet fail.
+            forceProcessing |= mapBlocksInFlight.count(hash) != 0;
+            MarkBlockAsReceived(hash, pfrom->GetId());
             // A block nobody asked for meets the bound on stored headers
             // here, before its source is recorded: a declined block leaves
             // no entry in mapBlockSource, which only BlockChecked erases.
@@ -2938,6 +2987,15 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         ProcessNewBlock(chainparams, pblock, forceProcessing, &fNewBlock);
         if (fNewBlock)
             pfrom->nLastBlockTime = GetTime();
+        {
+            // Once the block is stored, a request for it held by another
+            // peer has nothing left to fetch. fNewBlock does not say so: it
+            // is set before the block is checked.
+            LOCK(cs_main);
+            BlockMap::iterator mi = mapBlockIndex.find(hash);
+            if (mi != mapBlockIndex.end() && (mi->second->nStatus & BLOCK_HAVE_DATA))
+                MarkBlockAsReceived(hash, ANY_PEER);
+        }
     }
 
 
