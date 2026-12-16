@@ -275,6 +275,15 @@ is required, as on mainnet and stagenet.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.
+- The orphan pool holds a transaction by its txid. While it holds one, the
+  node ignores every other form of that txid. A copy with a failing witness
+  can be such an orphan. A peer that announces the transaction then isn't
+  asked for it. Before, the node lost the transaction until it was sent
+  again. Now the node asks that peer once the orphan leaves the pool
+  unaccepted. The orphan may be refused or expire. It may be evicted, or
+  leave with its sender. Each announcement brings one request at most. A
+  peer whose answer the node dropped meanwhile is asked once more. The peer
+  that sent the orphan isn't asked.
 - A transaction the node already holds is no longer remembered as refused.
   While an orphan held a txid, a copy with no witness marked that txid as
   refused. Nothing had checked the copy. The node then ignored the txid from
