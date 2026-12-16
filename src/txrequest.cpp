@@ -562,7 +562,10 @@ public:
     {
         std::vector<NodeId> peers;
         auto it = m_index.get<ByTxHash>().lower_bound(ByTxHashView{txhash, State::CANDIDATE_DELAYED, 0});
-        while (it != m_index.get<ByTxHash>().end() && it->m_txhash == txhash && it->m_state != State::COMPLETED) {
+        // The index orders a txhash's announcements by state, the CANDIDATE ones first.
+        while (it != m_index.get<ByTxHash>().end() && it->m_txhash == txhash &&
+               (it->m_state == State::CANDIDATE_DELAYED || it->m_state == State::CANDIDATE_READY ||
+                it->m_state == State::CANDIDATE_BEST)) {
             peers.push_back(it->m_peer);
             ++it;
         }

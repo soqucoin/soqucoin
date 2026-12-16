@@ -77,10 +77,12 @@ struct COrphanTx {
     CTransactionRef tx;
     NodeId fromPeer;
     int64_t nTimeExpire;
-    // The peers other than fromPeer that announced the txid while the orphan
-    // was held, or whose announcement its arrival cleared. Each is asked for
-    // the txid again if the orphan leaves the pool without entering the
-    // mempool or a block (EraseOrphanTx).
+    // The peers other than fromPeer that announced the txid in a transaction
+    // inv while the orphan was held, whose announcement its arrival cleared
+    // before it was requested, or whose transaction with the txid was dropped
+    // while the orphan was held. Each is asked for the txid again if the
+    // orphan leaves the pool without entering the mempool or a block
+    // (EraseOrphanTx): one request for each such inv or transaction.
     std::set<NodeId> announcers;
 };
 std::map<uint256, COrphanTx> mapOrphanTransactions GUARDED_BY(cs_main);
@@ -206,9 +208,9 @@ struct CNodeState {
     //! changes.
     int nUnscoredScriptRefusals;
     uint256 hashUnscoredScriptRefusalsTip;
-    //! Txids this peer announced while an orphan held them, whose orphan left
-    //! the pool without entering the mempool or a block. SendMessages tracks
-    //! each as this peer's announcement again.
+    //! Txids this peer announced or sent while an orphan held them, whose
+    //! orphan left the pool without entering the mempool or a block.
+    //! SendMessages tracks each as this peer's announcement again.
     std::vector<uint256> vOrphanTxidsToAsk;
     //! String name of this peer (debugging/logging purposes).
     const std::string name;
@@ -1997,7 +1999,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 else if (!fImporting && !fReindex && !IsInitialBlockDownload()) {
                     if (!fAlreadyHave)
                         AddTxAnnouncement(pfrom, inv.hash, current_time);
-                    else
+                    else if (inv.type == MSG_TX || inv.type == MSG_WITNESS_TX)
                         AddOrphanAnnouncer(inv.hash, pfrom->GetId());
                 }
             }
@@ -2264,6 +2266,11 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             return true;
         }
 
+        // A transaction dropped below because an orphan from another peer
+        // holds its txid: its sender is asked again if that orphan leaves the
+        // pool unaccepted.
+        AddOrphanAnnouncer(tx.GetHash(), pfrom->GetId());
+
         std::list<CTransactionRef> lRemovedTxn;
 
         if (!AlreadyHave(inv) && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
@@ -2314,8 +2321,11 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                     }
                 }
                 if (AddOrphanTx(ptx, pfrom->GetId())) {
-                    // The announcements forgotten below are kept on the
-                    // orphan, to be asked again if it leaves unaccepted.
+                    // The announcements forgotten below that were not yet
+                    // requested are kept on the orphan, to be asked again if
+                    // it leaves unaccepted. A requested one was spent on its
+                    // request; its answer, if it comes while the orphan is
+                    // held, is recorded on arrival.
                     for (NodeId peer : g_txrequest.GetCandidatePeers(tx.GetHash()))
                         AddOrphanAnnouncer(tx.GetHash(), peer);
                 }
