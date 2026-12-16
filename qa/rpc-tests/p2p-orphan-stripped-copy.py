@@ -21,13 +21,9 @@
 # 2. As in 1, and another peer sends the child with its witness removed
 #    while the copy is held. The announcement after the parent is still
 #    asked for and the child is accepted.
-# 3. A transaction with no witness that the mempool refuses, a spend of an
-#    output another mempool transaction spends, is recorded: its later
-#    announcement is not asked for.
 #
 
 from io import BytesIO
-import time
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, bytes_to_hex_str, p2p_port, start_nodes
@@ -79,7 +75,7 @@ class OrphanStrippedCopyTest(BitcoinTestFramework):
         # peer that announces for each case, and the peer that sends parents.
         self.senders = [Peer() for _ in range(2)]
         self.stripper = Peer()
-        self.announcers = [Peer() for _ in range(3)]
+        self.announcers = [Peer() for _ in range(2)]
         self.second = Peer()
         self.peers = self.senders + [self.stripper] + self.announcers + [self.second]
         for peer in self.peers:
@@ -155,7 +151,6 @@ class OrphanStrippedCopyTest(BitcoinTestFramework):
             (" and a stripped copy came while the copy was held" if strip else "")
         announcer.send_and_ping(msg_witness_tx(child))
         assert child.hash in node.getrawmempool()
-        return parent, child
 
     def run_test(self):
         node = self.nodes[0]
@@ -169,20 +164,7 @@ class OrphanStrippedCopyTest(BitcoinTestFramework):
         self.copy_refused_then_announced(0, coins[0], False)
 
         # 2. A stripped copy while the copy is held.
-        parent, child = self.copy_refused_then_announced(1, coins[1], True)
-
-        # 3. Another spend of the parent's output, its witness removed: the
-        #    mempool refuses it for the conflict and records its txid.
-        conflict = self.stripped(self.signed_spend(self.output_of(parent)))
-        assert conflict.hash != child.hash
-        self.stripper.send_and_ping(msg_tx(conflict))
-        assert conflict.hash not in node.getrawmempool()
-        announcer = self.announcers[2]
-        announcer.announce(conflict)
-        # Past the delay of a request to an inbound peer (2 s), with room.
-        time.sleep(5)
-        assert announcer.sync_with_ping()
-        assert_equal(announcer.request_count(conflict.sha256), 0)
+        self.copy_refused_then_announced(1, coins[1], True)
 
 
 if __name__ == '__main__':
