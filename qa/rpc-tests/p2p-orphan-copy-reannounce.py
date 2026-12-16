@@ -348,13 +348,17 @@ class OrphanCopyReannounceTest(BitcoinTestFramework):
         assert child.hash in node.getrawmempool()
 
         # 9. The copy arrives within the delay of a request to an inbound
-        #    peer (2 s), so the announcement has not been requested yet.
+        #    peer (2 s), so the announcement has not been requested yet. The
+        #    node's clock is held still until the copy is held, so the delay
+        #    cannot pass first.
         parent = self.signed_spend(coins[8])
         child = self.signed_spend(self.output_of(parent))
+        node.setmocktime(int(time.time()))
         self.early_peer.announce(child)
         assert self.early_peer.sync_with_ping()
         self.held_copy(self.senders[10], self.failing_copy(child, 100))
         assert_equal(self.early_peer.request_count(child.sha256), 0)
+        node.setmocktime(0)
         self.second.send_and_ping(msg_witness_tx(parent))
         assert parent.hash in node.getrawmempool()
         self.senders[10].wait_for_close()
