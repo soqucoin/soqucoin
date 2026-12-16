@@ -250,7 +250,8 @@ private:
 };
 
 /** -blockmintxfee, or its default: the floor of the standard lane, the lowest
- *  rate at which block assembly takes a transaction. */
+ *  rate at which block assembly takes a transaction outside the space kept
+ *  for priority (-blockprioritysize). */
 CFeeRate GetBlockMinFeeRate();
 
 /** The lane's answer to the fee estimate RPCs: LaneFeeRate(LANE_ESTIMATE_WEIGHT) of a template built

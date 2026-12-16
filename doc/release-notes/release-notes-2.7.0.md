@@ -368,8 +368,9 @@ Version rolling is not supported on this chain.
 - `estimatefee` and `estimatesmartfee` never answer below `-blockmintxfee`.
   That floor is 0.01 SOQ per kB by default. With no estimate they now answer
   the floor. They answered -1 before. A client that read -1 often paid the
-  relay fee of 0.001 SOQ per kB. A default template never takes a
-  transaction at that rate. A node whose floor is zero still answers -1.
+  relay fee of 0.001 SOQ per kB. A default template takes a transaction at
+  that rate only in the space it keeps for priority. A node whose floor is
+  zero still answers -1 when it has no estimate and the lane has room.
 - `getblockchaininfo` now reports `verificationprogress` below 1 while a
   mainnet node syncs. The chain's transaction statistics are pinned at block
   92,364. A synced node reads below 0.9995 only after about three hours

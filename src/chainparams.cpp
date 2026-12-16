@@ -695,8 +695,8 @@ public:
         // (d7d41caa0b0fa4faae427d665dcb85b2f2aea48702933f4ca8de68c074f86fc1).
         // The rate is the count from block 64,839 (393,427 transactions,
         // 2026-11-26 17:23:52Z) to block 92,364 over the 1,715,388 seconds
-        // between them, 0.0173063, rounded down. It feeds verificationprogress
-        // only.
+        // between them, 0.0173063, rounded down. It feeds verificationprogress,
+        // the tip log lines and progress displays; no decision reads it.
         chainTxData = ChainTxData{
             1797429220, // UNIX timestamp of block 92,364
             423114,     // total number of transactions to and including block 92,364

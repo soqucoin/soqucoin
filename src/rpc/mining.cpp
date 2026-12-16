@@ -870,7 +870,8 @@ UniValue submitblock(const JSONRPCRequest& request)
 }
 
 //! The lowest rate estimatefee and estimatesmartfee answer: the lane's rate,
-//! and never below -blockmintxfee, the lowest rate a template of this node takes.
+//! and never below -blockmintxfee, the lowest rate block assembly takes
+//! outside the space kept for priority.
 static CFeeRate FeeEstimateFloor()
 {
     return std::max(EstimateLaneFeeRate(), GetBlockMinFeeRate());
@@ -889,9 +890,10 @@ UniValue estimatefee(const JSONRPCRequest& request)
             "\nResult:\n"
             "n              (numeric) estimated fee-per-kilobyte\n"
             "\n"
-            "The result is never below -blockmintxfee, the lowest rate a template of\n"
-            "this node takes. It is that floor when not enough transactions and blocks\n"
-            "have been observed to make an estimate, and -1 only when the floor is zero.\n"
+            "The result is never below -blockmintxfee, the lowest rate block assembly\n"
+            "takes outside the space kept for priority. It is that floor when not enough\n"
+            "transactions and blocks have been observed to make an estimate, and -1 only\n"
+            "when the floor is zero, there is no estimate and the lane has room.\n"
             "For any nblocks, the result is also no lower than the rate a transaction of\n"
             "weight 10476 (a swap claim) with no unconfirmed parent needs to enter the\n"
             "standard lane (-blocklaneweight) of the next block this node would build.\n"
@@ -964,10 +966,11 @@ UniValue estimatesmartfee(const JSONRPCRequest& request)
             "  \"blocks\" : n         (numeric) block number where estimate was found\n"
             "}\n"
             "\n"
-            "The feerate is never below -blockmintxfee, the lowest rate a template of\n"
-            "this node takes. It is that floor when not enough transactions and blocks\n"
-            "have been observed to make an estimate for any number of blocks, and -1\n"
-            "only when the floor is zero. It is not below the mempool reject fee either.\n"
+            "The feerate is never below -blockmintxfee, the lowest rate block assembly\n"
+            "takes outside the space kept for priority. It is that floor when not enough\n"
+            "transactions and blocks have been observed to make an estimate for any number\n"
+            "of blocks, and -1 only when the floor is zero, there is no estimate and the\n"
+            "lane has room. It is not below the mempool reject fee either.\n"
             "The feerate is also no lower than the rate a transaction of weight 10476 (a\n"
             "swap claim) with no unconfirmed parent needs to enter the standard lane\n"
             "(-blocklaneweight) of the next block this node would build. That rate covers\n"

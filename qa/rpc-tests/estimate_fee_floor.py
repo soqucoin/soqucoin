@@ -6,9 +6,10 @@
 #
 # estimatefee and estimatesmartfee never answer below -blockmintxfee.
 #
-# A default template takes no transaction that pays less than -blockmintxfee
-# (0.01 per kB). The relay fee is lower (0.001 per kB), so a client that pays
-# the relay fee when the node has no estimate is relayed and never mined.
+# A default template takes a transaction that pays less than -blockmintxfee
+# (0.01 per kB) only in the space it keeps for priority. The relay fee is lower
+# (0.001 per kB), so a client that pays the relay fee when the node has no
+# estimate is relayed and may wait for that space.
 #
 # 1. A node with no estimate answers the floor, 0.01, for every target from 1
 #    to 25, and estimatesmartfee answers it for the target asked. The relay
