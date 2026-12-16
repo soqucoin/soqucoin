@@ -690,12 +690,17 @@ public:
                 (2029, uint256S("0x47b089ca1dc89cc5494a29575f410f8e44eea6e09aac56161fb403a1119ab600"))
         };
 
-        // Mainnet chain transaction data — fresh chain, no history yet
-        // Updated periodically as chain grows (timestamp, total txns, txns/sec)
+        // Mainnet chain transaction data, read from a live mainnet node on
+        // 2026-12-16 at block 92,364
+        // (d7d41caa0b0fa4faae427d665dcb85b2f2aea48702933f4ca8de68c074f86fc1).
+        // The rate is the count from block 64,839 (393,427 transactions,
+        // 2026-11-26 17:23:52Z) to block 92,364 over the 1,715,388 seconds
+        // between them, 0.0173063, rounded down. It feeds verificationprogress
+        // only.
         chainTxData = ChainTxData{
-            0,    // No checkpoint timestamp yet — updated after genesis
-            0,    // No transactions yet
-            0.0   // No estimated tx rate yet
+            1797429220, // UNIX timestamp of block 92,364
+            423114,     // total number of transactions to and including block 92,364
+            0.0173      // estimated number of transactions per second after that timestamp
         };
     }
 
