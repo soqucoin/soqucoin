@@ -732,7 +732,7 @@ BOOST_AUTO_TEST_CASE(TxRequestTest)
 }
 
 // GetCandidatePeers names the peers whose announcement of a txhash has not been
-// answered: CANDIDATE, delayed or ready, and REQUESTED; never COMPLETED, and
+// requested: CANDIDATE, delayed or ready; never REQUESTED or COMPLETED, and
 // none of another txhash.
 BOOST_AUTO_TEST_CASE(GetCandidatePeersTest)
 {
@@ -743,6 +743,7 @@ BOOST_AUTO_TEST_CASE(GetCandidatePeersTest)
     tracker.ReceivedInv(2, txhash, false, 1000);
     tracker.ReceivedInv(3, txhash, false, 0);
     tracker.ReceivedInv(4, other, true, 0);
+    tracker.ReceivedInv(5, txhash, false, 0);
 
     std::vector<std::pair<NodeId, uint256>> expired;
     BOOST_CHECK(tracker.GetRequestable(1, 10, &expired) == std::vector<uint256>{txhash});
@@ -751,10 +752,13 @@ BOOST_AUTO_TEST_CASE(GetCandidatePeersTest)
 
     std::vector<NodeId> peers = tracker.GetCandidatePeers(txhash);
     std::sort(peers.begin(), peers.end());
-    BOOST_CHECK(peers == std::vector<NodeId>({1, 2}));
+    BOOST_CHECK(peers == std::vector<NodeId>({2, 5}));
 
+    // Peer 1's answer makes peer 5 the best candidate.
     tracker.ReceivedResponse(1, txhash);
-    BOOST_CHECK(tracker.GetCandidatePeers(txhash) == std::vector<NodeId>{2});
+    peers = tracker.GetCandidatePeers(txhash);
+    std::sort(peers.begin(), peers.end());
+    BOOST_CHECK(peers == std::vector<NodeId>({2, 5}));
     BOOST_CHECK(tracker.GetCandidatePeers(other) == std::vector<NodeId>{4});
     tracker.ForgetTxHash(txhash);
     BOOST_CHECK(tracker.GetCandidatePeers(txhash).empty());

@@ -9,8 +9,11 @@
 # witness, and while it holds one the node neither asks for nor takes another
 # transaction with that txid. A copy whose witness fails is such an orphan
 # until its parent comes, or until it leaves the pool in another way. A peer
-# that announced the txid in that time, or whose announcement the copy's
-# arrival cleared, is asked for the transaction once the copy is gone.
+# that announced the txid in that time, whose announcement the copy's arrival
+# cleared before the node asked for it, or whose transaction the node dropped
+# because the copy held the txid, is asked for the transaction once the copy
+# is gone. Each such request is paid by one inv or one transaction message
+# from that peer.
 #
 # One node with -acceptnonstdtxn=0, as mainnet does. The wallet signs spends of
 # witness v1 outputs, the single-key form. The copy changes one byte of the
@@ -22,8 +25,9 @@
 #    child. The parent arrives and the copy is refused. The node asks the
 #    second peer for the child and accepts it.
 # 2. The second peer announces the child and is asked for it, and the copy
-#    arrives before its answer. After the parent, the node asks that peer
-#    again and accepts the child.
+#    arrives before its answer. Its answer, the child, is dropped while the
+#    copy holds the txid. After the parent, the node asks that peer again and
+#    accepts the child.
 # 3. The copy's sender leaves before the parent comes, and its orphan goes
 #    with it. The node asks the second peer for the child, holds the child
 #    as an orphan, and accepts both once the parent has come.
@@ -37,6 +41,16 @@
 #    a refusal with no score. The sender holds the copy as an orphan and
 #    announces the child three times. The parent comes, the copy is refused,
 #    and the sender, still connected, is not asked for the child.
+# 6. A peer announces the child, is asked for it, and answers notfound while
+#    a copy is held. After the parent it is not asked again.
+# 7. A peer sends an inv of a compact block whose hash is the child's txid
+#    while a copy is held. It is not asked for the child after the parent.
+# 8. A peer is asked for the child when the first copy's sender leaves, and
+#    does not answer. Two more copies are held in turn and their senders
+#    leave. The peer is asked once in all: its requests do not grow with the
+#    copies.
+# 9. A peer announces the child and the copy arrives before the node asks
+#    for it. After the parent the node asks that peer and accepts the child.
 #
 
 from collections import Counter
@@ -48,7 +62,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, bytes_to_hex_str, p2p_port, start_nodes
 from test_framework.mininode import (COIN, CInv, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, FromHex,
                                      NetworkThread, NodeConn, SingleNodeConnCB, ToHex, mininode_lock, msg_inv,
-                                     msg_witness_tx, wait_until, NODE_NETWORK, NODE_WITNESS)
+                                     msg_notfound, msg_witness_tx, wait_until, NODE_NETWORK, NODE_WITNESS)
 from test_framework.script import CScript, OP_1, OP_6, OP_ENDIF, OP_IF
 
 # A witness v6 script that the minimal-if rule refuses when the item it reads
@@ -105,12 +119,18 @@ class OrphanCopyReannounceTest(BitcoinTestFramework):
         # -bind=127.0.0.1 makes the peers' address a local one, which the node
         # disconnects and does not ban, so one scored peer does not close the others.
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir, [["-acceptnonstdtxn=0", "-bind=127.0.0.1"]])
-        # One sender of a copy for each of cases 1 to 5, the peer that
-        # announces and answers in case 4, and the second peer.
-        self.senders = [Peer() for _ in range(5)]
+        # One sender of a copy for each of cases 1 to 7, three for case 8 and
+        # one for case 9, the peer that announces and answers in case 4, the
+        # peers of cases 6 to 9, and the second peer.
+        self.senders = [Peer() for _ in range(11)]
         self.repeater = Peer()
+        self.notfound_peer = Peer()
+        self.block_inv_peer = Peer()
+        self.waiting_peer = Peer()
+        self.early_peer = Peer()
         self.second = Peer()
-        self.peers = self.senders + [self.repeater, self.second]
+        self.peers = self.senders + [self.repeater, self.notfound_peer, self.block_inv_peer, self.waiting_peer,
+                                     self.early_peer, self.second]
         for peer in self.peers:
             peer.add_connection(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], peer,
                                          services=NODE_NETWORK | NODE_WITNESS))
@@ -168,7 +188,7 @@ class OrphanCopyReannounceTest(BitcoinTestFramework):
         # spend the coinbases of its first ten blocks, witness v1 outputs.
         node.generate(70)
         coins = node.listunspent()
-        assert len(coins) >= 5
+        assert len(coins) >= 9
 
         # 1. The copy is held; the second peer announces the child; the
         #    parent arrives and the scripts refuse the copy.
@@ -188,17 +208,20 @@ class OrphanCopyReannounceTest(BitcoinTestFramework):
             "the node did not accept the child after the scripts refused its copy held as an orphan"
 
         # 2. The second peer is asked first and the copy arrives before its
-        #    answer: the copy's arrival clears the request.
+        #    answer: the copy's arrival clears the request, and the answer is
+        #    dropped while the copy holds the txid.
         parent = self.signed_spend(coins[1])
         child = self.signed_spend(self.output_of(parent))
         self.second.announce(child)
         self.second.wait_for_requests(child.sha256, 1, "the node did not ask for an announced transaction")
         self.held_copy(self.senders[1], self.failing_copy(child, 100))
+        self.second.send_and_ping(msg_witness_tx(child))
+        assert child.hash not in node.getrawmempool()
         self.second.send_and_ping(msg_witness_tx(parent))
         assert parent.hash in node.getrawmempool()
         self.senders[1].wait_for_close()
         self.second.wait_for_requests(child.sha256, 2,
-                                      "the node did not ask again for a child whose request its copy's arrival cleared")
+                                      "the node did not ask again a peer whose answer it dropped while a copy held the txid")
         self.second.send_and_ping(msg_witness_tx(child))
         assert child.hash in node.getrawmempool()
 
@@ -272,6 +295,82 @@ class OrphanCopyReannounceTest(BitcoinTestFramework):
         assert_equal(sender.request_count(child.sha256), 0)
         self.second.send_and_ping(msg_witness_tx(child))
         assert child.hash in node.getrawmempool()
+
+        # 6. The peer asked for the child answers notfound while a copy is held.
+        parent = self.signed_spend(coins[5])
+        child = self.signed_spend(self.output_of(parent))
+        self.notfound_peer.announce(child)
+        self.notfound_peer.wait_for_requests(child.sha256, 1, "the node did not ask for an announced transaction")
+        self.held_copy(self.senders[5], self.failing_copy(child, 100))
+        self.notfound_peer.send_and_ping(msg_notfound(vec=[CInv(1, child.sha256)]))
+        self.second.send_and_ping(msg_witness_tx(parent))
+        assert parent.hash in node.getrawmempool()
+        self.senders[5].wait_for_close()
+        self.assert_not_asked_again(self.notfound_peer, child, 1,
+                                    "the node asked again a peer that answered notfound")
+        self.second.send_and_ping(msg_witness_tx(child))
+        assert child.hash in node.getrawmempool()
+
+        # 7. An inv of a compact block names the child's txid while a copy is
+        #    held.
+        parent = self.signed_spend(coins[6])
+        child = self.signed_spend(self.output_of(parent))
+        self.held_copy(self.senders[6], self.failing_copy(child, 100))
+        self.block_inv_peer.send_message(msg_inv(inv=[CInv(4, child.sha256)]))
+        assert self.block_inv_peer.sync_with_ping()
+        self.second.send_and_ping(msg_witness_tx(parent))
+        assert parent.hash in node.getrawmempool()
+        self.senders[6].wait_for_close()
+        self.assert_not_asked_again(self.block_inv_peer, child, 0,
+                                    "the node asked for a transaction a peer named in an inv of another type")
+        self.second.send_and_ping(msg_witness_tx(child))
+        assert child.hash in node.getrawmempool()
+
+        # 8. The waiting peer is asked when the first copy's sender leaves and
+        #    does not answer; two more copies come and go meanwhile.
+        parent = self.signed_spend(coins[7])
+        child = self.signed_spend(self.output_of(parent))
+        self.held_copy(self.senders[7], self.failing_copy(child, 100))
+        self.waiting_peer.announce(child)
+        assert self.waiting_peer.sync_with_ping()
+        self.senders[7].connection.disconnect_node()
+        self.senders[7].wait_for_close()
+        self.waiting_peer.wait_for_requests(child.sha256, 1,
+                                            "the node did not ask for the child after its copy's sender left")
+        for n, sender in zip((101, 102), self.senders[8:10]):
+            self.held_copy(sender, self.failing_copy(child, n))
+            sender.connection.disconnect_node()
+            sender.wait_for_close()
+        self.assert_not_asked_again(self.waiting_peer, child, 1,
+                                    "the node asked a peer again for each copy held while its request was out")
+        self.second.send_and_ping(msg_witness_tx(parent))
+        self.second.send_and_ping(msg_witness_tx(child))
+        assert child.hash in node.getrawmempool()
+
+        # 9. The copy arrives within the delay of a request to an inbound
+        #    peer (2 s), so the announcement has not been requested yet.
+        parent = self.signed_spend(coins[8])
+        child = self.signed_spend(self.output_of(parent))
+        self.early_peer.announce(child)
+        assert self.early_peer.sync_with_ping()
+        self.held_copy(self.senders[10], self.failing_copy(child, 100))
+        assert_equal(self.early_peer.request_count(child.sha256), 0)
+        self.second.send_and_ping(msg_witness_tx(parent))
+        assert parent.hash in node.getrawmempool()
+        self.senders[10].wait_for_close()
+        self.early_peer.wait_for_requests(child.sha256, 1,
+                                          "the node did not ask a peer whose announcement the copy's arrival cleared")
+        self.early_peer.send_and_ping(msg_witness_tx(child))
+        assert child.hash in node.getrawmempool()
+        assert_equal(self.early_peer.request_count(child.sha256), 1)
+
+    def assert_not_asked_again(self, peer, tx, count, message):
+        """Past the delay of a request to an inbound peer (2 s), with room,
+        peer has been asked for tx count times."""
+        time.sleep(5)
+        assert peer.sync_with_ping()
+        asked = peer.request_count(tx.sha256)
+        assert asked == count, "%s (%d requests, %d expected)" % (message, asked, count)
 
     def v6_spend(self, parent, item):
         """The spend of parent's output 0, a v6 output of the minimal-if
