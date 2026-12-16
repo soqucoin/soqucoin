@@ -284,6 +284,11 @@ is required, as on mainnet and stagenet.
   leave with its sender. Each announcement brings one request at most. A
   peer whose answer the node dropped meanwhile is asked once more. The peer
   that sent the orphan isn't asked.
+- A transaction the node already holds is no longer remembered as refused.
+  While an orphan held a txid, a copy with no witness marked that txid as
+  refused. Nothing had checked the copy. The node then ignored the txid from
+  every peer until the next block. Now only a transaction the node checked
+  and refused is remembered.
 - A transaction heavier than the standard lane that pays less than the bulk
   rate is refused with `bulk fee not met`. No default template takes it. Its
   sender now learns at broadcast. The node reads its own `-blocklaneweight`
