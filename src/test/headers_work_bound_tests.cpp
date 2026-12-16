@@ -464,19 +464,24 @@ BOOST_FIXTURE_TEST_CASE(a_batch_refused_at_its_first_new_header_skips_the_pass, 
 }
 
 // The same for a first new header refused by the status of what it builds on:
-// a parent marked failed draws bad-prevblk, a stored header marked failed
-// ahead of it draws duplicate, each ahead of a later header whose hash is
-// above its target.
+// a parent marked failed draws bad-prevblk, and a stored header marked failed
+// further ahead in the batch draws duplicate, each ahead of a later header
+// whose hash is above its target.
 BOOST_FIXTURE_TEST_CASE(a_batch_on_a_failed_header_skips_the_pass, SyncedChainSetup)
 {
     CBlockIndex* pindexFailed = const_cast<CBlockIndex*>(Below(0));
     const CBlockHeader failed = pindexFailed->GetBlockHeader(Params().GetConsensus(pindexFailed->nHeight));
+    // A header on the tip, stored before the tip is marked failed; it is
+    // not marked itself.
+    const CBlockHeader child = HeaderOn(pindexFailed, 7);
+    BOOST_REQUIRE(OfferHeaders({child}).fAccepted);
     {
         LOCK(cs_main);
         CValidationState stateInvalidate;
         BOOST_REQUIRE(InvalidateBlock(stateInvalidate, Params(), pindexFailed));
     }
     BOOST_REQUIRE(pindexFailed->nStatus & BLOCK_FAILED_MASK);
+    BOOST_REQUIRE(!(mapBlockIndex[child.GetHash()]->nStatus & BLOCK_FAILED_MASK));
     const size_t nIndexBefore = IndexSize();
 
     std::vector<CBlockHeader> batch{HeaderOn(pindexFailed, 1)};
@@ -493,8 +498,15 @@ BOOST_FIXTURE_TEST_CASE(a_batch_on_a_failed_header_skips_the_pass, SyncedChainSe
     BOOST_CHECK_EQUAL(onFailed.nDoS, 100);
     BOOST_CHECK_EQUAL(IndexSize(), nIndexBefore);
 
-    batch.insert(batch.begin(), failed);
-    const Offer afterFailed = OfferHeaders(batch);
+    // On the stored child: only the failed header ahead of it refuses.
+    std::vector<CBlockHeader> later{failed, child, HeaderOn(child, 4)};
+    later.push_back(HeaderOn(later.back(), 5));
+    CBlockHeader unsolvedLater = HeaderOn(later.back(), 6);
+    unsolvedLater.nBits = 0x1e0fffff;
+    while (CheckProofOfWork(unsolvedLater.GetPoWHash(), unsolvedLater.nBits, Params().GetConsensus(0)))
+        ++unsolvedLater.nNonce;
+    later.push_back(unsolvedLater);
+    const Offer afterFailed = OfferHeaders(later);
     BOOST_CHECK(!afterFailed.fAccepted);
     BOOST_CHECK_EQUAL(afterFailed.strReason, "duplicate");
     BOOST_CHECK_EQUAL(afterFailed.nDoS, 0);
