@@ -324,10 +324,11 @@ request. It's off during initial block download. Blocks from local RPC,
 `-reindex` and `-loadblock` are exempt. So are full blocks from a whitelisted
 peer. No block's validity changes.
 
-Apart from one case, a peer's headers below the tip's work aren't stored. A
-batch may end with a header whose proof of work meets a wrong target. That
-header must carry the work the batch lacks. The headers before it are then
-stored and the peer gets a score of 100.
+A batch that reaches the tip's work can still stop part way. The node stores
+its headers in order and stops at a header it refuses. The headers ahead of
+that one stay stored, even below the tip's work. A header at a target the
+retarget didn't ask for scores 100. One refused for its time, chain ID or
+version scores 0. Each stored header carries real work at its own target.
 
 A branch announced up to eight headers at a time takes one more round trip.
 The node asks the peer for headers. It stores the branch once its work

@@ -8285,10 +8285,11 @@ bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidatio
         // so a last header with a low target and a hash above it stores
         // nothing. One new header needs no pass: AcceptBlockHeader checks it
         // before it stores it.
-        // A batch that AcceptBlockHeader refuses at its first new header
-        // without reading the others gets no pass, so a batch refused there
-        // with no score cannot be sent again and again for a proof-of-work
-        // check of every header. It stops after its first new header: if the
+        // A batch that RefusedAtFirstNewHeader names, for one of the three
+        // reasons above it, gets no pass, so a batch refused there with no
+        // score cannot be sent again and again for a proof-of-work check of
+        // every header. A parent that descends from a failed block not yet
+        // marked is refused there too, with a score of 100, after the pass. It stops after its first new header: if the
         // clock lets that header through a moment later, no other is stored
         // without the pass.
         const bool fStopAtFirstNew = nNew > 1 && RefusedAtFirstNewHeader(headers);
