@@ -8201,12 +8201,106 @@ static bool AcceptBlockHeader(const CBlockHeader& block, CValidationState& state
     return true;
 }
 
-// Exposed wrapper for AcceptBlockHeader
-bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex)
+static std::atomic<uint64_t> nHeadersDeclined{0};
+
+uint64_t GetHeadersDeclined()
 {
+    return nHeadersDeclined.load();
+}
+
+bool DeclineHeadersBelowTipWork(const std::vector<CBlockHeader>& headers, unsigned int& nNew)
+{
+    AssertLockHeld(cs_main);
+    nNew = 0;
+    if (IsInitialBlockDownload())
+        return false;
+
+    bool fOneChain = true;
+    arith_uint256 nWork = 0;
+    uint256 hashLast;
+    for (const CBlockHeader& header : headers) {
+        const uint256 hash = header.GetHash();
+        if (nNew == 0) {
+            if (mapBlockIndex.count(hash))
+                continue;
+            BlockMap::const_iterator miPrev = mapBlockIndex.find(header.hashPrevBlock);
+            if (miPrev == mapBlockIndex.end())
+                return false;
+            nWork = miPrev->second->nChainWork;
+        } else if (header.hashPrevBlock != hashLast) {
+            fOneChain = false;
+        }
+        nWork += GetBlockProof(CBlockIndex(header));
+        hashLast = hash;
+        ++nNew;
+    }
+    if (nNew == 0)
+        return false;
+    if (fOneChain && nWork >= chainActive.Tip()->nChainWork)
+        return false;
+
+    nHeadersDeclined += nNew;
+    return true;
+}
+
+// Whether AcceptBlockHeader refuses the batch at or before its first new
+// header for a reason it finds with no proof-of-work check of that header's
+// successors: a stored header marked failed, a first new header whose parent
+// is marked failed, or one that ContextualCheckBlockHeader refuses. Requires
+// cs_main.
+static bool RefusedAtFirstNewHeader(const std::vector<CBlockHeader>& headers)
+{
+    AssertLockHeld(cs_main);
+    for (const CBlockHeader& header : headers) {
+        BlockMap::const_iterator mi = mapBlockIndex.find(header.GetHash());
+        if (mi != mapBlockIndex.end()) {
+            if (mi->second->nStatus & BLOCK_FAILED_MASK)
+                return true;
+            continue;
+        }
+        BlockMap::const_iterator miPrev = mapBlockIndex.find(header.hashPrevBlock);
+        if (miPrev == mapBlockIndex.end() || (miPrev->second->nStatus & BLOCK_FAILED_MASK))
+            return true;
+        CValidationState stateContext;
+        return !ContextualCheckBlockHeader(header, stateContext, miPrev->second, GetAdjustedTime());
+    }
+    return false;
+}
+
+// Exposed wrapper for AcceptBlockHeader
+bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex, unsigned int* pnDeclined)
+{
+    if (pnDeclined)
+        *pnDeclined = 0;
     {
         LOCK(cs_main);
+        unsigned int nNew = 0;
+        if (DeclineHeadersBelowTipWork(headers, nNew)) {
+            if (pnDeclined)
+                *pnDeclined = nNew;
+            return state.DoS(0, false, 0, "headers-work-below-tip");
+        }
+        // The batch claims the tip's work in its targets. Before the first
+        // header is stored, every new header is held to the target it claims,
+        // so a last header with a low target and a hash above it stores
+        // nothing. One new header needs no pass: AcceptBlockHeader checks it
+        // before it stores it.
+        // A batch that RefusedAtFirstNewHeader names, for one of the three
+        // reasons above it, gets no pass, so a batch refused there with no
+        // score cannot be sent again and again for a proof-of-work check of
+        // every header. A parent that descends from a failed block not yet
+        // marked is refused there too, with a score of 100, after the pass. It stops after its first new header: if the
+        // clock lets that header through a moment later, no other is stored
+        // without the pass.
+        const bool fStopAtFirstNew = nNew > 1 && RefusedAtFirstNewHeader(headers);
+        if (nNew > 1 && !fStopAtFirstNew) {
+            for (const CBlockHeader& header : headers) {
+                if (mapBlockIndex.count(header.GetHash()) == 0 && !CheckBlockHeader(header, state))
+                    return error("%s: Consensus::CheckBlockHeader: %s, %s", __func__, header.GetHash().ToString(), FormatStateMessage(state));
+            }
+        }
         for (const CBlockHeader& header : headers) {
+            const bool fNew = fStopAtFirstNew && mapBlockIndex.count(header.GetHash()) == 0;
             CBlockIndex* pindex = NULL; // Use a temp pindex instead of ppindex to avoid a const_cast
             if (!AcceptBlockHeader(header, state, chainparams, &pindex)) {
                 return false;
@@ -8214,6 +8308,8 @@ bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidatio
             if (ppindex) {
                 *ppindex = pindex;
             }
+            if (fNew)
+                break;
         }
     }
     NotifyHeaderTip();

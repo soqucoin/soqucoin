@@ -43,6 +43,7 @@ Only supports JSON as output format.
 * chain : (string) current network name as defined in BIP70 (main, test, regtest)
 * blocks : (numeric) the current number of blocks processed in the server
 * headers : (numeric) the current number of headers we have validated
+* headers_declined : (numeric) the headers from peers not stored since the node started, because their chain work was below the tip's
 * bestblockhash : (string) the hash of the currently best block
 * difficulty : (numeric) the current difficulty
 * verificationprogress : (numeric) estimate of verification progress [0..1]

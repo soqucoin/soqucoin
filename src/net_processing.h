@@ -70,6 +70,8 @@ struct CNodeStateStats {
     int nSyncHeight;
     int nCommonHeight;
     std::vector<int> vHeightInFlight;
+    //! Headers of this peer that DeclineHeadersBelowTipWork declined.
+    uint64_t nHeadersDeclined;
 };
 
 /** Get statistics from node state */
@@ -82,6 +84,9 @@ bool IsUnscoredScriptRefusal(const CValidationState& state);
  *  and past MAX_UNSCORED_SCRIPT_REFUSALS pause its transactions until the tip
  *  changes. Requires cs_main. */
 void CountUnscoredScriptRefusal(CNode* pnode);
+
+/** The number of entries in the map of block sources. Requires cs_main. */
+size_t BlockSourceCountForTests();
 
 /** Process protocol messages received from a given node */
 bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& interrupt);

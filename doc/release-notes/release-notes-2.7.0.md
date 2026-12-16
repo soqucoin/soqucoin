@@ -310,6 +310,30 @@ is required, as on mainnet and stagenet.
 Witness version 11 has rules on testnet, regtest and stagenet. On mainnet it
 stays dormant. Relay there refuses its outputs and their spends.
 
+### Headers from peers
+
+A synced node now stores new headers only when they carry enough work. The
+chain work at the last header of a batch must reach the tip's. The node checks
+every header's proof of work before it stores any. A batch below the tip's
+work is declined. The node stores nothing of it. The peer gets no score. A
+declined header isn't marked invalid. The node stores it later if a batch
+brings it with enough work.
+
+The rule covers headers messages, compact blocks and blocks the node didn't
+request. It's off during initial block download. Blocks from local RPC,
+`-reindex` and `-loadblock` are exempt. So are full blocks from a whitelisted
+peer. No block's validity changes.
+
+A batch that reaches the tip's work can still stop part way. The node stores
+its headers in order and stops at a header it refuses. The headers ahead of
+that one stay stored, even below the tip's work. A header at a target the
+retarget didn't ask for scores 100. One refused for its time, chain ID or
+version scores 0. Each stored header carries real work at its own target.
+
+A branch announced up to eight headers at a time takes one more round trip.
+The node asks the peer for headers. It stores the branch once its work
+reaches the tip's.
+
 ### Block assembly
 
 A template now fills a standard lane and takes the rest at a bulk rate.
@@ -380,6 +404,9 @@ Version rolling is not supported on this chain.
   mainnet node syncs. The chain's transaction statistics are pinned at block
   92,364. A synced node reads below 0.9995 only after about three hours
   with no new block.
+- `getblockchaininfo` carries `headers_declined`. It counts the headers
+  declined since the node started. `getpeerinfo` carries the same count for
+  each peer.
 
 ### Wallet
 

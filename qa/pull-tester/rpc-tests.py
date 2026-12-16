@@ -149,6 +149,8 @@ testScripts = [
     # vv Tests less than 60s vv
     'p2p-acceptblock.py',
     'sendheaders.py',
+    'p2p-headers-work-bound.py',
+    'p2p-headers-work-bound.py --horizon',
     'zapwallettxes.py',
     'importmulti.py',
     'mempool_limit.py',

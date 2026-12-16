@@ -114,10 +114,11 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
                 peer.wait_for_verack()
         magic = self.conns[0][0].MAGIC_BYTES["regtest"]
 
-        # A block on the first block, below the tip: the nodes take its
-        # header and never its body.
-        first = node.getblockhash(1)
-        fork = create_block(int(first, 16), create_coinbase(2), node.getblock(first)["time"] + 1)
+        # A rival of the tip on its parent: the nodes take its header, which
+        # carries the tip's work, and never its body. A side header below
+        # the tip's work is not stored.
+        parent = node.getblockhash(2)
+        fork = create_block(int(parent, 16), create_coinbase(3), node.getblock(parent)["time"] + 1)
         fork.solve()
         fork_header = msg_headers()
         fork_header.headers = [CBlockHeader(fork)]
