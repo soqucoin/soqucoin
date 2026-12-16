@@ -988,8 +988,9 @@ UniValue estimatesmartfee(const JSONRPCRequest& request)
     int answerFound;
     CFeeRate feeRate = mempool.estimateSmartFee(nBlocks, &answerFound);
     const CFeeRate floorRate = FeeEstimateFloor();
-    if (floorRate > feeRate) {
-        // The floor and the lane's rate are for the next template, so they answer the target asked for.
+    if (floorRate > CFeeRate(0) && !(feeRate > floorRate)) {
+        // The floor and the lane's rate are for the next template, so they
+        // answer the target asked for, also when the estimate equals them.
         feeRate = floorRate;
         answerFound = nBlocks;
     }

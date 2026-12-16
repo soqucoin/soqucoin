@@ -1022,6 +1022,28 @@ BOOST_AUTO_TEST_CASE(an_estimate_below_the_block_floor_is_answered_with_the_floo
     BOOST_CHECK_EQUAL(RpcFeePerK(find_value(CallRpc("estimatesmartfee", 6), "feerate")), estimate.GetFeePerK());
 }
 
+// An estimate equal to the floor. A spend one step of -incrementalrelayfee
+// under the floor is evicted, which sets the mempool's reject fee to the
+// floor itself. With no history the estimator answers that fee for its
+// longest target; estimatesmartfee answers the floor for the target asked.
+BOOST_AUTO_TEST_CASE(an_estimate_at_the_block_floor_answers_for_the_target_asked)
+{
+    const CFeeRate below = Below(floorRate);
+    BOOST_REQUIRE_EQUAL(::incrementalRelayFee.GetFeePerK(), DEFAULT_INCREMENTAL_RELAY_FEE);
+    // The fee rounded up, so that the evicted rate is the step under the floor exactly.
+    const uint64_t nSize = VSize(SpendFan(0, below));
+    Send(SpendWithFee(COutPoint(fan.GetHash(), 0), FAN_VALUE, (below.GetFeePerK() * nSize + 999) / 1000));
+    mempool.TrimToSize(0);
+    BOOST_REQUIRE_EQUAL(mempool.size(), 0u);
+    int nFound = 0;
+    BOOST_REQUIRE(mempool.estimateSmartFee(6, &nFound) == floorRate);
+    BOOST_REQUIRE(nFound != 6);
+
+    const UniValue smart = CallRpc("estimatesmartfee", 6);
+    BOOST_CHECK_EQUAL(RpcFeePerK(find_value(smart, "feerate")), floorRate.GetFeePerK());
+    BOOST_CHECK_EQUAL(find_value(smart, "blocks").get_int(), 6);
+}
+
 // Small cases a wrong lane or a wrong lane's rate fails, each built so that
 // what the template must hold follows from the construction.
 BOOST_AUTO_TEST_CASE(the_lane_by_construction)
