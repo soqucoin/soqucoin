@@ -77,7 +77,7 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.num_nodes = 2
 
-    def setup_network(self):
+    def setup_network(self, split=False):
         self.nodes = start_nodes(2, self.options.tmpdir, [[], ["-debug=net"]])
         connect_nodes(self.nodes[0], 1)
         self.is_network_split = False

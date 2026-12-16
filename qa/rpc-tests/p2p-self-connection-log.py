@@ -35,7 +35,7 @@ class SelfConnectionLogTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.num_nodes = 1
 
-    def setup_network(self):
+    def setup_network(self, split=False):
         self.nodes = [start_node(0, self.options.tmpdir)]
         self.is_network_split = False
 
