@@ -15,7 +15,8 @@
 #                 sequence of 1, which is not final.
 #
 # The claim branch takes a 32-byte secret whose SHA-256 the script holds. The
-# claim sets no lock time and has a sequence of 0. The contract needs no
+# claim sets no lock time and has a sequence of 0, except the claim of the
+# replacement case that does not signal, which has 0xfffffffe. The contract needs no
 # signature: the branches and the lock times are what is tested. Each witness
 # ends with the standard trailer, 0x00 and 1,312 bytes.
 #
@@ -33,8 +34,10 @@
 #      CheckFinalTx, BIP113): the refund is final once the tip's MTP is above
 #      the lock time. One second before, the mempool and a block refuse it;
 #      at the boundary the mempool takes it and the next block holds it.
-#   3. A refund whose own lock is one unit or one second short of the
-#      script's, or of the other type, is refused by the script at any time.
+#   3. Once the script's lock has passed, a refund whose own lock is one unit
+#      or one second short of the script's, of the other type, or (CSV) carries
+#      the disable flag is refused by the script. Before that the mempool and a
+#      block refuse it as not final, and the script does not run.
 #   4. The claim-versus-refund replacement of qa/rpc-tests/v6-replacement.py
 #      sections 1 to 4 and 16, for the time form. The rules there read the
 #      transaction's lock time: a refund by CLTV sets one and a refund by CSV
