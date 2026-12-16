@@ -784,6 +784,72 @@ BOOST_AUTO_TEST_CASE(a_peer_past_the_budget_is_paused_until_the_tip_changes)
     GetNodeSignals().FinalizeNode(relayer.GetId(), fUpdateConnectionTime);
 }
 
+// The pause takes a peer out as a disconnect does: it leaves every orphan's
+// announcers and its txids to ask again are dropped. While paused, its
+// transaction inv of a txid an orphan holds is not recorded.
+BOOST_AUTO_TEST_CASE(a_paused_peer_is_no_orphans_announcer)
+{
+    PeerLogicValidation peerLogic(connman); // makes recentRejects, which the tx handler reads
+    std::atomic<bool> interruptDummy(false);
+    CNode sender(id++, NODE_NETWORK, 0, INVALID_SOCKET, CAddress(ip(0xa0b0c030), NODE_NONE), 30, 30, "", true);
+    ConnectDummy(*connman, sender);
+    CNode leaver(id++, NODE_NETWORK, 0, INVALID_SOCKET, CAddress(ip(0xa0b0c031), NODE_NONE), 31, 31, "", true);
+    ConnectDummy(*connman, leaver);
+    CNode relayer(id++, NODE_NETWORK, 0, INVALID_SOCKET, CAddress(ip(0xa0b0c032), NODE_NONE), 32, 32, "", true);
+    ConnectDummy(*connman, relayer);
+    const int64_t now = GetTime();
+    SetMockTime(now);
+    // A block of this time ends initial block download, which takes no inv.
+    MineEmptyBlock();
+    BOOST_REQUIRE(!IsInitialBlockDownload());
+
+    uint256 missing;
+    missing.begin()[0] = 0xe7;
+    const CTransactionRef held = MinimalIfSpend(COutPoint(missing, 0), 0x01, 0x11);
+    const CTransactionRef later = MinimalIfSpend(COutPoint(missing, 1), 0x01, 0x11);
+    const CTransactionRef queued = MinimalIfSpend(COutPoint(missing, 2), 0x01, 0x11);
+    const CTransactionRef queuedAgain = MinimalIfSpend(COutPoint(missing, 2), 0x02, 0x11);
+    BOOST_REQUIRE(queued->GetHash() == queuedAgain->GetHash());
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(AddOrphanTx(held, sender.GetId()));
+        BOOST_REQUIRE(AddOrphanTx(queued, leaver.GetId()));
+        mapOrphanTransactions.at(held->GetHash()).announcers.insert(relayer.GetId());
+        mapOrphanTransactions.at(queued->GetHash()).announcers.insert(relayer.GetId());
+    }
+    // The leaver's orphan goes with it: its txid waits for the relayer's next
+    // SendMessages.
+    bool fUpdateConnectionTime = false;
+    GetNodeSignals().FinalizeNode(leaver.GetId(), fUpdateConnectionTime);
+
+    // BUDGET copies with new witnesses are counted; the next one trips the pause.
+    const COutPoint coin(SeedMinimalIfCoin(0xe8), 0);
+    for (int i = 0; i <= MAX_UNSCORED_SCRIPT_REFUSALS; i++)
+        DeliverTx(*connman, relayer, MinimalIfSpend(coin, 0x02, 0x50 + i));
+    BOOST_REQUIRE(!relayer.fDisconnect);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapOrphanTransactions.at(held->GetHash()).announcers.count(relayer.GetId()), (size_t)0);
+        BOOST_REQUIRE(AddOrphanTx(later, sender.GetId()));
+        BOOST_REQUIRE(AddOrphanTx(queuedAgain, sender.GetId()));
+    }
+
+    // Paused: its inv of a held txid is not recorded, and its dropped txid is
+    // not recorded on the copy that holds it again.
+    DeliverMessage(*connman, relayer,
+        CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::INV, std::vector<CInv>{CInv(MSG_TX, later->GetHash())}));
+    SendMessages(&relayer, *connman, interruptDummy);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapOrphanTransactions.at(later->GetHash()).announcers.count(relayer.GetId()), (size_t)0);
+        BOOST_CHECK_EQUAL(mapOrphanTransactions.at(queued->GetHash()).announcers.count(relayer.GetId()), (size_t)0);
+    }
+    SetMockTime(0);
+
+    GetNodeSignals().FinalizeNode(relayer.GetId(), fUpdateConnectionTime);
+    GetNodeSignals().FinalizeNode(sender.GetId(), fUpdateConnectionTime);
+}
+
 // A peer added with -addnode and a whitelisted peer are never paused. Past the
 // budget each one's transactions still run their scripts and get a reject, its
 // orphan is kept, and its announcement is requested.
