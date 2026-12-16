@@ -334,6 +334,30 @@ A branch announced up to eight headers at a time takes one more round trip.
 The node asks the peer for headers. It stores the branch once its work
 reaches the tip's.
 
+### Block download
+
+A block's hash covers its header alone. A copy of a block can keep the header
+and change the transactions or the witnesses under it. The node now tells
+such a copy apart before it changes any download.
+
+- The node checks a `block` message against its header first. The
+  transactions must match the merkle root. The witnesses must match the
+  commitment in the coinbase. A copy that fails is dropped at that point. Its
+  sender scores 100. The reject message carries the reason block validation
+  gave before. The header isn't marked invalid.
+- A `block` message now clears its sender's request alone. Before, it cleared
+  the request whichever peer held it. Now a request stays with the peer the
+  node asked. Once a block is stored, the node clears every request for it.
+- A compact block is complete once its transactions match the witness
+  commitment too. Before, the node checked a `blocktxn` reply against the
+  merkle root alone. Now a reply with a changed witness counts as a failed
+  read. The node asks the same peer for the full block. The request keeps its
+  first timer. A peer that doesn't deliver is disconnected when the timer
+  ends. The node then asks another peer.
+- The check runs when the node has the header of the previous block. Block
+  validation refuses the same copies for the same reasons. No block's validity
+  changes.
+
 ### Block assembly
 
 A template now fills a standard lane and takes the rest at a bulk rate.
