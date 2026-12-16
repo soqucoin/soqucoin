@@ -387,12 +387,15 @@ Version rolling is not supported on this chain.
 - The node writes a log line for some messages it refuses and does not
   score. These lines are now in the `net` log category. They cover a message
   header with errors and a wrong checksum. They cover a message that does not
-  parse and the line `FAILED peer=` after it. They cover a `getblocktxn` or
-  `getdata` request for a block the node does not serve. They cover an invalid
-  header in a `headers` message or a compact block. The text of each line is
-  unchanged. `-debug=net` and `-debug=1` write them. Before, each such message
-  added its line to `debug.log`. An operator who reads these lines sets
-  `-debug=net`.
+  parse. They cover a `getblocktxn` or `getdata` request for a block the node
+  does not serve. They cover an invalid header in a `headers` message or a
+  compact block when the refusal adds no score. A refusal that adds a score
+  keeps its line in `debug.log`. The text of each line is unchanged.
+  `-debug=net` and `-debug=1` write them. Before, each such message added its
+  line to `debug.log`. An operator who reads these lines sets `-debug=net`.
+- The line `FAILED peer=` follows every message the node fails to process. It
+  is now in the `net` category for all of them, a message that adds a score
+  included. The line that states the score stays in `debug.log`.
 - A message that fails to parse for any other reason now writes one line in
   the `net` category. Before, it wrote a block of seven lines to `debug.log`.
   It wrote the same block to standard error.

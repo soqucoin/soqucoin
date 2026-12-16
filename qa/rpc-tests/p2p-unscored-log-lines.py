@@ -6,9 +6,9 @@
 
 Two nodes share a chain. Node 0 runs with default logging and node 1 with
 -debug=net. One peer on each sends the same messages, one at a time. The node
-refuses or ignores each of them and keeps the peer connected. The line it
-writes for the message must be absent from node 0's debug.log and present
-once in node 1's.
+refuses or ignores each of them, adds no score and keeps the peer connected.
+The line it writes for the message must be absent from node 0's debug.log and
+present once in node 1's.
 
 The messages:
   - a header whose command field is invalid;
@@ -25,6 +25,11 @@ The messages:
   - a headers message with a header timed at the median of its parent, which
     is refused with a score of 0;
   - a compact block with the same header.
+
+Two of these lines are also written for a refusal that scores. A header whose
+proof of work fails is refused with a score of 50, in a headers message and
+in a compact block, each from a peer of its own. Its line must be present
+once in both logs.
 
 Every check runs before the test fails, so one run names each line that is in
 the wrong place.
@@ -46,6 +51,7 @@ from test_framework.mininode import (
     msg_headers,
     ser_uint256,
     sha256,
+    uint256_from_compact,
 )
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -80,12 +86,12 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
         with open(log_filename(self.options.tmpdir, i, "debug.log"), encoding="utf-8") as f:
             return f.read()
 
-    def send_raw(self, i, raw):
-        """Sends the bytes to node i and returns what its log gained."""
+    def send_raw(self, i, raw, k=0):
+        """Sends the bytes to node i from its peer k and returns what its log gained."""
         before = len(self.log_text(i))
         with mininode_lock:
-            self.conns[i].sendbuf += raw
-        assert self.peers[i].sync_with_ping()
+            self.conns[k][i].sendbuf += raw
+        assert self.peers[k][i].sync_with_ping()
         return self.log_text(i)[before:]
 
     def run_test(self):
@@ -93,14 +99,20 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
         node.generate(3)
         sync_blocks(self.nodes)
 
-        self.peers = [SingleNodeConnCB(), SingleNodeConnCB()]
-        self.conns = [NodeConn('127.0.0.1', p2p_port(i), self.nodes[i], self.peers[i]) for i in range(2)]
-        for i in range(2):
-            self.peers[i].add_connection(self.conns[i])
+        # Three peers on each node. Peer 0 sends the messages with no score.
+        # Peers 1 and 2 send one scored message each: two scores of 50 would
+        # drop a peer.
+        self.peers = [[SingleNodeConnCB() for i in range(2)] for k in range(3)]
+        self.conns = [[NodeConn('127.0.0.1', p2p_port(i), self.nodes[i], self.peers[k][i]) for i in range(2)]
+                      for k in range(3)]
+        for k in range(3):
+            for i in range(2):
+                self.peers[k][i].add_connection(self.conns[k][i])
         NetworkThread().start()
-        for peer in self.peers:
-            peer.wait_for_verack()
-        magic = self.conns[0].MAGIC_BYTES["regtest"]
+        for pair in self.peers:
+            for peer in pair:
+                peer.wait_for_verack()
+        magic = self.conns[0][0].MAGIC_BYTES["regtest"]
 
         # A block on the first block, below the tip: the nodes take its
         # header and never its body.
@@ -109,7 +121,7 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
         fork.solve()
         fork_header = msg_headers()
         fork_header.headers = [CBlockHeader(fork)]
-        for peer in self.peers:
+        for peer in self.peers[0]:
             peer.send_message(fork_header)
             assert peer.sync_with_ping()
         getdata = msg_getdata()
@@ -123,6 +135,17 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
         early_header.headers = [CBlockHeader(early)]
         compact = P2PHeaderAndShortIDs()
         compact.header = CBlockHeader(early)
+
+        # A block on the tip whose proof of work fails.
+        unsolved = create_block(int(tip["hash"], 16), create_coinbase(4), tip["time"] + 1)
+        unsolved.rehash()
+        while unsolved.scrypt256 <= uint256_from_compact(unsolved.nBits):
+            unsolved.nNonce += 1
+            unsolved.rehash()
+        unsolved_header = msg_headers()
+        unsolved_header.headers = [CBlockHeader(unsolved)]
+        unsolved_compact = P2PHeaderAndShortIDs()
+        unsolved_compact.header = CBlockHeader(unsolved)
 
         # (the message, the lines the node writes for it)
         cases = [
@@ -160,13 +183,32 @@ class UnscoredLogLinesTest(BitcoinTestFramework):
                 if net_log.count(line) != 1:
                     missing_with_net.append(line)
 
+        # None of these messages added a score.
+        unscored = [[peer["banscore"] for peer in self.nodes[i].getpeerinfo()] for i in range(2)]
+
+        # (the peer, the message, the line the node writes for its scored refusal)
+        scored_cases = [
+            (1, framed(magic, b"headers", unsolved_header.serialize()),
+             "ERROR: invalid header received"),
+            (2, framed(magic, b"cmpctblock", msg_cmpctblock(unsolved_compact).serialize()),
+             "sent us invalid header via cmpctblock"),
+        ]
+        scored_line_counts = []
+        for k, raw, line in scored_cases:
+            scored_line_counts.append([self.send_raw(i, raw, k).count(line) for i in range(2)])
+        scored = [sorted(peer["banscore"] for peer in self.nodes[i].getpeerinfo()) for i in range(2)]
+
         # The printer for unexpected exceptions wrote to neither log.
         assert_equal([self.log_text(i).count("EXCEPTION:") for i in range(2)], [0, 0])
         assert_equal(written_by_default, [])
         assert_equal(missing_with_net, [])
+        assert_equal(unscored, [[0, 0, 0, 0], [0, 0, 0, 0]])
+        assert_equal(scored, [[0, 0, 50, 50], [0, 0, 50, 50]])
+        assert_equal(scored_line_counts, [[1, 1], [1, 1]])
 
-        for conn in self.conns:
-            conn.disconnect_node()
+        for pair in self.conns:
+            for conn in pair:
+                conn.disconnect_node()
 
 
 if __name__ == '__main__':

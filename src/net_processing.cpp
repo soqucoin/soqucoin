@@ -2448,11 +2448,15 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         if (!ProcessNewBlockHeaders({cmpctblock.header}, state, chainparams, &pindex)) {
             int nDoS;
             if (state.IsInvalid(nDoS)) {
+                // A refusal that scores keeps its line in the default log;
+                // one with no score writes it under net.
                 if (nDoS > 0) {
                     LOCK(cs_main);
                     Misbehaving(pfrom->GetId(), nDoS);
+                    LogPrintf("Peer %d sent us invalid header via cmpctblock\n", pfrom->id);
+                } else {
+                    LogPrint("net", "Peer %d sent us invalid header via cmpctblock\n", pfrom->id);
                 }
-                LogPrint("net", "Peer %d sent us invalid header via cmpctblock\n", pfrom->id);
                 return true;
             }
         }
@@ -2763,9 +2767,12 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         if (!ProcessNewBlockHeaders(headers, state, chainparams, &pindexLast)) {
             int nDoS;
             if (state.IsInvalid(nDoS)) {
+                // As for a compact block: the line is in the default log
+                // only for a refusal that scores.
                 if (nDoS > 0) {
                     LOCK(cs_main);
                     Misbehaving(pfrom->GetId(), nDoS);
+                    return error("invalid header received");
                 }
                 LogPrint("net", "ERROR: invalid header received\n");
                 return false;
