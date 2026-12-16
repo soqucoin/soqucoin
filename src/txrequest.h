@@ -136,6 +136,9 @@ public:
      */
     void ForgetTxHash(const uint256& txhash);
 
+    /** The peers with a CANDIDATE announcement for txhash: announced and not yet requested. */
+    std::vector<NodeId> GetCandidatePeers(const uint256& txhash) const;
+
     /** Find the txids to request now from peer.
      *
      * It does the following:

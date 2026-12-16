@@ -882,4 +882,27 @@ BOOST_AUTO_TEST_CASE(an_item_over_each_figure_is_refused_and_a_hooked_script_is_
     }
 }
 
+// The relay rule for a lock time that no script checked reads a witness v6
+// output alone. A spend of an output of this version that sets a lock time,
+// by a script that checks none, is taken while the v6 rules are active too,
+// with its sequence final and not.
+BOOST_AUTO_TEST_CASE(a_spend_that_sets_a_lock_time_its_script_does_not_check_is_taken)
+{
+    ScopedV11Deployments deployments(ALL_THREE);
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE_MESSAGE(NextBlockWitnessVersionMask(chainActive.Tip()) & WitnessVersionBit(6),
+            "the v6 rules must be active for the next block");
+    }
+    const valtype committed = CommittedItem(CScript() << OP_1);
+    const std::vector<Coin> coins = Fund(std::vector<CScript>(1, OutputFor(committed)));
+    for (const uint32_t sequence : {CTxIn::SEQUENCE_FINAL - 1, CTxIn::SEQUENCE_FINAL}) {
+        CMutableTransaction S = Spend(coins[0], {}, committed);
+        S.nLockTime = 1;
+        S.vin[0].nSequence = sequence;
+        const RelayResult r = Relay(S);
+        BOOST_CHECK_MESSAGE(r.accepted, "a spend of a version 11 output that sets a lock time must be taken; refused with '" << r.reason << "'");
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

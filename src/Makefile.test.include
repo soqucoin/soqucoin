@@ -98,12 +98,14 @@ BITCOIN_TESTS =\
   test/addrman_tests.cpp \
   test/amount_tests.cpp \
   test/allocator_tests.cpp \
+  test/asset_sum_overflow_tests.cpp \
   test/auxcache_tests.cpp \
   test/auxpow_tests.cpp \
   test/base32_tests.cpp \
   test/base58_tests.cpp \
   test/base64_tests.cpp \
   test/bip32_tests.cpp \
+  test/block_fee_sum_tests.cpp \
   test/block_version_mark_tests.cpp \
   test/blockencodings_tests.cpp \
   test/bloom_tests.cpp \
@@ -139,6 +141,7 @@ BITCOIN_TESTS =\
   test/pat_commitment_rule_tests.cpp \
   test/pat_v2_unfundable_tests.cpp \
   test/pmt_tests.cpp \
+  test/policy_fee_sum_tests.cpp \
   test/policyestimator_tests.cpp \
   test/pow_tests.cpp \
   test/prevector_tests.cpp \

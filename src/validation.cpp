@@ -922,6 +922,30 @@ static bool CoinsViewIsAtTip()
     return pcoinsTip->GetBestBlock() == (pindexTip ? pindexTip->GetBlockHash() : uint256());
 }
 
+/** True when the script is a witness v6 program of 32 bytes. */
+static bool IsWitnessV6Program(const CScript& scriptPubKey)
+{
+    int witnessVersion = 0;
+    std::vector<unsigned char> witnessProgram;
+    return scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 6 && witnessProgram.size() == 32;
+}
+
+/**
+ * The outputs a transaction spends that are witness v6 programs of 32 bytes,
+ * in the order of its inputs. `mapInputs` holds every input of the
+ * transaction, so nothing is read from the chain state here.
+ */
+static std::vector<COutPoint> WitnessV6Prevouts(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+{
+    std::vector<COutPoint> vPrevouts;
+    BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+        if (IsWitnessV6Program(mapInputs.GetOutputFor(txin).scriptPubKey))
+            vPrevouts.push_back(txin.prevout);
+    }
+    return vPrevouts;
+}
+
 /**
  * True when the output `prevout` names is a witness v6 program of 32 bytes.
  * The output is read where AcceptToMemoryPoolWorker reads the inputs of a
@@ -948,12 +972,29 @@ static bool IsWitnessV6Output(const COutPoint& prevout, const CTxMemPool& pool, 
         if (coins && coins->IsAvailable(prevout.n))
             scriptPubKey = &coins->vout[prevout.n].scriptPubKey;
     }
-    if (!scriptPubKey)
-        return false;
-    int witnessVersion = 0;
-    std::vector<unsigned char> witnessProgram;
-    return scriptPubKey->IsWitnessProgram(witnessVersion, witnessProgram) &&
-           witnessVersion == 6 && witnessProgram.size() == 32;
+    return scriptPubKey != nullptr && IsWitnessV6Program(*scriptPubKey);
+}
+
+/**
+ * True when a block at nHeight is refused for an output of this transaction
+ * under the creation rule of witness version 2: the 34-byte form OP_2 <32> at
+ * every height, and from the height of the witness version 6 deployments
+ * every encoding (CScript::IsWitnessV2OutputOfAnyEncoding). One function for
+ * both readers: ConnectBlock, with the height of the block it connects, and
+ * AcceptToMemoryPoolWorker, with the height of the next block. The reasons
+ * for the rule are at ConnectBlock's call.
+ */
+static bool CreatesWitnessV2Output(const CTransaction& tx, int nHeight, const Consensus::Params& consensusParams)
+{
+    const bool fAnyV2Encoding = Consensus::DeploymentActiveAtHeight(nHeight, consensusParams, WITNESS_V6_DEPLOYMENTS[0]);
+    for (const CTxOut& txout : tx.vout) {
+        const CScript& spk = txout.scriptPubKey;
+        // The one shape every Soqucoin witness version uses: OP_N <32>.
+        if ((spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) ||
+            (fAnyV2Encoding && spk.IsWitnessV2OutputOfAnyEncoding()))
+            return true;
+    }
+    return false;
 }
 
 bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx, bool fLimitFree, bool* pfMissingInputs, int64_t nAcceptTime, std::list<CTransactionRef>* plTxnReplaced, bool fOverrideMempoolLimit, const CAmount& nAbsurdFee, std::vector<uint256>& vHashTxnToUncache)
@@ -985,6 +1026,21 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
     std::string reason;
     if (fRequireStandard && !IsStandardTx(tx, reason, activeWitnessVersions))
         return state.DoS(0, false, REJECT_NONSTANDARD, reason);
+
+    // An output the next block would refuse under the creation rule of
+    // witness version 2 (ConnectBlock). Where standardness is required the
+    // check above has refused every such output, with its own reason, and
+    // this line changes no verdict. Where it is not (testnet, regtest) this
+    // is the refusal: without it the transaction entered the mempool, the
+    // node put it in its own template, and CreateNewBlock failed the validity
+    // check of that template for as long as the transaction stayed. No score:
+    // where standardness is not required a node of an earlier release takes
+    // such a transaction and relays it. Bead 36326.
+    {
+        const int nNextHeight = chainActive.Height() + 1;
+        if (CreatesWitnessV2Output(tx, nNextHeight, Params().GetConsensus(nNextHeight)))
+            return state.DoS(0, false, REJECT_INVALID, "bad-txns-witness-version-not-active");
+    }
 
     // Only accept nLockTime-using transactions that can be mined in the next
     // block; we don't want our mempool filled up with transactions that can't
@@ -1044,10 +1100,11 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     // no lock time keeps the opt-out.
                     //
                     // The output read is the one contested: the conflicting
-                    // transaction's other inputs do not enter the verdict.
+                    // transaction's other inputs do not enter this verdict.
                     // Each contested output of a conflict is read, so the
                     // verdict is the same in any order of this transaction's
-                    // inputs. The fee rules below apply as to any replacement.
+                    // inputs. The rule after this loop and the fee rules
+                    // below apply as to any replacement.
                     if (fReplacementOptOut) {
                         if (!fEnableReplacement || ptxConflicting->nLockTime == 0 ||
                             !(activeWitnessVersions & WitnessVersionBit(6)))
@@ -1065,6 +1122,49 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         BOOST_FOREACH (const uint256& hashOptedOut, setOptedOut) {
             if (!setConflicts.count(hashOptedOut))
                 return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+        }
+
+        // A transaction that takes the place of a waiting spend of a witness
+        // v6 output spends that output too, while the v6 rules are active for
+        // the next block. Every conflict above is read, whichever rule made
+        // it replaceable, its own signal or its lock time, and every v6
+        // output it spends, so a conflict reached through an input of another
+        // kind is refused and the waiting spend keeps its place. After a
+        // replacement a spend of the v6 output still waits.
+        //
+        // The v6 outputs a waiting transaction spends were recorded on its
+        // mempool entry when it was accepted, so nothing is read from the
+        // chain state here, and the verdict is the same in any order of this
+        // transaction's inputs. No script has run, the sender is not scored,
+        // and the code is the internal one of txn-mempool-conflict, so no
+        // reject message is sent.
+        //
+        // A waiting spend of a v6 output with a lock time of zero is replaced
+        // by no transaction that sets a lock time. A spend with a lock time
+        // of zero takes the place of one that sets a lock time whatever
+        // either pays (see the fee rules below), and with this refusal the
+        // two do not take each other's place in turn at no cost. The same
+        // record is read, and the refusal is that of any conflict.
+        if (activeWitnessVersions & WitnessVersionBit(6)) {
+            std::set<COutPoint> setSpent;
+            BOOST_FOREACH (const uint256& hashConflicting, setConflicts) {
+                const CTxMemPool::txiter itConflicting = pool.mapTx.find(hashConflicting);
+                if (itConflicting == pool.mapTx.end())
+                    continue;
+                const std::vector<COutPoint>& vKept = itConflicting->GetWitnessV6Prevouts();
+                if (vKept.empty())
+                    continue;
+                if (setSpent.empty()) {
+                    BOOST_FOREACH (const CTxIn& txin, tx.vin)
+                        setSpent.insert(txin.prevout);
+                }
+                BOOST_FOREACH (const COutPoint& kept, vKept) {
+                    if (!setSpent.count(kept))
+                        return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict-v6-spend-kept");
+                }
+                if (tx.nLockTime != 0 && itConflicting->GetTx().nLockTime == 0)
+                    return state.Invalid(false, REJECT_CONFLICT, "txn-mempool-conflict");
+            }
         }
     }
 
@@ -1104,6 +1204,21 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             if (!view.HaveInputs(tx))
                 return state.Invalid(false, REJECT_DUPLICATE, "bad-txns-inputs-spent");
 
+            // The sums of input values below are made before CheckInputs
+            // range-checks them, and MAX_MONEY is not a cap on the supply, so
+            // five inputs can sum past the range of CAmount. Refuse here what
+            // Consensus::CheckTxInputs refuses, with its reason and its score.
+            // Every later sum is over a subset of these values.
+            {
+                CAmount nInputValues = 0;
+                BOOST_FOREACH (const CTxIn& txin, tx.vin) {
+                    const CAmount nValue = view.GetOutputFor(txin).nValue;
+                    if (!MoneyRange(nValue) || !MoneyRange(nInputValues + nValue))
+                        return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputvalues-outofrange");
+                    nInputValues += nValue;
+                }
+            }
+
             // Bring the best block into scope
             view.GetBestBlock();
 
@@ -1132,6 +1247,47 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         // release relays such a spend.
         if (fRequireStandard && SpendsDormantWitnessProgram(tx, view, activeWitnessVersions))
             return state.DoS(0, false, REJECT_NONSTANDARD, "dormant-witness-version");
+
+        // The witness v6 outputs this transaction spends, kept on its mempool
+        // entry for the conflict rule above, the two rules after it here and
+        // the rule after the script checks.
+        const std::vector<COutPoint> vWitnessV6Prevouts = WitnessV6Prevouts(tx, view);
+
+        // A transaction that spends a witness v6 output has that one input,
+        // while the v6 rules are active for the next block. Its only conflict
+        // in the mempool is then another spend of that output. The one
+        // waiting transaction it can stand below is the one that made the
+        // output it spends, and when that one is replaced the output leaves
+        // with it. A disconnected block changes neither. A spend of two
+        // contract outputs goes as one transaction for each, and a spend
+        // pays its fee from the output it spends. The rule is the mempool's
+        // alone and applies at every network setting, as the conflict rules
+        // do: a block may hold another form, and a transaction of that form
+        // does not return to the mempool when its block is disconnected. No
+        // script has run and the sender is not scored.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty() && tx.vin.size() != 1)
+            return state.DoS(0, false, REJECT_NONSTANDARD, "v6-multi-input", false,
+                strprintf("%u inputs, %u of them witness v6 outputs", (unsigned int)tx.vin.size(), (unsigned int)vWitnessV6Prevouts.size()));
+
+        // No transaction is taken that spends an output of a waiting spend
+        // of a witness v6 output that sets a lock time, while the v6 rules
+        // are active for the next block. The fees of what waits below such a
+        // spend would count against a second spend that sets a lock time
+        // (the fee rules below), so nothing waits below it, and the second
+        // spend takes its place when it pays more than that one transaction.
+        // The output is spent once a block holds the transaction that made
+        // it. A spend with a lock time of zero may have transactions below
+        // it. The record on the waiting entry is read, and nothing from the
+        // chain state. No script has run and the sender is not scored.
+        if (activeWitnessVersions & WitnessVersionBit(6)) {
+            LOCK(pool.cs);
+            for (unsigned int i = 0; i < tx.vin.size(); i++) {
+                const CTxMemPool::txiter itParent = pool.mapTx.find(tx.vin[i].prevout.hash);
+                if (itParent != pool.mapTx.end() && itParent->GetTx().nLockTime != 0 && !itParent->GetWitnessV6Prevouts().empty())
+                    return state.DoS(0, false, REJECT_NONSTANDARD, "v6-locktime-parent", false,
+                        strprintf("input %u spends an output of a waiting spend of a witness v6 output that sets a lock time", i));
+            }
+        }
 
         // A scriptSig on an input that spends a witness program. No signature
         // of such a spend covers the scriptSig and the transaction id does,
@@ -1672,7 +1828,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
         }
 
         CTxMemPoolEntry entry(ptx, nFees, nAcceptTime, dPriority, chainActive.Height(),
-            inChainInputValue, fSpendsCoinbase, nSigOpsCost, lp);
+            inChainInputValue, fSpendsCoinbase, nSigOpsCost, lp, vWitnessV6Prevouts);
         unsigned int nSize = entry.GetTxSize();
 
         // Check that the transaction doesn't have an excessive number of
@@ -1778,6 +1934,9 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             std::set<uint256> setConflictsParents;
             const int maxDescendantsToVisit = 100;
             CTxMemPool::setEntries setIterConflicting;
+            // Set where this transaction takes a waiting spend's place
+            // without the fee comparisons (see below).
+            bool fTakesLockTimePlace = false;
             BOOST_FOREACH (const uint256& hashConflicting, setConflicts) {
                 CTxMemPool::txiter mi = pool.mapTx.find(hashConflicting);
                 if (mi == pool.mapTx.end())
@@ -1802,8 +1961,23 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                 // ignored when deciding whether or not to replace, we do
                 // require the replacement to pay more overall fees too,
                 // mitigating most cases.
+                //
+                // A spend of a witness v6 output with a lock time of zero
+                // takes the place of a waiting spend of that output that
+                // sets a lock time whatever either pays, while the v6 rules
+                // are active for the next block. The branch of a contract
+                // that needs no lock time is the one that reveals what the
+                // other party reads, so a node that holds the other branch's
+                // spend takes this one and sends it on, and its peers are
+                // sent it too. The transaction has one input (above), so the
+                // waiting spend is its only conflict. The relay floor, the
+                // mempool's minimum fee, the scripts and the limits on what
+                // a replacement removes are asked as of any transaction.
                 CFeeRate oldFeeRate(mi->GetModifiedFee(), mi->GetTxSize());
-                if (newFeeRate <= oldFeeRate) {
+                if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty() &&
+                    tx.nLockTime == 0 && mi->GetTx().nLockTime != 0) {
+                    fTakesLockTimePlace = true;
+                } else if (newFeeRate <= oldFeeRate) {
                     return state.DoS(0, false,
                         REJECT_INSUFFICIENTFEE, "insufficient fee", false,
                         strprintf("rejecting replacement %s; new feerate %s <= old feerate %s",
@@ -1828,7 +2002,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                     pool.CalculateDescendants(it, allConflicting);
                 }
                 BOOST_FOREACH (CTxMemPool::txiter it, allConflicting) {
-                    nConflictingFees += it->GetModifiedFee();
+                    nConflictingFees = AmountSumSaturated(nConflictingFees, it->GetModifiedFee());
                     nConflictingSize += it->GetTxSize();
                 }
             } else {
@@ -1860,7 +2034,7 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
             // The replacement must pay greater fees than the transactions it
             // replaces - if we did the bandwidth used by those conflicting
             // transactions would not be paid for.
-            if (nModifiedFees < nConflictingFees) {
+            if (!fTakesLockTimePlace && nModifiedFees < nConflictingFees) {
                 return state.DoS(0, false,
                     REJECT_INSUFFICIENTFEE, "insufficient fee", false,
                     strprintf("rejecting replacement %s, less fees than conflicting txs; %s < %s",
@@ -1869,8 +2043,8 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
 
             // Finally in addition to paying more fees than the conflicts the
             // new transaction must pay for its own bandwidth.
-            CAmount nDeltaFees = nModifiedFees - nConflictingFees;
-            if (nDeltaFees < ::incrementalRelayFee.GetFee(nSize)) {
+            CAmount nDeltaFees = AmountSumSaturated(nModifiedFees, -nConflictingFees);
+            if (!fTakesLockTimePlace && nDeltaFees < ::incrementalRelayFee.GetFee(nSize)) {
                 return state.DoS(0, false,
                     REJECT_INSUFFICIENTFEE, "insufficient fee", false,
                     strprintf("rejecting replacement %s, not enough additional fees to relay; %s < %s",
@@ -1976,12 +2150,46 @@ bool AcceptToMemoryPoolWorker(CTxMemPool& pool, CValidationState& state, const C
                 __func__, hash.ToString(), FormatStateMessage(state));
         }
 
+        // A spend of a witness v6 output that sets a lock time is taken only
+        // where its script checked a lock time above zero, while the v6
+        // rules are active for the next block. The rules above read the lock
+        // time of a waiting spend as the mark of a time-locked branch: such
+        // a spend has no opt-out, a spend with a lock time of zero takes its
+        // place whatever either pays, and nothing waits below it. A spend by
+        // a branch with no time lock could set a lock time all the same,
+        // wait as a time-locked one does, and keep the spend of the
+        // time-locked branch out by the fee rules. With this rule the lock
+        // time of a waiting spend says what those rules take it to say.
+        //
+        // The scripts have passed. The script of the one input (above) runs
+        // once more, with the flags and the coin of that check, through a
+        // checker that records a lock-time check that passed. The signatures
+        // were stored by the first run and are not verified again. The run
+        // can only refuse: nothing has been removed or added yet. The
+        // refusal comes after a script ran and carries no score, so it
+        // counts toward the sender's budget of such refusals
+        // (IsUnscoredScriptRefusal in net_processing.cpp). The rule is the
+        // mempool's alone and applies at every network setting: a block may
+        // hold such a spend, and it does not return when that block is
+        // disconnected.
+        if ((activeWitnessVersions & WitnessVersionBit(6)) && !vWitnessV6Prevouts.empty() && tx.nLockTime != 0) {
+            const CCoins* coins = view.AccessCoins(tx.vin[0].prevout.hash);
+            assert(coins);
+            const CTxOut& spent = coins->vout[tx.vin[0].prevout.n];
+            LockTimeRecordingSignatureChecker checker(&tx, 0, spent.nValue, txdata);
+            ScriptError serror = SCRIPT_ERR_UNKNOWN_ERROR;
+            const bool fRan = VerifyScript(tx.vin[0].scriptSig, spent.scriptPubKey, &tx.vin[0].scriptWitness, scriptVerifyFlags, checker, &serror);
+            if (!fRan || !checker.LockTimeChecked())
+                return state.DoS(0, false, REJECT_NONSTANDARD, "v6-locktime-unchecked", false,
+                    fRan ? "the script checked no lock time above zero" : strprintf("the script failed (%s)", ScriptErrorString(serror)));
+        }
+
         // Remove conflicting transactions from the mempool
         BOOST_FOREACH (const CTxMemPool::txiter it, allConflicting) {
             LogPrint("mempool", "replacing tx %s with %s for %s BTC additional fees, %d delta bytes\n",
                 it->GetTx().GetHash().ToString(),
                 hash.ToString(),
-                FormatMoney(nModifiedFees - nConflictingFees),
+                FormatMoney(AmountSumSaturated(nModifiedFees, -nConflictingFees)),
                 (int)nSize - (int)nConflictingSize);
             if (plTxnReplaced)
                 plTxnReplaced->push_back(it->GetSharedTx());
@@ -3120,6 +3328,14 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
             // Count USDSOQ outputs being removed (reverses mints)
             for (const auto& txout : tx.vout) {
                 if (txout.IsUSDSOQ()) {
+                    // These are the terms ConnectBlock summed, so a block it
+                    // connected under its own check of the sum fits here too.
+                    // A sum that does not fit has no amount to take back: the
+                    // disconnect fails before the counter is touched.
+                    if (AmountSumOverflows(nUSDSOQReversedMint, txout.nValue)) {
+                        error("DisconnectBlock(): the USDSOQ minted in block %d does not fit a CAmount", pindex->nHeight);
+                        return state.Error("disconnect-usdsoq-mint-sum-overflow");
+                    }
                     nUSDSOQReversedMint += txout.nValue;
                 }
             }
@@ -3142,6 +3358,10 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
                         // TOGETHER, or a v10 burn would inflate total_burned
                         // permanently on reorg.
                         if (restoredOut.IsAnyUSDSOQ()) {
+                            if (AmountSumOverflows(nUSDSOQReversedBurn, restoredOut.nValue)) {
+                                error("DisconnectBlock(): the USDSOQ burned in block %d does not fit a CAmount", pindex->nHeight);
+                                return state.Error("disconnect-usdsoq-burn-sum-overflow");
+                            }
                             nUSDSOQReversedBurn += restoredOut.nValue;
                         }
                     }
@@ -3411,6 +3631,11 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
 
             for (const auto& txout : tx.vout) {
                 if (txout.IsBTCSOQ()) {
+                    // As for USDSOQ above: checked before each add.
+                    if (AmountSumOverflows(nBTCSOQReversedMint, txout.nValue)) {
+                        error("DisconnectBlock(): the BTCSOQ minted in block %d does not fit a CAmount", pindex->nHeight);
+                        return state.Error("disconnect-btcsoq-mint-sum-overflow");
+                    }
                     nBTCSOQReversedMint += txout.nValue;
                 }
             }
@@ -3420,6 +3645,10 @@ bool DisconnectBlock(const CBlock& block, CValidationState& state, const CBlockI
                     if (j < txundo.vprevout.size()) {
                         const CTxOut& restoredOut = txundo.vprevout[j].txout;
                         if (restoredOut.IsBTCSOQ()) {
+                            if (AmountSumOverflows(nBTCSOQReversedBurn, restoredOut.nValue)) {
+                                error("DisconnectBlock(): the BTCSOQ burned in block %d does not fit a CAmount", pindex->nHeight);
+                                return state.Error("disconnect-btcsoq-burn-sum-overflow");
+                            }
                             nBTCSOQReversedBurn += restoredOut.nValue;
                         }
                     }
@@ -4030,6 +4259,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
         txdata.emplace_back(tx);
         if (!tx.IsCoinBase()) {
+            std::vector<CScriptCheck> vChecks;
+            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
+            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL))
+                return error("ConnectBlock(): CheckInputs on %s failed with %s",
+                    tx.GetHash().ToString(), FormatStateMessage(state));
+            control.Add(vChecks);
+
+            // The fee is summed after CheckInputs: before it, a transaction's
+            // input values are not yet range-checked and their sum can overflow.
             // SOQ-ARCH-001: Per-asset fee computation.
             // Only native SOQ (nAssetType == 0x00) contributes to miner-claimable fees.
             // USDSOQ surplus in a transaction is NOT claimable as fees — this prevents
@@ -4061,7 +4299,15 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     nSOQOut += txout.nValue;
                 }
             }
-            nFees += nSOQIn - nSOQOut;
+            // CheckInputs passed, so every input value and their sum are in
+            // MoneyRange and the SOQ outputs do not exceed the SOQ inputs: the
+            // term is between 0 and MAX_MONEY. The sum across the block has no
+            // such bound, since MAX_MONEY is not a supply cap.
+            const CAmount nTxFee = nSOQIn - nSOQOut;
+            if (AmountSumOverflows(nFees, nTxFee))
+                return state.DoS(100, error("ConnectBlock(): the fees of the block do not fit a CAmount"),
+                    REJECT_INVALID, "bad-blk-fees-overflow");
+            nFees += nTxFee;
 
             // DIAG-FEE: Summary if filtered fee differs from unfiltered
             if (nSOQIn != nTotalIn) {
@@ -4073,13 +4319,6 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     nTotalOut, nSOQOut,
                     nTotalIn - nTotalOut, nSOQIn - nSOQOut);
             }
-
-            std::vector<CScriptCheck> vChecks;
-            bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
-            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : NULL))
-                return error("ConnectBlock(): CheckInputs on %s failed with %s",
-                    tx.GetHash().ToString(), FormatStateMessage(state));
-            control.Add(vChecks);
 
             // PAT attestation tuple collection (skipped with fScriptChecks —
             // see the gate rationale at the batch declaration above). The
@@ -4111,7 +4350,11 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     nTimeConnect += nTime3 - nTime2;
     LogPrint("bench", "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs]\n", (unsigned)block.vtx.size(), 0.001 * (nTime3 - nTime2), 0.001 * (nTime3 - nTime2) / block.vtx.size(), nInputs <= 1 ? 0 : 0.001 * (nTime3 - nTime2) / (nInputs - 1), nTimeConnect * 0.000001);
 
-    CAmount blockReward = nFees + GetSoqucoinBlockSubsidy(pindex->nHeight, chainparams.GetConsensus(pindex->nHeight), hashPrevBlock);
+    const CAmount nSubsidy = GetSoqucoinBlockSubsidy(pindex->nHeight, chainparams.GetConsensus(pindex->nHeight), hashPrevBlock);
+    if (AmountSumOverflows(nFees, nSubsidy))
+        return state.DoS(100, error("ConnectBlock(): fees plus subsidy do not fit a CAmount"),
+            REJECT_INVALID, "bad-blk-reward-overflow");
+    CAmount blockReward = nFees + nSubsidy;
 
     // =========================================================================
     // Genesis-migration one-shot allocation (DL-GENESIS-MIGRATION-IMPLEMENTATION
@@ -4182,6 +4425,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     error("ConnectBlock(): migration block %d miner output pays too much (actual=%d vs limit=%d)",
                         pindex->nHeight, coinbase.vout[0].nValue, blockReward),
                     REJECT_INVALID, "bad-cb-migration-miner-value");
+            if (AmountSumOverflows(blockReward, migrationConsensus.nMigrationTotal))
+                return state.DoS(100,
+                    error("ConnectBlock(): migration block %d reward does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-blk-reward-overflow");
             blockReward += migrationConsensus.nMigrationTotal;
         }
     }
@@ -4239,18 +4486,29 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     // confirmed would be spendable by anybody, and DEPLOYMENT_CHECKPATAGG is
     // ALWAYS_ACTIVE, so unfundability is the control and it must not depend on
     // a deployment. Ruled 2026-08-31; bead pat-v2-anyone-can-spend-ae6u.
+    //
+    // That rule reads the 34-byte form, the one form a spend can name. From
+    // the height of the witness version 6 deployments a v2 output is refused
+    // in every encoding: OP_2 and one push of 2 to 40 bytes, whatever opcode
+    // writes the push (CScript::IsWitnessV2OutputOfAnyEncoding). VerifyScript
+    // classifies an output by the 34-byte form alone, so another encoding of
+    // v2 connected below that height and no spend of it verifies. The wider
+    // rule keeps the creation side from depending on how the spend side reads
+    // a script. It takes its height from an existing deployment and adds no
+    // constant; the 34-byte rule reads no height, as before. A script that
+    // starts with OP_2 and is not of that form, a bare multisig among them,
+    // is not a v2 output. Bead 1soz.
+    //
+    // The rule is CreatesWitnessV2Output. The mempool reads the same function
+    // at the height of the next block and gives the refusal no score
+    // (AcceptToMemoryPoolWorker, bead 36326).
     // =========================================================================
     for (unsigned int i = 0; i < block.vtx.size(); i++) {
-        const CTransaction& tx = *(block.vtx[i]);
-        for (const auto& txout : tx.vout) {
-            const CScript& spk = txout.scriptPubKey;
-            // The one shape every Soqucoin witness version uses: OP_N <32>.
-            if (spk.size() == 34 && spk[0] == OP_2 && spk[1] == 32) {
-                return state.DoS(100,
-                    error("ConnectBlock(): witness v2 output in block %d — PAT is not an output type",
-                          pindex->nHeight),
-                    REJECT_INVALID, "bad-txns-witness-version-not-active");
-            }
+        if (CreatesWitnessV2Output(*(block.vtx[i]), pindex->nHeight, consensus)) {
+            return state.DoS(100,
+                error("ConnectBlock(): witness v2 output in block %d — PAT is not an output type",
+                      pindex->nHeight),
+                REJECT_INVALID, "bad-txns-witness-version-not-active");
         }
     }
 
@@ -4916,6 +5174,14 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     // boundary, which is exactly what GENIUS Act §4(a)(2) auditability
                     // requires.
                     if (isAuthorityTx && txout.IsTransparent()) {
+                        // Mint range-checks the block's total. The total is a
+                        // sum over the block's authority transactions, each
+                        // bounded by MAX_MONEY, so it is checked before each
+                        // add: five transactions can carry it past a CAmount.
+                        if (AmountSumOverflows(nUSDSOQMinted, txout.nValue))
+                            return state.DoS(100,
+                                error("ConnectBlock(): the USDSOQ minted in block %d does not fit a CAmount", pindex->nHeight),
+                                REJECT_INVALID, "bad-usdsoq-mint-sum-overflow");
                         nUSDSOQMinted += txout.nValue;
                     }
                 }
@@ -4959,6 +5225,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                     tx.vin[j].prevout.hash.ToString(), tx.vin[j].prevout.n),
                                 REJECT_INVALID, "bad-txns-usdsoq-conf-input");
                         }
+                        if (AmountSumOverflows(nUSDSOQBurned, prevOut.nValue))
+                            return state.DoS(100,
+                                error("ConnectBlock(): the USDSOQ burned in block %d does not fit a CAmount", pindex->nHeight),
+                                REJECT_INVALID, "bad-usdsoq-burn-sum-overflow");
                         nUSDSOQBurned += prevOut.nValue;
                     }
                 }
@@ -5513,7 +5783,18 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
             // 7. Supply accounting — authority txs only (BUG-19/BUG-20 class:
             //    plain transfers are supply-neutral and never counted).
+            //    Each sum is checked before the add, as for USDSOQ. The
+            //    payload cap on one mint or burn keeps a block's sums far
+            //    below a CAmount today; the checks do not rest on it.
+            if (AmountSumOverflows(nBTCSOQMinted, nTxV8Out))
+                return state.DoS(100,
+                    error("ConnectBlock(): the BTCSOQ minted in block %d does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-btcsoq-mint-sum-overflow");
             nBTCSOQMinted += nTxV8Out;
+            if (AmountSumOverflows(nBTCSOQBurned, nTxV8In))
+                return state.DoS(100,
+                    error("ConnectBlock(): the BTCSOQ burned in block %d does not fit a CAmount", pindex->nHeight),
+                    REJECT_INVALID, "bad-btcsoq-burn-sum-overflow");
             nBTCSOQBurned += nTxV8In;
         }
 

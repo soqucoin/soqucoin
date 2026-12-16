@@ -25,7 +25,17 @@
 // (doc/specifications/WITNESS_VERSION_FORK_CLASS.md, section 5).
 //
 // What this file pins, in order:
-//   1. only v2 is reserved; every other version is creatable while dormant;
+//   1. only v2 is reserved; every other version is creatable while dormant.
+//      The 34-byte form of a v2 output is refused at every height. From the
+//      height of the witness version 6 deployments a v2 output is refused in
+//      every encoding: OP_2 and one push of 2 to 40 bytes, whatever the push
+//      opcode. A script that starts with OP_2 and is not of that form (a bare
+//      multisig among them) is not a v2 output and connects. The mempool
+//      refuses a transaction with an output the next block would refuse, with
+//      the block rule's reason and no score where standardness is not
+//      required, so the node's own template is never one its own rule refuses;
+//      where it is, the standardness rule refuses it first, with
+//      `scriptpubkey`, as before;
 //   2. the STEAL: a dormant-version output is swept with a garbage witness and
 //      the sweep CONNECTS. Expected. It is the price of soft-forkability, and
 //      it is why (3) and (4) are the only defences;
@@ -78,6 +88,101 @@ struct ScopedRegtestWithdrawal {
         SelectParams(CBaseChainParams::REGTEST);
     }
 };
+
+//! How a script writes the length of its one push.
+enum V2Push { DIRECT, PUSHDATA1, PUSHDATA2, PUSHDATA4 };
+
+//! `version` followed by one push of `n` bytes written the given way, as raw
+//! bytes: CScript's operator<< always picks the shortest push opcode.
+CScript OnePush(opcodetype version, size_t n, V2Push how = DIRECT)
+{
+    std::vector<unsigned char> b;
+    b.push_back((unsigned char)version);
+    switch (how) {
+    case DIRECT:    b.push_back((unsigned char)n); break;
+    case PUSHDATA1: b.push_back(OP_PUSHDATA1); b.push_back((unsigned char)n); break;
+    case PUSHDATA2: b.push_back(OP_PUSHDATA2); b.push_back((unsigned char)(n & 0xff)); b.push_back((unsigned char)(n >> 8)); break;
+    case PUSHDATA4: b.push_back(OP_PUSHDATA4); b.push_back((unsigned char)(n & 0xff)); b.push_back((unsigned char)(n >> 8)); b.push_back(0); b.push_back(0); break;
+    }
+    b.insert(b.end(), n, 0x42);
+    return CScript(b.begin(), b.end());
+}
+
+//! OP_2 <key> ... OP_n OP_CHECKMULTISIG with 33-byte keys.
+CScript BareMultisig2of(int n)
+{
+    CScript s;
+    s << OP_2;
+    for (int i = 0; i < n; i++) {
+        std::vector<unsigned char> key(33, (unsigned char)(0x10 + i));
+        key[0] = 0x02;
+        s << key;
+    }
+    s << CScript::EncodeOP_N(n) << OP_CHECKMULTISIG;
+    return s;
+}
+
+//! Sets the three witness version 6 deployments to one height for a scope.
+struct ScopedWitnessV6Height {
+    ScopedRegtestActivation a, b, c;
+    explicit ScopedWitnessV6Height(int nHeight)
+        : a(WITNESS_V6_DEPLOYMENTS[0], nHeight), b(WITNESS_V6_DEPLOYMENTS[1], nHeight), c(WITNESS_V6_DEPLOYMENTS[2], nHeight) {}
+};
+
+//! Sets fRequireStandard for a scope. The unit fixture runs with it true, as
+//! mainnet and stagenet do; testnet and regtest nodes run with it false.
+struct ScopedRequireStandard {
+    const bool previous;
+    explicit ScopedRequireStandard(bool value) : previous(fRequireStandard) { fRequireStandard = value; }
+    ~ScopedRequireStandard() { fRequireStandard = previous; }
+};
+
+struct NamedScript { const char* name; CScript script; };
+
+//! Every encoding of a witness version 2 output but the 34-byte one.
+std::vector<NamedScript> NonCanonicalV2Outputs()
+{
+    return {
+        { "OP_2 <20>, 22 bytes",                 OnePush(OP_2, 20) },
+        { "OP_2 <40>, 42 bytes",                 OnePush(OP_2, 40) },
+        { "OP_2 OP_PUSHDATA1 <32>, 35 bytes",    OnePush(OP_2, 32, PUSHDATA1) },
+        { "OP_2 <2>, 4 bytes",                   OnePush(OP_2, 2) },
+        { "OP_2 <31>, 33 bytes",                 OnePush(OP_2, 31) },
+        { "OP_2 <33>, 35 bytes",                 OnePush(OP_2, 33) },
+        { "OP_2 OP_PUSHDATA1 <2>",               OnePush(OP_2, 2, PUSHDATA1) },
+        { "OP_2 OP_PUSHDATA1 <40>",              OnePush(OP_2, 40, PUSHDATA1) },
+        { "OP_2 OP_PUSHDATA2 <32>",              OnePush(OP_2, 32, PUSHDATA2) },
+        { "OP_2 OP_PUSHDATA4 <32>",              OnePush(OP_2, 32, PUSHDATA4) },
+    };
+}
+
+//! Scripts that start with OP_2, or that are another version's odd encoding,
+//! and are not a witness version 2 output.
+std::vector<NamedScript> ScriptsThatAreNotV2Outputs()
+{
+    CScript pushThenMore = OnePush(OP_2, 32);
+    pushThenMore << OP_1;
+    CScript lone;
+    lone << OP_2;
+    CScript twoSmallInts;
+    twoSmallInts << OP_2 << OP_3;
+    CScript emptyPush;
+    emptyPush << OP_2 << OP_0;
+    return {
+        { "bare multisig 2-of-2",                BareMultisig2of(2) },
+        { "bare multisig 2-of-3",                BareMultisig2of(3) },
+        { "OP_2 <1>, 3 bytes",                   OnePush(OP_2, 1) },
+        { "OP_2 <41>, 43 bytes",                 OnePush(OP_2, 41) },
+        { "OP_2 OP_PUSHDATA1 <1>",               OnePush(OP_2, 1, PUSHDATA1) },
+        { "OP_2 OP_PUSHDATA1 <41>",              OnePush(OP_2, 41, PUSHDATA1) },
+        { "OP_2 <32> OP_1",                      pushThenMore },
+        { "OP_2 alone",                          lone },
+        { "OP_2 OP_3",                           twoSmallInts },
+        { "OP_2 OP_0",                           emptyPush },
+        { "OP_3 <20>, another version",          OnePush(OP_3, 20) },
+        { "OP_16 OP_PUSHDATA1 <32>",             OnePush(OP_16, 32, PUSHDATA1) },
+    };
+}
 
 //! A 0x00-prefixed blob: satisfies CheckTransaction's pubkey-prefix shape test
 //! (bad-txns-requires-dilithium) and nothing else. The point of the steal.
@@ -139,6 +244,49 @@ struct WitnessReservationSetup : public DilithiumChainSetup {
             "funding block did not connect");
     }
 
+    // What the mempool answered to a transaction.
+    struct MempoolAnswer {
+        bool accepted;
+        std::string reason;
+        unsigned int code;
+        int score;
+    };
+
+    MempoolAnswer SendToMempool(const CMutableTransaction& tx)
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        bool fMissingInputs = false;
+        MempoolAnswer a;
+        a.accepted = AcceptToMemoryPool(mempool, state, MakeTransactionRef(tx), false, &fMissingInputs, nullptr, true, 0);
+        BOOST_REQUIRE_MESSAGE(!fMissingInputs, "the case spends an output that does not exist");
+        a.reason = state.GetRejectReason();
+        a.code = state.GetRejectCode();
+        a.score = 0;
+        state.IsInvalid(a.score);
+        return a;
+    }
+
+    // What CreateNewBlock threw for the next block, or "" when it built one.
+    std::string TemplateError()
+    {
+        try {
+            BlockAssembler(Params()).CreateNewBlock(coinbaseSpk, true);
+        } catch (const std::runtime_error& e) {
+            return e.what();
+        }
+        return std::string();
+    }
+
+    // One block further that holds no transaction but its coinbase. For an
+    // empty mempool: the coinbase claims the fees of the template.
+    void ConnectEmpty()
+    {
+        const int before = chainActive.Height();
+        CreateAndProcessBlock({}, coinbaseSpk);
+        BOOST_REQUIRE_MESSAGE(chainActive.Height() == before + 1, "an empty block did not connect");
+    }
+
     // Reject reason for a block whose COINBASE pays to `spk` (empty if valid).
     // CreateNewBlock validates its own template and returns nullptr for a
     // coinbase CheckTransaction rejects, so the block is solved for the normal
@@ -194,6 +342,359 @@ BOOST_AUTO_TEST_CASE(v2_output_unfundable_even_though_checkpatagg_is_active)
 
     CMutableTransaction tx = SpendTo(coinbaseTxns[0], Spk(OP_2));
     BOOST_CHECK_EQUAL(RejectReasonFor({tx}), "bad-txns-witness-version-not-active");
+}
+
+// A witness version 2 output in any other encoding. The spend classifiers of
+// VerifyScript read the 34-byte form alone, so such an output connected and no
+// spend of it could ever verify. From the height of the witness version 6
+// deployments a block that creates one is refused; below it the block
+// connects, as it did. The 34-byte form is refused on both sides of the
+// height. Bead 1soz.
+BOOST_AUTO_TEST_CASE(a_v2_output_of_any_encoding_is_refused_from_the_v6_height)
+{
+    const int H = chainActive.Height() + 2;
+    ScopedWitnessV6Height gate(H);
+    const std::vector<NamedScript> encodings = NonCanonicalV2Outputs();
+
+    // The next block is H - 1.
+    BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H - 1);
+    for (const NamedScript& e : encodings) {
+        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[0], e.script)}).empty(),
+            e.name << " must connect at H - 1");
+        BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script).empty(),
+            e.name << " in the coinbase must connect at H - 1");
+    }
+    BOOST_CHECK_EQUAL(RejectReasonFor({SpendTo(coinbaseTxns[0], Spk(OP_2))}), "bad-txns-witness-version-not-active");
+    BOOST_CHECK_EQUAL(CoinbaseRejectReason(Spk(OP_2)), "bad-txns-witness-version-not-active");
+
+    // Block H - 1 is connected with one transaction that holds the three
+    // encodings of the report after an ordinary output.
+    CMutableTransaction held = SpendTo(coinbaseTxns[0], Spk(OP_1));
+    held.vout[0].nValue -= 3 * COIN;
+    for (int i = 0; i < 3; i++)
+        held.vout.push_back(CTxOut(COIN, encodings[i].script));
+    held.vin[0].scriptWitness.SetNull();
+    SignInput(held, 0, coinbaseSpk, coinbaseTxns[0].vout[0].nValue);
+    Connect(held);
+
+    // Every encoding refused in the next block: in a transaction, as the last
+    // of three outputs and in the coinbase; the 34-byte form too.
+    auto refusedInTheNextBlock = [&](const CTransaction& cb, const char* where) {
+        for (const NamedScript& e : encodings) {
+            BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(cb, e.script)}) == "bad-txns-witness-version-not-active",
+                e.name << " must be refused at " << where);
+            BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script) == "bad-txns-witness-version-not-active",
+                e.name << " in the coinbase must be refused at " << where);
+            CMutableTransaction last = SpendTo(cb, Spk(OP_1));
+            last.vout[0].nValue -= 2 * COIN;
+            last.vout.push_back(CTxOut(COIN, Spk(OP_1)));
+            last.vout.push_back(CTxOut(COIN, e.script));
+            last.vin[0].scriptWitness.SetNull();
+            SignInput(last, 0, coinbaseSpk, cb.vout[0].nValue);
+            BOOST_CHECK_MESSAGE(RejectReasonFor({last}) == "bad-txns-witness-version-not-active",
+                e.name << " as the last output must be refused at " << where);
+        }
+        BOOST_CHECK_EQUAL(RejectReasonFor({SpendTo(cb, Spk(OP_2))}), "bad-txns-witness-version-not-active");
+    };
+
+    // The next block is H.
+    BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H);
+    refusedInTheNextBlock(coinbaseTxns[1], "H");
+
+    // And at H + 1.
+    Connect(SpendTo(coinbaseTxns[1], Spk(OP_1)));
+    BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, H + 1);
+    refusedInTheNextBlock(coinbaseTxns[2], "H + 1");
+}
+
+// The block refusal carries a score of 100, so a peer that relays such a block
+// is banned. Read from the TestBlockValidity state, for one encoding at H and
+// for the 34-byte form. Bead 1soz.
+BOOST_AUTO_TEST_CASE(a_block_with_a_v2_output_is_refused_with_a_score_of_100)
+{
+    const int H = chainActive.Height() + 1;
+    ScopedWitnessV6Height gate(H);
+    const NamedScript forms[] = {
+        NonCanonicalV2Outputs()[0],
+        { "OP_2 <32>, the 34-byte form", Spk(OP_2) },
+    };
+    for (const NamedScript& e : forms) {
+        CBlock B = BuildSolvedBlock({SpendTo(coinbaseTxns[0], e.script)}, coinbaseSpk);
+        CValidationState st;
+        bool ok;
+        {
+            LOCK(cs_main);
+            ok = TestBlockValidity(st, Params(), B, chainActive.Tip(), true, true);
+        }
+        int nDoS = 0;
+        BOOST_CHECK_MESSAGE(!ok, e.name << " must be refused at H");
+        BOOST_CHECK_MESSAGE(st.IsInvalid(nDoS), e.name << ": the state must be invalid");
+        BOOST_CHECK_MESSAGE(nDoS == 100, e.name << ": score " << nDoS << ", expected 100");
+        BOOST_CHECK_EQUAL(st.GetRejectReason(), "bad-txns-witness-version-not-active");
+    }
+}
+
+// The definition itself, over every version opcode, every push opcode and
+// every push length from 0 to 80: true for OP_2 with one push of 2 to 40
+// bytes and for nothing else. With a direct push it agrees with
+// IsWitnessProgram at version 2.
+BOOST_AUTO_TEST_CASE(the_definition_of_a_v2_output_of_any_encoding)
+{
+    std::vector<opcodetype> versions = { OP_0, OP_1NEGATE, OP_RETURN, OP_DUP };
+    for (int n = 1; n <= 16; n++)
+        versions.push_back(CScript::EncodeOP_N(n));
+    const V2Push pushes[] = { DIRECT, PUSHDATA1, PUSHDATA2, PUSHDATA4 };
+    int nTrue = 0;
+    for (opcodetype version : versions) {
+        for (V2Push how : pushes) {
+            for (size_t n = 0; n <= 80; n++) {
+                if (how == DIRECT && n > 75)
+                    continue; // 76 and above are the PUSHDATA opcodes
+                const CScript s = OnePush(version, n, how);
+                const bool expected = version == OP_2 && n >= 2 && n <= 40;
+                BOOST_CHECK_MESSAGE(s.IsWitnessV2OutputOfAnyEncoding() == expected,
+                    "version opcode " << (int)version << ", push kind " << (int)how << ", " << n << " bytes");
+                nTrue += expected;
+                if (how == DIRECT) {
+                    int v = -1;
+                    std::vector<unsigned char> program;
+                    const bool fProgramV2 = s.IsWitnessProgram(v, program) && v == 2;
+                    BOOST_CHECK_EQUAL(s.IsWitnessV2OutputOfAnyEncoding(), fProgramV2);
+                }
+                // One byte short: the push runs past the end of the script.
+                if (n > 0) {
+                    const CScript cut(s.begin(), s.end() - 1);
+                    BOOST_CHECK_MESSAGE(!cut.IsWitnessV2OutputOfAnyEncoding(),
+                        "a truncated push, version opcode " << (int)version << ", " << n << " bytes");
+                }
+                // One opcode after the push.
+                CScript more = s;
+                more << OP_1;
+                BOOST_CHECK_MESSAGE(!more.IsWitnessV2OutputOfAnyEncoding(),
+                    "a push and one more opcode, version opcode " << (int)version << ", " << n << " bytes");
+            }
+        }
+    }
+    BOOST_CHECK_EQUAL(nTrue, 4 * 39);
+
+    BOOST_CHECK(Spk(OP_2).IsWitnessV2OutputOfAnyEncoding());
+    for (const NamedScript& e : NonCanonicalV2Outputs())
+        BOOST_CHECK_MESSAGE(e.script.IsWitnessV2OutputOfAnyEncoding(), e.name);
+    for (const NamedScript& e : ScriptsThatAreNotV2Outputs())
+        BOOST_CHECK_MESSAGE(!e.script.IsWitnessV2OutputOfAnyEncoding(), e.name);
+    BOOST_CHECK(!CScript().IsWitnessV2OutputOfAnyEncoding());
+
+    // Relay: no encoding is standard, with every version's bit set in the
+    // mask, so where standardness is required only a block can hold one.
+    WitnessVersionMask every = 0;
+    for (int v = 0; v <= 16; v++)
+        every |= WitnessVersionBit(v);
+    txnouttype type;
+    BOOST_CHECK(!IsStandard(Spk(OP_2), type, every));
+    for (const NamedScript& e : NonCanonicalV2Outputs())
+        BOOST_CHECK_MESSAGE(!IsStandard(e.script, type, every), e.name << " must not be standard");
+}
+
+// A script that starts with OP_2 and is not OP_2 with one push of 2 to 40
+// bytes is no witness version 2 output: a bare 2-of-n multisig, a push
+// outside the witness program lengths, a push followed by anything. The rule
+// leaves each alone at and above the height, in a transaction and in the
+// coinbase. So it does another version's odd encodings.
+BOOST_AUTO_TEST_CASE(a_script_that_starts_with_op_2_and_is_no_v2_output_connects)
+{
+    // Regtest holds the witness version 6 deployments at height 0.
+    const int h = chainActive.Height() + 1;
+    BOOST_REQUIRE(Consensus::DeploymentActiveAtHeight(h, Params().GetConsensus(h), WITNESS_V6_DEPLOYMENTS[0]));
+    // The control: the rule is in force for this block.
+    BOOST_REQUIRE_EQUAL(RejectReasonFor({SpendTo(coinbaseTxns[0], OnePush(OP_2, 20))}), "bad-txns-witness-version-not-active");
+
+    for (const NamedScript& e : ScriptsThatAreNotV2Outputs()) {
+        BOOST_CHECK_MESSAGE(RejectReasonFor({SpendTo(coinbaseTxns[0], e.script)}).empty(),
+            e.name << " is not a witness version 2 output and must connect");
+        BOOST_CHECK_MESSAGE(CoinbaseRejectReason(e.script).empty(),
+            e.name << " in the coinbase is not a witness version 2 output and must connect");
+    }
+    // One of them connected for real.
+    Connect(SpendTo(coinbaseTxns[0], BareMultisig2of(3)));
+}
+
+// The mempool and the creation rule. Where standardness is not required
+// (testnet, regtest) no relay rule reads an output's script, so a transaction
+// with a witness version 2 output entered the mempool, the node put it in its
+// own template, and CreateNewBlock threw at the validity check of that
+// template for as long as the transaction stayed. The mempool now refuses the
+// output the next block would refuse: the 34-byte form, and with the wider
+// rule in force (regtest holds its height at 0) every encoding. The reason is
+// the block rule's and the sender gets no score. Bead 36326.
+BOOST_AUTO_TEST_CASE(the_mempool_refuses_a_v2_output_and_the_template_is_built)
+{
+    ScopedRequireStandard off(false);
+    const int h = chainActive.Height() + 1;
+    BOOST_REQUIRE(Consensus::DeploymentActiveAtHeight(h, Params().GetConsensus(h), WITNESS_V6_DEPLOYMENTS[0]));
+
+    std::vector<NamedScript> refused = NonCanonicalV2Outputs();
+    refused.insert(refused.begin(), NamedScript{ "OP_2 <32>, 34 bytes", Spk(OP_2) });
+    for (const NamedScript& e : refused) {
+        const CMutableTransaction tx = SpendTo(coinbaseTxns[0], e.script);
+        const MempoolAnswer a = SendToMempool(tx);
+        BOOST_CHECK_MESSAGE(!a.accepted, e.name << " must be refused by the mempool");
+        BOOST_CHECK_MESSAGE(a.reason == "bad-txns-witness-version-not-active", e.name << ": reason '" << a.reason << "'");
+        BOOST_CHECK_MESSAGE(a.code == REJECT_INVALID, e.name << ": reject code " << a.code);
+        BOOST_CHECK_MESSAGE(a.score == 0, e.name << ": score " << a.score);
+        BOOST_CHECK_MESSAGE(!mempool.exists(tx.GetHash()), e.name << " must not be in the mempool");
+        const std::string error = TemplateError();
+        BOOST_CHECK_MESSAGE(error.empty(), "after " << e.name << " was sent: " << error);
+        mempool.clear();
+    }
+
+    // As the last of three outputs.
+    CMutableTransaction last = SpendTo(coinbaseTxns[0], Spk(OP_1));
+    last.vout[0].nValue -= 2 * COIN;
+    last.vout.push_back(CTxOut(COIN, Spk(OP_1)));
+    last.vout.push_back(CTxOut(COIN, OnePush(OP_2, 20)));
+    last.vin[0].scriptWitness.SetNull();
+    SignInput(last, 0, coinbaseSpk, coinbaseTxns[0].vout[0].nValue);
+    BOOST_CHECK_EQUAL(SendToMempool(last).reason, "bad-txns-witness-version-not-active");
+    mempool.clear();
+
+    // A script that is no version 2 output is not this rule's to refuse, and
+    // the block that holds it is built.
+    for (const NamedScript& e : ScriptsThatAreNotV2Outputs()) {
+        const CMutableTransaction tx = SpendTo(coinbaseTxns[0], e.script);
+        const MempoolAnswer a = SendToMempool(tx);
+        BOOST_CHECK_MESSAGE(a.accepted, e.name << " must be accepted: '" << a.reason << "'");
+        const std::string error = TemplateError();
+        BOOST_CHECK_MESSAGE(error.empty(), "with " << e.name << " in the mempool: " << error);
+        mempool.clear();
+    }
+}
+
+// The height the mempool reads is the next block's, the one ConnectBlock will
+// read for the block that would hold the transaction. With the height of the
+// wider rule ahead, another encoding is accepted while the next block is
+// below it and refused when the next block is that height, one block before
+// the tip reaches it. The 34-byte form is refused on both sides.
+BOOST_AUTO_TEST_CASE(the_mempool_reads_the_height_of_the_next_block)
+{
+    ScopedRequireStandard off(false);
+    const int H = chainActive.Height() + 3;
+    ScopedWitnessV6Height gate(H);
+    const std::vector<NamedScript> encodings = NonCanonicalV2Outputs();
+
+    for (int next = H - 2; next <= H + 1; ++next) {
+        BOOST_REQUIRE_EQUAL(chainActive.Height() + 1, next);
+        const bool below = next < H;
+        for (const NamedScript& e : encodings) {
+            const CMutableTransaction tx = SpendTo(coinbaseTxns[0], e.script);
+            const MempoolAnswer a = SendToMempool(tx);
+            if (below) {
+                BOOST_CHECK_MESSAGE(a.accepted, e.name << " must be accepted when the next block is H" << (next - H) << ": '" << a.reason << "'");
+            } else {
+                BOOST_CHECK_MESSAGE(!a.accepted && a.reason == "bad-txns-witness-version-not-active" && a.score == 0,
+                    e.name << " must be refused when the next block is H+" << (next - H) << ": accepted " << a.accepted << ", '" << a.reason << "'");
+            }
+            const std::string error = TemplateError();
+            BOOST_CHECK_MESSAGE(error.empty(), e.name << ", next block H" << (below ? "" : "+") << (next - H) << ": " << error);
+            mempool.clear();
+            // The mempool and the block rule agree at this height.
+            BOOST_CHECK_MESSAGE(RejectReasonFor({tx}).empty() == below, e.name << ": the block rule at the same height");
+        }
+        BOOST_CHECK_EQUAL(SendToMempool(SpendTo(coinbaseTxns[0], Spk(OP_2))).reason, "bad-txns-witness-version-not-active");
+        mempool.clear();
+        ConnectEmpty();
+    }
+}
+
+// Where standardness is required (mainnet, stagenet, and this fixture as it
+// stands) the verdict is the one it was: the standardness rule refuses the
+// output first, with its own reason and code. The new rule changes nothing a
+// mainnet node answers.
+BOOST_AUTO_TEST_CASE(where_standardness_is_required_the_verdict_on_a_v2_output_is_unchanged)
+{
+    BOOST_REQUIRE_MESSAGE(fRequireStandard, "the unit fixture applies standardness, as mainnet and stagenet do");
+    std::vector<NamedScript> refused = NonCanonicalV2Outputs();
+    refused.insert(refused.begin(), NamedScript{ "OP_2 <32>, 34 bytes", Spk(OP_2) });
+    for (const NamedScript& e : refused) {
+        const MempoolAnswer a = SendToMempool(SpendTo(coinbaseTxns[0], e.script));
+        BOOST_CHECK_MESSAGE(!a.accepted && a.reason == "scriptpubkey" && a.code == REJECT_NONSTANDARD && a.score == 0,
+            e.name << ": accepted " << a.accepted << ", '" << a.reason << "', code " << a.code << ", score " << a.score);
+    }
+    BOOST_CHECK(TemplateError().empty());
+}
+
+// mempool.dat. A transaction saved with such an output is dropped when the
+// file is read: each entry goes through the mempool's rules at the tip of the
+// start. This is what an upgraded test-network node does with a file an
+// earlier release wrote. Nothing can put the output in the file under the
+// rule, so the case saves another encoding with the height of the wider rule
+// ahead of the next block, and reads the file with the height regtest holds.
+BOOST_AUTO_TEST_CASE(a_v2_output_saved_in_mempool_dat_is_dropped_at_the_reload)
+{
+    ScopedRequireStandard off(false);
+    ConnectEmpty(); // the second coinbase is mature
+    // The file is read with the limit on free transactions applied, so both
+    // pay more than the relay fee.
+    auto paying = [&](const CTransaction& cb, const CScript& spk) {
+        CMutableTransaction tx = SpendTo(cb, spk);
+        tx.vout[0].nValue = cb.vout[0].nValue - COIN;
+        tx.vin[0].scriptWitness.SetNull();
+        SignInput(tx, 0, coinbaseSpk, cb.vout[0].nValue);
+        return tx;
+    };
+    const CMutableTransaction held = paying(coinbaseTxns[0], OnePush(OP_2, 20));
+    const CMutableTransaction plain = paying(coinbaseTxns[1], Spk(OP_1));
+    {
+        ScopedWitnessV6Height ahead(chainActive.Height() + 2);
+        BOOST_REQUIRE(SendToMempool(held).accepted);
+        BOOST_REQUIRE(SendToMempool(plain).accepted);
+        DumpMempool();
+    }
+    mempool.clear();
+
+    BOOST_REQUIRE(LoadMempool());
+    BOOST_CHECK_MESSAGE(mempool.exists(plain.GetHash()), "the ordinary transaction must return from the file");
+    BOOST_CHECK_MESSAGE(!mempool.exists(held.GetHash()), "the transaction with the version 2 output must not return from the file");
+    const std::string error = TemplateError();
+    BOOST_CHECK_MESSAGE(error.empty(), "after the reload: " << error);
+    mempool.clear();
+}
+
+// A disconnected block. Its transactions go back through the mempool's rules
+// while the tip is still that block, so the height read is the block's own
+// plus one. Another encoding mined two blocks below the height returns to the
+// mempool. One mined in the last block below the height does not: the rule
+// reads the height itself there. It is lost from this node's mempool and
+// never kept against the rule.
+BOOST_AUTO_TEST_CASE(what_a_disconnected_block_returns_to_the_mempool)
+{
+    ScopedRequireStandard off(false);
+    const int H = chainActive.Height() + 3;
+    ScopedWitnessV6Height gate(H);
+
+    const CMutableTransaction early = SpendTo(coinbaseTxns[0], OnePush(OP_2, 20));
+    Connect(early);
+    const CMutableTransaction late = SpendTo(coinbaseTxns[1], OnePush(OP_2, 40));
+    Connect(late);
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), H - 1);
+
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), chainActive.Tip()));
+    }
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), H - 2);
+    BOOST_CHECK_MESSAGE(!mempool.exists(late.GetHash()), "block H - 1 was disconnected while the next block was H");
+    BOOST_CHECK(TemplateError().empty());
+
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), chainActive.Tip()));
+    }
+    BOOST_REQUIRE_EQUAL(chainActive.Height(), H - 3);
+    BOOST_CHECK_MESSAGE(mempool.exists(early.GetHash()), "block H - 2 was disconnected while the next block was H - 1");
+    BOOST_CHECK(TemplateError().empty());
+    mempool.clear();
 }
 
 // Every other version is creatable while its deployment is dormant. Each row

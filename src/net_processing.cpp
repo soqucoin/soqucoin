@@ -77,10 +77,18 @@ struct COrphanTx {
     CTransactionRef tx;
     NodeId fromPeer;
     int64_t nTimeExpire;
+    // The peers other than fromPeer that announced the txid in a transaction
+    // inv while the orphan was held, whose announcement its arrival cleared
+    // before it was requested, or whose transaction with the txid was dropped
+    // while the orphan was held. Each is asked for the txid again if the
+    // orphan leaves the pool without entering the mempool or a block
+    // (EraseOrphanTx): one request for each such inv or transaction.
+    std::set<NodeId> announcers;
 };
 std::map<uint256, COrphanTx> mapOrphanTransactions GUARDED_BY(cs_main);
 std::map<COutPoint, std::set<std::map<uint256, COrphanTx>::iterator, IteratorComparator>> mapOrphanTransactionsByPrev GUARDED_BY(cs_main);
 void EraseOrphansFor(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+static void EraseOrphanAnnouncer(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 static size_t vExtraTxnForCompactIt = 0;
 static std::vector<std::pair<uint256, CTransactionRef>> vExtraTxnForCompact GUARDED_BY(cs_main);
@@ -201,6 +209,10 @@ struct CNodeState {
     //! changes.
     int nUnscoredScriptRefusals;
     uint256 hashUnscoredScriptRefusalsTip;
+    //! Txids this peer announced or sent while an orphan held them, whose
+    //! orphan left the pool without entering the mempool or a block.
+    //! SendMessages tracks each as this peer's announcement again.
+    std::vector<uint256> vOrphanTxidsToAsk;
     //! String name of this peer (debugging/logging purposes).
     const std::string name;
     //! List of asynchronously-determined block rejections to notify this peer about.
@@ -349,6 +361,7 @@ void FinalizeNode(NodeId nodeid, bool& fUpdateConnectionTime) {
         mapBlocksInFlight.erase(entry.hash);
     }
     EraseOrphansFor(nodeid);
+    EraseOrphanAnnouncer(nodeid);
     g_txrequest.DisconnectedPeer(nodeid);
 
     nPreferredDownload -= state->fPreferredDownload;
@@ -767,11 +780,21 @@ bool AddOrphanTx(const CTransactionRef& tx, NodeId peer) EXCLUSIVE_LOCKS_REQUIRE
     return true;
 }
 
-int static EraseOrphanTx(uint256 hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+// fAskAnnouncers: the orphan leaves the pool without entering the mempool or
+// a block, so the peers that announced its txid while it was held are asked
+// for the txid again.
+int static EraseOrphanTx(uint256 hash, bool fAskAnnouncers) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     std::map<uint256, COrphanTx>::iterator it = mapOrphanTransactions.find(hash);
     if (it == mapOrphanTransactions.end())
         return 0;
+    if (fAskAnnouncers) {
+        for (NodeId peer : it->second.announcers) {
+            CNodeState* state = State(peer);
+            if (state != NULL)
+                state->vOrphanTxidsToAsk.push_back(hash);
+        }
+    }
     BOOST_FOREACH(const CTxIn& txin, it->second.tx->vin)
     {
         auto itPrev = mapOrphanTransactionsByPrev.find(txin.prevout);
@@ -785,6 +808,22 @@ int static EraseOrphanTx(uint256 hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     return 1;
 }
 
+// Records peer as an announcer of txid if an orphan holds txid and peer did
+// not send it.
+static void AddOrphanAnnouncer(const uint256& txid, NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    auto it = mapOrphanTransactions.find(txid);
+    if (it != mapOrphanTransactions.end() && it->second.fromPeer != peer)
+        it->second.announcers.insert(peer);
+}
+
+// Takes peer out of every orphan's announcers: at a disconnect and at the pause.
+static void EraseOrphanAnnouncer(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    for (auto& entry : mapOrphanTransactions)
+        entry.second.announcers.erase(peer);
+}
+
 void EraseOrphansFor(NodeId peer)
 {
     int nErased = 0;
@@ -794,7 +833,7 @@ void EraseOrphansFor(NodeId peer)
         std::map<uint256, COrphanTx>::iterator maybeErase = iter++; // increment to avoid iterator becoming invalid
         if (maybeErase->second.fromPeer == peer)
         {
-            nErased += EraseOrphanTx(maybeErase->second.tx->GetHash());
+            nErased += EraseOrphanTx(maybeErase->second.tx->GetHash(), true);
         }
     }
     if (nErased > 0) LogPrint("mempool", "Erased %d orphan tx from peer=%d\n", nErased, peer);
@@ -815,7 +854,7 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
         {
             std::map<uint256, COrphanTx>::iterator maybeErase = iter++;
             if (maybeErase->second.nTimeExpire <= nNow) {
-                nErased += EraseOrphanTx(maybeErase->second.tx->GetHash());
+                nErased += EraseOrphanTx(maybeErase->second.tx->GetHash(), true);
             } else {
                 nMinExpTime = std::min(maybeErase->second.nTimeExpire, nMinExpTime);
             }
@@ -831,7 +870,7 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
         std::map<uint256, COrphanTx>::iterator it = mapOrphanTransactions.lower_bound(randomhash);
         if (it == mapOrphanTransactions.end())
             it = mapOrphanTransactions.begin();
-        EraseOrphanTx(it->first);
+        EraseOrphanTx(it->first, true);
         ++nEvicted;
     }
     return nEvicted;
@@ -857,11 +896,13 @@ void Misbehaving(NodeId pnode, int howmuch)
         LogPrintf("%s: %s peer=%d (%d -> %d)\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
 }
 
-// The two refusals that ran the scripts and carry no score:
+// The three refusals that ran the scripts and carry no score:
 // non-mandatory-script-verify-flag, where only a flag of relay refuses the
-// scripts (CheckInputs), and mandatory-script-verify-flag-failed at score 0,
-// where only the flags of a witness version's height refuse a spend
-// (AcceptToMemoryPoolWorker). Such a refusal of a transaction with a witness
+// scripts (CheckInputs), mandatory-script-verify-flag-failed at score 0,
+// where only the flags of a witness version's height refuse a spend, and
+// v6-locktime-unchecked, where a spend of a witness v6 output sets a lock
+// time and its script checked none (both AcceptToMemoryPoolWorker). Such a
+// refusal of a transaction with a witness
 // is never recorded in recentRejects, and a changed byte of its witness gives
 // a copy a new wtxid, so a peer can send such a refusal again and again, each
 // copy at the cost of its failed signature checks. Refusals that run no script
@@ -875,8 +916,10 @@ bool IsUnscoredScriptRefusal(const CValidationState& state)
     const std::string& reason = state.GetRejectReason();
     static const std::string mandatory = "mandatory-script-verify-flag-failed";
     static const std::string nonMandatory = "non-mandatory-script-verify-flag";
+    static const std::string lockTimeUnchecked = "v6-locktime-unchecked";
     return reason.compare(0, mandatory.size(), mandatory) == 0 ||
-           reason.compare(0, nonMandatory.size(), nonMandatory) == 0;
+           reason.compare(0, nonMandatory.size(), nonMandatory) == 0 ||
+           reason == lockTimeUnchecked;
 }
 
 void CountUnscoredScriptRefusal(CNode* pnode)
@@ -902,9 +945,12 @@ void CountUnscoredScriptRefusal(CNode* pnode)
         LogPrintf("Pausing transactions from peer=%d until the next block: more than %d transactions refused by their scripts with no score\n",
             pnode->GetId(), MAX_UNSCORED_SCRIPT_REFUSALS);
     // The peer keeps its link. Its announcements would hold download slots,
-    // and its orphans would run their scripts: both go, as at a disconnect.
+    // and its orphans would run their scripts: both go, as at a disconnect,
+    // with its place among orphans' announcers and its txids to ask again.
     g_txrequest.DisconnectedPeer(pnode->GetId());
     EraseOrphansFor(pnode->GetId());
+    EraseOrphanAnnouncer(pnode->GetId());
+    state->vOrphanTxidsToAsk.clear();
 }
 
 static void ResetScriptRefusalsAtNewTip()
@@ -1005,7 +1051,7 @@ void PeerLogicValidation::SyncTransaction(const CTransaction& tx, const CBlockIn
     if (vOrphanErase.size()) {
         int nErased = 0;
         BOOST_FOREACH(uint256 &orphanHash, vOrphanErase) {
-            nErased += EraseOrphanTx(orphanHash);
+            nErased += EraseOrphanTx(orphanHash, false);
         }
         LogPrint("mempool", "Erased %d orphan tx included or conflicted by block\n", nErased);
     }
@@ -1457,7 +1503,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
         // run, and the sender is not counted.
         if (IsRecordedScriptRefusal(orphanTx)) {
             LogPrint("mempool", "   orphan tx %s dropped: the scripts refused these bytes at this tip\n", orphanHash.ToString());
-            EraseOrphanTx(orphanHash);
+            EraseOrphanTx(orphanHash, true);
             continue;
         }
 
@@ -1474,7 +1520,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 }
             }
 
-            EraseOrphanTx(orphanHash);
+            EraseOrphanTx(orphanHash, false);
             done = true;
 
         } else if (!fMissingInputs2) {
@@ -1511,7 +1557,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 recentRejects->insert(orphanHash);
             }
 
-            EraseOrphanTx(orphanHash);
+            EraseOrphanTx(orphanHash, true);
             done = true;
 
         }
@@ -1960,8 +2006,12 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 pfrom->AddInventoryKnown(inv);
                 if (fBlocksOnly)
                     LogPrint("net", "transaction (%s) inv sent in violation of protocol peer=%d\n", inv.hash.ToString(), pfrom->id);
-                else if (!fAlreadyHave && !fImporting && !fReindex && !IsInitialBlockDownload())
-                    AddTxAnnouncement(pfrom, inv.hash, current_time);
+                else if (!fImporting && !fReindex && !IsInitialBlockDownload()) {
+                    if (!fAlreadyHave)
+                        AddTxAnnouncement(pfrom, inv.hash, current_time);
+                    else if ((inv.type == MSG_TX || inv.type == MSG_WITNESS_TX) && !IsPausedForScriptRefusals(pfrom))
+                        AddOrphanAnnouncer(inv.hash, pfrom->GetId());
+                }
             }
 
         }
@@ -2226,9 +2276,17 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             return true;
         }
 
+        // A transaction dropped below because an orphan from another peer
+        // holds its txid: its sender is asked again if that orphan leaves the
+        // pool unaccepted.
+        AddOrphanAnnouncer(tx.GetHash(), pfrom->GetId());
+
         std::list<CTransactionRef> lRemovedTxn;
 
-        if (!AlreadyHave(inv) && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
+        // A transaction the node already has (recentRejects, the mempool, an
+        // orphan, the coins) is not validated, so nothing refused it.
+        const bool fAlreadyHave = AlreadyHave(inv);
+        if (!fAlreadyHave && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
             mempool.check(pcoinsTip);
 
             // As this version of the transaction was acceptable, we can forget
@@ -2275,7 +2333,15 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                         AddTxAnnouncement(pfrom, _inv.hash, current_time);
                     }
                 }
-                AddOrphanTx(ptx, pfrom->GetId());
+                if (AddOrphanTx(ptx, pfrom->GetId())) {
+                    // The announcements forgotten below that were not yet
+                    // requested are kept on the orphan, to be asked again if
+                    // it leaves unaccepted. A requested one was spent on its
+                    // request; its answer, if it comes while the orphan is
+                    // held, is recorded on arrival.
+                    for (NodeId peer : g_txrequest.GetCandidatePeers(tx.GetHash()))
+                        AddOrphanAnnouncer(tx.GetHash(), peer);
+                }
 
                 // Once added to the orphan pool, a tx is considered
                 // AlreadyHave, and we shouldn't request it anymore.
@@ -2298,9 +2364,14 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // Do not use rejection cache for witness transactions or
                 // witness-stripped transactions, as they can have been malleated.
                 // See https://github.com/bitcoin/bitcoin/issues/8279 for details.
-                assert(recentRejects);
-                recentRejects->insert(tx.GetHash());
-                g_txrequest.ForgetTxHash(tx.GetHash());
+                // A transaction the node already had is not recorded: a copy
+                // with its witness removed would otherwise hide the txid of an
+                // orphan from every announcer until the next block.
+                if (!fAlreadyHave) {
+                    assert(recentRejects);
+                    recentRejects->insert(tx.GetHash());
+                    g_txrequest.ForgetTxHash(tx.GetHash());
+                }
                 if (RecursiveDynamicUsage(*ptx) < 100000) {
                     AddToCompactExtraTransactions(ptx);
                 }
@@ -3694,6 +3765,16 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         //
         // Message: getdata (non-blocks)
         //
+        // A txid an orphan holds again is recorded on it: tracked now, its
+        // request would be forgotten when it came due.
+        for (const uint256& txid : state.vOrphanTxidsToAsk) {
+            if (mapOrphanTransactions.count(txid))
+                AddOrphanAnnouncer(txid, pto->GetId());
+            else
+                AddTxAnnouncement(pto, txid, current_time);
+        }
+        state.vOrphanTxidsToAsk.clear();
+
         std::vector<std::pair<NodeId, uint256>> expired;
         auto requestable = g_txrequest.GetRequestable(pto->GetId(), current_time, &expired);
         for (const auto& entry : expired) {
