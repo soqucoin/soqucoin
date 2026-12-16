@@ -36,8 +36,7 @@
 #      at the boundary the mempool takes it and the next block holds it.
 #   3. Once the script's lock has passed, a refund whose own lock is one unit
 #      or one second short of the script's, of the other type, or (CSV) carries
-#      the disable flag is refused by the script. Before that the mempool and a
-#      block refuse it as not final, and the script does not run.
+#      the disable flag is refused by the script.
 #   4. The claim-versus-refund replacement of qa/rpc-tests/v6-replacement.py
 #      sections 1 to 4 and 16, for the time form. The rules there read the
 #      transaction's lock time: a refund by CLTV sets one and a refund by CSV
