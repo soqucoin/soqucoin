@@ -237,9 +237,9 @@ is required, as on mainnet and stagenet.
   by no spend that sets a lock time. The refusal is `txn-mempool-conflict`. A
   claim and a refund do not replace each other in turn.
 - The two rules above read the spend's lock time. A refund by
-  `OP_CHECKSEQUENCEVERIFY` sets a lock time of zero, so they do not apply to
-  it. A claim and such a refund replace each other under the fee rules of
-  replacement. A contract whose claim must take a waiting refund's place
+  `OP_CHECKSEQUENCEVERIFY` sets a lock time of zero. The two rules do not
+  apply to it. A claim and such a refund replace each other under the fee
+  rules of replacement. A contract whose claim must take a waiting refund's place
   locks its refund with `OP_CHECKLOCKTIMEVERIFY`.
 - No transaction may spend an output of a waiting version 6 spend that sets a
   lock time. It is refused with `v6-locktime-parent`. Spend a refund's output
