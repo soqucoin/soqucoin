@@ -175,7 +175,7 @@ BOOST_AUTO_TEST_CASE(merkle_root_mutations)
     BOOST_CHECK(!Mutated(block, false));
 
     // Three transactions and the third again: the root is unchanged and the
-    // block is another (CVE-2012-2459).
+    // block is another.
     CMutableTransaction third;
     third.vin.resize(1);
     third.vin[0].prevout = COutPoint(uint256S("33"), 0);
