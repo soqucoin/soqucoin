@@ -281,8 +281,9 @@ is required, as on mainnet and stagenet.
   asked for it. Before, the node lost the transaction until it was sent
   again. Now the node asks that peer once the orphan leaves the pool
   unaccepted. The orphan may be refused or expire. It may be evicted, or
-  leave with its sender. Each announcement brings one request at most. The
-  peer that sent the orphan isn't asked.
+  leave with its sender. Each announcement brings one request at most. A
+  peer whose answer the node dropped meanwhile is asked once more. The peer
+  that sent the orphan isn't asked.
 - A transaction heavier than the standard lane that pays less than the bulk
   rate is refused with `bulk fee not met`. No default template takes it. Its
   sender now learns at broadcast. The node reads its own `-blocklaneweight`
