@@ -66,6 +66,11 @@ BOOST_AUTO_TEST_CASE(mainnet_verification_progress_is_below_one_for_an_old_tip)
     index.nTime = GetTime();
     const double progress = GuessVerificationProgress(data, &index);
     BOOST_CHECK(progress > 0.99999 && progress <= 1.0);
+
+    // A tip dated ahead of the clock, which the future-time allowance lets
+    // in, reads 1 and no more.
+    index.nTime = GetTime() + 60 * 60;
+    BOOST_CHECK_EQUAL(GuessVerificationProgress(data, &index), 1.0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
