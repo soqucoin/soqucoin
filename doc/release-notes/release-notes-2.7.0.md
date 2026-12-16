@@ -219,28 +219,81 @@ is required, as on mainnet and stagenet.
   `0x00` followed by a 1,312-byte key.
 - The mempool prices a version 6 input's sigops with the next block's flags.
   Before, it priced them at zero.
-- A waiting spend of a version 6 output that sets a lock time can be
-  replaced. The fee rules of replacement decide. A spend with a lock time of
-  zero keeps its opt-out. The rule holds while version 6 is active.
+- A waiting spend of a version 6 output that sets a lock time has no opt-out
+  from replacement. Between two spends that set a lock time the fee rules of
+  replacement decide. A spend with a lock time of zero keeps its opt-out. The
+  rule holds while version 6 is active.
+- A transaction that spends a version 6 output is relayed only with that one
+  input. Any other form is refused with `v6-multi-input`. Claim or refund two
+  contract outputs in two transactions. A spend pays its fee from the output
+  it spends. A block may hold another form. After a reorg such a transaction
+  does not return to the mempool.
+- A spend of a version 6 output with a lock time of zero replaces a waiting
+  spend of that output that sets a lock time. The fee comparisons of
+  replacement are not applied. The relay floor and the mempool's minimum fee
+  still apply. A node that holds a refund now takes a claim and relays it. The
+  payer's node then holds the claim. The payer reads the secret there.
+- A waiting spend of a version 6 output with a lock time of zero is replaced
+  by no spend that sets a lock time. The refusal is `txn-mempool-conflict`. A
+  claim and a refund do not replace each other in turn.
+- The two rules above read the spend's lock time. A refund by
+  `OP_CHECKSEQUENCEVERIFY` sets a lock time of zero. The two rules do not
+  apply to it. A claim and such a refund replace each other under the fee
+  rules of replacement. A contract whose claim must take a waiting refund's place
+  locks its refund with `OP_CHECKLOCKTIMEVERIFY`.
+- No transaction may spend an output of a waiting version 6 spend that sets a
+  lock time. It is refused with `v6-locktime-parent`. Spend a refund's output
+  once a block holds the refund. A child of a claim with a lock time of zero
+  is still accepted. After a reorg a spend of a refund's output that the
+  block held does not return to the mempool. One that waited in the mempool
+  stays below the refund until a block, expiry or a restart takes it out, or
+  the refund is replaced: a claim takes the place of both at the relay floor,
+  and a second refund must pay for both.
+- A spend of a version 6 output that sets a lock time is relayed only when
+  its script checked a lock time above zero. A claim sets no lock time. One
+  that sets a lock time is refused with `v6-locktime-unchecked`. The refusal
+  comes after the scripts ran. It counts toward the limit of ten above. A
+  block may hold such a claim. After a reorg it does not return to the
+  mempool.
 - A transaction that conflicts with a waiting version 6 spend must spend that
   output too. One that conflicts through another input is refused with
-  `txn-mempool-conflict-v6-spend-kept`. A transaction that spends two or more
-  version 6 outputs needs a lock time of zero. None of its inputs may signal
-  replacement. Any other form is refused with `v6-multi-input-replaceable`.
-  Send a refund of two contracts as one transaction for each output. Both
-  rules hold while version 6 is active. A peer that sends such a transaction
-  gets no score.
-- A version 6 spend may not spend an output of a mempool transaction. One
-  form is still accepted. The mempool transaction made every version 6 output
-  the spend takes. Any other form is refused with `v6-unconfirmed-input`. A
-  spend below another transaction leaves the mempool when that transaction is
-  replaced. The version 6 output would then have no waiting spend. Pay the fee
-  of a contract spend from the contract amount or a confirmed coin. The rule
-  holds while version 6 is active. A peer that sends such a transaction gets
-  no score.
+  `txn-mempool-conflict-v6-spend-kept`. Such a waiting spend can date from
+  before the version 6 height.
+- The seven rules above hold while version 6 is active. A peer that sends a
+  transaction they refuse gets no score.
+- The rules leave some cases open. A relay rule binds no block producer. A
+  producer that keeps a claim to itself can hold a refund out of its own
+  blocks. So can a producer that takes no refund. A producer that takes a
+  claim with a lock time from its sender can keep a refund out of its own
+  blocks.
+- A block may hold a claim that relay refuses. If that block leaves the
+  chain, the claim does not return to the mempool. The nodes that held the
+  block no longer hold the refund it displaced. The payer's next refund is
+  taken there.
+- A payer that reads blocks alone does not see a waiting claim. From the lock
+  height, read the node's mempool at each block.
+- A node may never be sent the claim. Its peers may all run an earlier
+  release, switch replacement off or set a higher relay floor.
+- A claim below a node's mempool minimum fee is refused there. The refund
+  keeps its place. A claim that pays less than a producer's template asks can
+  wait unmined. The payer's node holds it in that time.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.
+- The orphan pool holds a transaction by its txid. While it holds one, the
+  node ignores every other form of that txid. A copy with a failing witness
+  can be such an orphan. A peer that announces the transaction then isn't
+  asked for it. Before, the node lost the transaction until it was sent
+  again. Now the node asks that peer once the orphan leaves the pool
+  unaccepted. The orphan may be refused or expire. It may be evicted, or
+  leave with its sender. Each announcement brings one request at most. A
+  peer whose answer the node dropped meanwhile is asked once more. The peer
+  that sent the orphan isn't asked.
+- A transaction the node already holds is no longer remembered as refused.
+  While an orphan held a txid, a copy with no witness marked that txid as
+  refused. Nothing had checked the copy. The node then ignored the txid from
+  every peer until the next block. Now only a transaction the node checked
+  and refused is remembered.
 - A transaction heavier than the standard lane that pays less than the bulk
   rate is refused with `bulk fee not met`. No default template takes it. Its
   sender now learns at broadcast. The node reads its own `-blocklaneweight`
@@ -335,9 +388,53 @@ Version rolling is not supported on this chain.
   Before this release each call read the whole chain first.
 - `getprivacystatus` reads the deployment by height, as block validation
   does. When it answers, `latticebp_active` is true.
+- `estimatefee` and `estimatesmartfee` never answer below `-blockmintxfee`.
+  That floor is 0.01 SOQ per kB by default. With no estimate they now answer
+  the floor. They answered -1 before. A client that read -1 often paid the
+  relay fee of 0.001 SOQ per kB. A default template takes a transaction at
+  that rate only in the space it keeps for priority. A node whose floor is
+  zero still answers -1 when it has no estimate and the lane has room.
+- `getblockchaininfo` now reports `verificationprogress` below 1 while a
+  mainnet node syncs. The chain's transaction statistics are pinned at block
+  92,364. A synced node reads below 0.9995 only after about three hours
+  with no new block.
 - `getblockchaininfo` carries `headers_declined`. It counts the headers
   declined since the node started. `getpeerinfo` carries the same count for
   each peer.
+
+### Wallet
+
+- The wallet checks each unencrypted key record when it loads. A record
+  that names one public key and holds another is refused. A record stored
+  without its hash is refused when its private key does not produce its
+  public key. Before this release both loaded, and a payment to such a key
+  could be unspendable. Every record this wallet has written passes. A wallet
+  with a refused record stops at start. `debug.log` then reads `Error reading
+  wallet database: CPrivKey corrupt`. `-salvagewallet` writes a new wallet
+  file without the record and keeps the old file as `wallet.<time>.bak`.
+  An encrypted wallet already checked its keys at unlock.
+
+### Peer-to-peer
+
+- A node that reads its own nonce in an inbound version message drops that
+  connection. The line `connected to self at <address>, disconnecting` is now
+  in the `net` log category. `-debug=net` and `-debug=1` write it. Before,
+  every such connection added the line to `debug.log`.
+- The node writes a log line for some messages it refuses and does not
+  score. These lines are now in the `net` log category. They cover a message
+  header with errors and a wrong checksum. They cover a message that does not
+  parse. They cover a `getblocktxn` or `getdata` request for a block the node
+  does not serve. They cover an invalid header in a `headers` message or a
+  compact block when the refusal adds no score. A refusal that adds a score
+  keeps its line in `debug.log`. The text of each line is unchanged.
+  `-debug=net` and `-debug=1` write them. Before, each such message added its
+  line to `debug.log`. An operator who reads these lines sets `-debug=net`.
+- The line `FAILED peer=` follows every message the node fails to process. It
+  is now in the `net` category for all of them, a message that adds a score
+  included. The line that states the score stays in `debug.log`.
+- A message that fails to parse for any other reason now writes one line in
+  the `net` category. Before, it wrote a block of seven lines to `debug.log`.
+  It wrote the same block to standard error.
 
 ### Fixes
 
@@ -351,6 +448,25 @@ Version rolling is not supported on this chain.
   node kept that block as its tip. It could not reach the chain of most work.
   It now stops there with an error. The mempool size limit also runs on that
   path.
+- `MAX_MONEY` bounds one transaction and the supply has no cap. Several sums
+  of amounts had no check that they fit the amount type. Block validation now
+  refuses a block whose fees do not fit. The reason is
+  `bad-blk-fees-overflow`. A block whose fees plus subsidy do not fit is
+  refused as `bad-blk-reward-overflow`. The largest amount is
+  92,233,720,368.54775807 SOQ. Fewer coins than that exist below block
+  19,000,000. No block before it can reach either refusal. The check adds no
+  limit below that amount and applies at every height. A block's token mint
+  and burn totals get the same check on testnet, regtest and stagenet. Neither
+  token is scheduled on mainnet. A coinbase is one
+  transaction and pays 20 billion SOQ at most. A mempool whose fees passed
+  that with the subsidy made every block template fail. The miner now leaves
+  out a transaction whose fee would carry the coinbase past it. The mempool
+  refuses a transaction whose inputs do not fit as
+  `bad-txns-inputvalues-outofrange`. The fee totals the mempool keeps for a
+  package stop at the largest amount. The fee delta of `prioritisetransaction`
+  is held to 20 billion SOQ either way for one transaction. `getblockstats`
+  reports the largest amount for `total_out` when a block's outputs sum past
+  it.
 
 ### Release signing
 
@@ -402,9 +518,6 @@ Known limitations
   enforced. The block weight limit and the sigop budget bound the verification
   work a block can demand. Peer limits and ban thresholds cover the rest. A fix
   is planned for a later release.
-- `getblockchaininfo` reports `verificationprogress` as 1.0 whatever the sync
-  state. The chain's transaction statistics are not yet pinned. Read
-  `initialblockdownload` instead. Compare `headers` against `blocks` too.
 - The manual pages under `doc/man/` still describe an earlier release.
 
 Credits

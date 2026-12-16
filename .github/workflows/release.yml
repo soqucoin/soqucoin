@@ -141,8 +141,9 @@ jobs:
   # ============================================
   # macOS Builds (Apple Silicon and Intel)
   # Each architecture builds on a runner of that architecture. The binaries
-  # link Homebrew's static archives and load only system libraries, so they
-  # run on a Mac without Homebrew from macOS version macos_min.
+  # link Homebrew's static archives and a Berkeley DB 5.3 built in the job,
+  # and load only system libraries, so they run on a Mac without Homebrew
+  # from macOS version macos_min.
   # ============================================
   build-macos:
     strategy:
@@ -166,6 +167,37 @@ jobs:
         run: |
           brew install automake libtool boost miniupnpc openssl@3 pkg-config libevent zeromq libsodium
 
+      - name: Build Berkeley DB
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+        run: |
+          # The wallet needs Berkeley DB 5.3. Homebrew's berkeley-db@5 has no
+          # static archives, so the job builds the version and source of
+          # depends/packages/bdb.mk, which the Linux and Windows archives use,
+          # with its edits that apply outside Windows. Clang makes an implicit
+          # function declaration and an implicit int errors; configure's tests
+          # were written with both, and would fail.
+          recipe="$GITHUB_WORKSPACE/depends/packages/bdb.mk"
+          version=$(sed -n 's/^$(package)_version=//p' "$recipe")
+          hash=$(sed -n 's/^$(package)_sha256_hash=//p' "$recipe")
+          src="db-$version.NC"
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 5 -o "$src.tar.gz" "https://download.oracle.com/berkeley-db/$src.tar.gz" ||
+            curl --fail --location --retry 5 -o "$src.tar.gz" "https://bitcoincore.org/depends-sources/$src.tar.gz"
+          echo "$hash  $src.tar.gz" | shasum -a 256 -c
+          tar -xzf "$src.tar.gz"
+          cd "$src"
+          sed -i.old 's/__atomic_compare_exchange/__atomic_compare_exchange_db/' src/dbinc/atomic.h
+          sed -i.old 's/atomic_init/atomic_init_db/' src/dbinc/atomic.h src/mp/mp_region.c \
+            src/mp/mp_mvcc.c src/mp/mp_fget.c src/mutex/mut_method.c src/mutex/mut_tas.c
+          cp -f "$GITHUB_WORKSPACE/depends/config.guess" "$GITHUB_WORKSPACE/depends/config.sub" dist/
+          cd build_unix
+          ../dist/configure --prefix="$RUNNER_TEMP/bdb" --disable-shared --enable-cxx --disable-replication \
+            --with-pic CFLAGS="-O2 -Wno-error=implicit-function-declaration -Wno-error=implicit-int" \
+            CXXFLAGS="-O2 -std=c++11"
+          make libdb_cxx-5.3.a libdb-5.3.a
+          make install_lib install_include
+
       - name: Build
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
@@ -180,9 +212,11 @@ jobs:
           done
           ./autogen.sh
           # --disable-shared links the in-tree univalue into the binaries.
-          # libzmq.a calls libsodium, which nothing else names.
-          ./configure --without-gui --disable-tests --disable-bench --disable-wallet --disable-shared \
+          # libzmq.a calls libsodium, which nothing else names. The Berkeley DB
+          # prefix holds static archives only.
+          ./configure --without-gui --disable-tests --disable-bench --disable-shared \
             --with-boost="$(brew --prefix)" --with-boost-libdir="$static_libs" \
+            BDB_CFLAGS="-I$RUNNER_TEMP/bdb/include" BDB_LIBS="-L$RUNNER_TEMP/bdb/lib -ldb_cxx-5.3" \
             LDFLAGS="-L$static_libs" \
             CPPFLAGS="-I$(brew --prefix)/include -I$(brew --prefix openssl@3)/include" \
             LIBS="-lsodium"
@@ -199,8 +233,9 @@ jobs:
           .github/scripts/check-macos-release.sh ${{ matrix.arch }} ${{ matrix.macos_min }} \
             src/soqucoind src/soqucoin-cli
           # configure builds without UPnP, and gives no warning, when it
-          # cannot find miniupnpc; ZMQ is left out only by --disable-zmq.
-          for opt in -upnp -zmqpubhashblock; do
+          # cannot find miniupnpc; ZMQ is left out only by --disable-zmq and
+          # the wallet by --disable-wallet.
+          for opt in -upnp -zmqpubhashblock -disablewallet; do
             if ! src/soqucoind -help | grep -q -- "$opt"; then
               echo "soqucoind -help does not list $opt" >&2
               exit 1

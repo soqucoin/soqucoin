@@ -168,22 +168,30 @@ bool CKey::SignCompact(const uint256& hash, std::vector<unsigned char>& vchSig) 
 
 bool CKey::Load(CPrivKey& privkey, CPubKey& vchPubKey, bool fSkipCheck = false)
 {
-    // If privkey contains both SK and PK (3872 bytes)
+    fValid = false;
+
+    if (vchPubKey.size() != CRYPTO_PUBLICKEYBYTES)
+        return false;
+
     if (privkey.size() == CRYPTO_SECRETKEYBYTES + CRYPTO_PUBLICKEYBYTES) {
-        memcpy(keydata.data(), privkey.data(), privkey.size());
-        fValid = true;
-        return true;
+        // The value carries a public key after the secret key. It must be the
+        // public key the record names.
+        if (memcmp(privkey.data() + CRYPTO_SECRETKEYBYTES, vchPubKey.begin(), CRYPTO_PUBLICKEYBYTES) != 0)
+            return false;
+    } else if (privkey.size() != CRYPTO_SECRETKEYBYTES) {
+        return false;
     }
 
-    // If privkey is just SK (2560 bytes) and we have vchPubKey (1312 bytes)
-    if (privkey.size() == CRYPTO_SECRETKEYBYTES && vchPubKey.size() == CRYPTO_PUBLICKEYBYTES) {
-        memcpy(keydata.data(), privkey.data(), CRYPTO_SECRETKEYBYTES);
-        memcpy(keydata.data() + CRYPTO_SECRETKEYBYTES, vchPubKey.begin(), CRYPTO_PUBLICKEYBYTES);
-        fValid = true;
-        return true;
-    }
+    memcpy(keydata.data(), privkey.data(), CRYPTO_SECRETKEYBYTES);
+    memcpy(keydata.data() + CRYPTO_SECRETKEYBYTES, vchPubKey.begin(), CRYPTO_PUBLICKEYBYTES);
+    fValid = true;
 
-    return false;
+    // fSkipCheck true says the caller verified the hash stored with the
+    // record. Without it the secret key must produce the public key.
+    if (!fSkipCheck && !CheckKeyPair())
+        fValid = false;
+
+    return fValid;
 }
 
 bool CKey::Derive(CKey& keyChild, ChainCode& ccChild, unsigned int nChild, const ChainCode& cc) const

@@ -40,6 +40,14 @@
 # parent as orphans, and when another peer sends that parent one is accepted,
 # the rest are refused as conflicts, and it stays connected.
 #
+# A third kind is counted, at a new tip: the spend of a witness v6 output
+# that sets a lock time by a branch of its script that checks none,
+# v6-locktime-unchecked. The scripts pass and one more run finds no lock-time
+# check. A peer that sends BUDGET + 1 of them gets a reject for each, keeps a
+# ban score of 0, is paused after the last and stays connected; its next one
+# gets no reject; and the spend by the branch that checks the lock time,
+# sent by another peer, is taken.
+#
 
 import hashlib
 import os
@@ -50,7 +58,8 @@ from test_framework.mininode import (COIN, COutPoint, CTransaction, CTxIn, CTxIn
                                      NodeConn, SingleNodeConnCB, mininode_lock, msg_witness_tx, wait_until,
                                      NODE_NETWORK, NODE_WITNESS)
 from test_framework.blocktools import create_block, create_coinbase
-from test_framework.script import CScript, OP_1, OP_6, OP_ENDIF, OP_IF, OP_NOP7
+from test_framework.script import (CScript, OP_1, OP_6, OP_CHECKLOCKTIMEVERIFY, OP_DROP, OP_ELSE, OP_ENDIF, OP_IF,
+                                   OP_NOP7)
 
 DEPLOYMENTS = ['p2wsh_dilithium', 'dilithium_keyhash', 'v6_controlflow']
 HEIGHT = 70
@@ -60,12 +69,17 @@ OP_CHECKDILITHIUMKEYHASH = OP_NOP7
 HEIGHT_REFUSED = CScript([hashlib.sha256(KEY).digest(), OP_CHECKDILITHIUMKEYHASH, OP_1])
 MINIMALIF_REFUSED = CScript([OP_IF, OP_1, OP_ENDIF])
 OP_TRUE_SCRIPT = CScript([OP_1])
+# Two branches that need no signature: OP_1, and a lock height under
+# OP_CHECKLOCKTIMEVERIFY that the chain has passed when the test spends it.
+LOCK_HEIGHT = 50
+TWO_BRANCHES = CScript([OP_IF, OP_1, OP_ELSE, LOCK_HEIGHT, OP_CHECKLOCKTIMEVERIFY, OP_DROP, OP_1, OP_ENDIF])
 ORPHANS = 30
 PLAIN_OUTPUT = CScript([OP_1, b'\x11' * 32])
 VALUE = 10 * COIN
 FEE = COIN
 MANDATORY = (16, b'mandatory-script-verify-flag-failed')
 NON_MANDATORY = (64, b'non-mandatory-script-verify-flag')
+LOCK_TIME_UNCHECKED = (64, b'v6-locktime-unchecked')
 LOG_LINE = "more than %d transactions refused by their scripts with no score" % BUDGET
 PAUSE_LINE = "Pausing transactions from peer=%d until the next block"
 
@@ -110,6 +124,21 @@ def spend(funding, n, script, fee):
     tx.vout.append(CTxOut(funding.vout[n].nValue - fee, script))
     witness = CTxInWitness()
     witness.scriptWitness.stack = [bytes(OP_TRUE_SCRIPT), b'\x00' + b'\x11' * 1312]
+    tx.wit.vtxinwit = [witness]
+    tx.rehash()
+    return tx
+
+
+def two_branch_spend(funding, n, selector, lock_time, fee):
+    """A spend of output n of funding, of TWO_BRANCHES, by the branch the
+    selector names."""
+    tx = CTransaction()
+    tx.nVersion = 2
+    tx.nLockTime = lock_time
+    tx.vin.append(CTxIn(COutPoint(funding.sha256, n), b'', 0xfffffffe))
+    tx.vout.append(CTxOut(funding.vout[n].nValue - fee, PLAIN_OUTPUT))
+    witness = CTxInWitness()
+    witness.scriptWitness.stack = [selector, bytes(TWO_BRANCHES), b'\x00' + b'\x11' * 1312]
     tx.wit.vtxinwit = [witness]
     tx.rehash()
     return tx
@@ -197,12 +226,14 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         node, whitelisting = self.nodes
 
         # Block 1 funds one output of each script for each of the three peers,
-        # and outputs 6 and 7, of OP_1, for the two parents of the orphans.
+        # outputs 6 and 7, of OP_1, for the two parents of the orphans, and
+        # output 8, of the script of two branches.
         tip = node.getblockheader(node.getbestblockhash())
         coinbase = create_coinbase(1)
         coinbase.vout = [CTxOut(VALUE, v6_output(script))
                          for script in (HEIGHT_REFUSED, MINIMALIF_REFUSED) for _ in range(3)]
         coinbase.vout += [CTxOut(VALUE, v6_output(OP_TRUE_SCRIPT)) for _ in range(2)]
+        coinbase.vout += [CTxOut(VALUE, v6_output(TWO_BRANCHES))]
         coinbase.rehash()
         block = create_block(int(tip['hash'], 16), coinbase, max(int(time.time()), tip['mediantime'] + 1))
         block.nVersion = 4
@@ -345,6 +376,40 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         assert_equal(len(pool), 3)
         assert parent.hash in pool and second.hash in pool
         assert_equal(len([c for c in children if c.hash in pool]), 1)
+        assert_equal(self.scores(node), [0, 0, 0, 0])
+
+        # The third kind, at a new tip, where every count starts again. The
+        # relayer sends BUDGET + 1 spends of output 8 by the branch that
+        # checks no lock time, each with a lock time of 1 and its own fee.
+        # Each passes the scripts and is refused by the run after them. The
+        # last pauses the relayer, which stays connected with no score and
+        # no ban. Its next one gets no reject. Another peer's spend by the
+        # branch that checks the lock time is taken.
+        self.mine(1)
+        assert_equal(node.getrawmempool(), [])
+        assert_equal(self.debug_log(0).count(PAUSE_LINE % relayer_id), 0)
+        for i in range(BUDGET + 1):
+            self.relayer.send_copy(two_branch_spend(funding, 8, b'\x01', 1, FEE + i), LOCK_TIME_UNCHECKED)
+        self.relayer.sync_with_ping()
+        with mininode_lock:
+            assert not self.relayer.closed, "the relayer was disconnected past the budget"
+            answered = len(self.relayer.rejects)
+        log = self.debug_log(0)
+        assert_equal(log.count(PAUSE_LINE % relayer_id), 1)
+        assert_equal(log.count("from peer=%d was not accepted: v6-locktime-unchecked" % relayer_id), BUDGET + 1)
+        assert_equal(len(node.getpeerinfo()), 4)
+        assert_equal(self.scores(node), [0, 0, 0, 0])
+        assert_equal(node.listbanned(), [])
+        self.relayer.send_message(msg_witness_tx(two_branch_spend(funding, 8, b'\x01', 1, FEE + BUDGET + 1)))
+        self.relayer.sync_with_ping()
+        with mininode_lock:
+            assert_equal(len(self.relayer.rejects), answered)
+            assert not self.relayer.closed
+        assert_equal(node.getrawmempool(), [])
+        checked = two_branch_spend(funding, 8, b'', LOCK_HEIGHT, FEE)
+        self.parent_sender.send_message(msg_witness_tx(checked))
+        self.parent_sender.sync_with_ping()
+        assert_equal(node.getrawmempool(), [checked.hash])
         assert_equal(self.scores(node), [0, 0, 0, 0])
 
 

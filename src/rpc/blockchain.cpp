@@ -1646,7 +1646,8 @@ static UniValue getblockstats(const JSONRPCRequest& request)
             "  \"outs\": xxxxx,            (numeric) The number of outputs\n"
             "  \"subsidy\": xxxxx,         (numeric) The block subsidy\n"
             "  \"time\": xxxxx,            (numeric) The block time\n"
-            "  \"total_out\": xxxxx,       (numeric) Total amount in all outputs (excluding coinbase and thus reward [ie subsidy + totalfee])\n"
+            "  \"total_out\": xxxxx,       (numeric) Total amount in all outputs (excluding coinbase and thus reward [ie subsidy + totalfee]);\n"
+            "                              9223372036854775807 when the total is larger than that\n"
             "  \"total_size\": xxxxx,      (numeric) Total size of all non-coinbase transactions\n"
             "  \"total_weight\": xxxxx,    (numeric) Total weight of all non-coinbase transactions\n"
             "  \"totalfee\": xxxxx,        (numeric) The fee total\n"
@@ -1761,7 +1762,10 @@ static UniValue getblockstats(const JSONRPCRequest& request)
         }
 
         inputs += tx->vin.size();  // Don't count coinbase's fake input
-        total_out += tx_total_out; // Don't count coinbase reward
+        // Don't count coinbase reward. The outputs of a block have no bound
+        // by supply: the same coins count once for each transaction of a
+        // chain inside the block.
+        total_out = AmountSumSaturated(total_out, tx_total_out);
 
         int64_t tx_size = 0;
         if (do_calculate_size) {
@@ -1809,7 +1813,7 @@ static UniValue getblockstats(const JSONRPCRequest& request)
             }
             maxfee = std::max(maxfee, txfee);
             minfee = std::min(minfee, txfee);
-            totalfee += txfee;
+            totalfee = AmountSumSaturated(totalfee, txfee);
 
             CAmount feerate = tx_size ? txfee / tx_size : 0; // Unit: koinu/byte
             if (do_feerate_percentiles) {
