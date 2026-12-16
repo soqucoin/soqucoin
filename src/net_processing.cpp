@@ -2232,7 +2232,10 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
 
         std::list<CTransactionRef> lRemovedTxn;
 
-        if (!AlreadyHave(inv) && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
+        // A transaction the node already has (recentRejects, the mempool, an
+        // orphan, the coins) is not validated, so nothing refused it.
+        const bool fAlreadyHave = AlreadyHave(inv);
+        if (!fAlreadyHave && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
             mempool.check(pcoinsTip);
 
             // As this version of the transaction was acceptable, we can forget
@@ -2302,9 +2305,14 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // Do not use rejection cache for witness transactions or
                 // witness-stripped transactions, as they can have been malleated.
                 // See https://github.com/bitcoin/bitcoin/issues/8279 for details.
-                assert(recentRejects);
-                recentRejects->insert(tx.GetHash());
-                g_txrequest.ForgetTxHash(tx.GetHash());
+                // A transaction the node already had is not recorded: a copy
+                // with its witness removed would otherwise hide the txid of an
+                // orphan from every announcer until the next block.
+                if (!fAlreadyHave) {
+                    assert(recentRejects);
+                    recentRejects->insert(tx.GetHash());
+                    g_txrequest.ForgetTxHash(tx.GetHash());
+                }
                 if (RecursiveDynamicUsage(*ptx) < 100000) {
                     AddToCompactExtraTransactions(ptx);
                 }
