@@ -21,8 +21,9 @@ env:
   # does not become a path.
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
 
+# Build jobs run third-party build code, so they get a read-only token; only create-release writes.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ============================================
@@ -54,7 +55,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install build tools
         run: |
@@ -101,7 +104,7 @@ jobs:
           tar -czvf soqucoin-${{ env.VERSION }}-${{ matrix.asset }}.tar.gz -C dist .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: soqucoin-${{ matrix.asset }}
           path: soqucoin-*-${{ matrix.asset }}.tar.gz
@@ -114,17 +117,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Download the Linux archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: soqucoin-linux-*
           path: archives
           merge-multiple: true
 
       - name: Set up qemu for the arm64 containers
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: arm64
 
@@ -161,7 +166,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -269,7 +276,7 @@ jobs:
           tar -czvf soqucoin-${{ env.VERSION }}-${{ matrix.asset }}.tar.gz -C dist .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: soqucoin-${{ matrix.asset }}
           path: soqucoin-*-${{ matrix.asset }}.tar.gz
@@ -281,7 +288,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       
       - name: Install dependencies
         run: |
@@ -318,7 +327,7 @@ jobs:
           cd dist && zip -r ../soqucoin-${{ env.VERSION }}-windows-x64.zip .
       
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: soqucoin-windows-x64
           path: soqucoin-*-windows-x64.zip
@@ -330,6 +339,8 @@ jobs:
     # Only a tag publishes; a workflow_dispatch run from a branch publishes
     # nothing.
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
     needs:
       - build-linux
       - smoke-linux
@@ -343,13 +354,14 @@ jobs:
       # doc/release-notes; the repository tracks no archive, so the find below
       # sees nothing new.
       - name: Checkout the release notes
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           sparse-checkout: doc/release-notes
           path: tree
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       
       - name: Flatten artifacts
         run: |
@@ -376,7 +388,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1 (v0.1.15)
         with:
           body_path: release/NOTES.md
           files: |
