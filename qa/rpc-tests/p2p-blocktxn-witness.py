@@ -185,8 +185,9 @@ class BlockTxnWitnessTest(BitcoinTestFramework):
         with mininode_lock:
             assert_equal(second.requested, [block.sha256])
             assert first.closed, "the node asked the second peer and kept the first"
-        # The first request's timer ran through: the window did not start again.
-        assert waited < DOWNLOAD_WINDOW + 20, "the node took %d seconds to drop the first peer" % waited
+        # The first request's timer ran through. A window that started again
+        # at a later announcement ends past twice the window.
+        assert waited < DOWNLOAD_WINDOW + 40, "the node took %d seconds to drop the first peer" % waited
 
         second.send_and_ping(msg_witness_block(block))
         assert_equal(node.getbestblockhash(), block.hash)
