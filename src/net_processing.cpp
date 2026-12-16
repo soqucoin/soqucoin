@@ -88,6 +88,7 @@ struct COrphanTx {
 std::map<uint256, COrphanTx> mapOrphanTransactions GUARDED_BY(cs_main);
 std::map<COutPoint, std::set<std::map<uint256, COrphanTx>::iterator, IteratorComparator>> mapOrphanTransactionsByPrev GUARDED_BY(cs_main);
 void EraseOrphansFor(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+static void EraseOrphanAnnouncer(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 static size_t vExtraTxnForCompactIt = 0;
 static std::vector<std::pair<uint256, CTransactionRef>> vExtraTxnForCompact GUARDED_BY(cs_main);
@@ -360,8 +361,7 @@ void FinalizeNode(NodeId nodeid, bool& fUpdateConnectionTime) {
         mapBlocksInFlight.erase(entry.hash);
     }
     EraseOrphansFor(nodeid);
-    for (auto& entry : mapOrphanTransactions)
-        entry.second.announcers.erase(nodeid);
+    EraseOrphanAnnouncer(nodeid);
     g_txrequest.DisconnectedPeer(nodeid);
 
     nPreferredDownload -= state->fPreferredDownload;
@@ -817,6 +817,13 @@ static void AddOrphanAnnouncer(const uint256& txid, NodeId peer) EXCLUSIVE_LOCKS
         it->second.announcers.insert(peer);
 }
 
+// Takes peer out of every orphan's announcers: at a disconnect and at the pause.
+static void EraseOrphanAnnouncer(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    for (auto& entry : mapOrphanTransactions)
+        entry.second.announcers.erase(peer);
+}
+
 void EraseOrphansFor(NodeId peer)
 {
     int nErased = 0;
@@ -938,9 +945,12 @@ void CountUnscoredScriptRefusal(CNode* pnode)
         LogPrintf("Pausing transactions from peer=%d until the next block: more than %d transactions refused by their scripts with no score\n",
             pnode->GetId(), MAX_UNSCORED_SCRIPT_REFUSALS);
     // The peer keeps its link. Its announcements would hold download slots,
-    // and its orphans would run their scripts: both go, as at a disconnect.
+    // and its orphans would run their scripts: both go, as at a disconnect,
+    // with its place among orphans' announcers and its txids to ask again.
     g_txrequest.DisconnectedPeer(pnode->GetId());
     EraseOrphansFor(pnode->GetId());
+    EraseOrphanAnnouncer(pnode->GetId());
+    state->vOrphanTxidsToAsk.clear();
 }
 
 static void ResetScriptRefusalsAtNewTip()
@@ -1999,7 +2009,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 else if (!fImporting && !fReindex && !IsInitialBlockDownload()) {
                     if (!fAlreadyHave)
                         AddTxAnnouncement(pfrom, inv.hash, current_time);
-                    else if (inv.type == MSG_TX || inv.type == MSG_WITNESS_TX)
+                    else if ((inv.type == MSG_TX || inv.type == MSG_WITNESS_TX) && !IsPausedForScriptRefusals(pfrom))
                         AddOrphanAnnouncer(inv.hash, pfrom->GetId());
                 }
             }
