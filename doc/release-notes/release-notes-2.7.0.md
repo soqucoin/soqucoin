@@ -275,6 +275,11 @@ is required, as on mainnet and stagenet.
 - A transaction refused for a missing witness is no longer remembered as
   refused. The same transaction with its witness is then accepted from another
   peer.
+- A transaction the node already holds is no longer remembered as refused.
+  While an orphan held a txid, a copy with no witness marked that txid as
+  refused. Nothing had checked the copy. The node then ignored the txid from
+  every peer until the next block. Now only a transaction the node checked
+  and refused is remembered.
 - A transaction heavier than the standard lane that pays less than the bulk
   rate is refused with `bulk fee not met`. No default template takes it. Its
   sender now learns at broadcast. The node reads its own `-blocklaneweight`
