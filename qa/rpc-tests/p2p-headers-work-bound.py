@@ -3,9 +3,30 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-from test_framework.mininode import *
+from test_framework.mininode import (
+    CBlockHeader,
+    HeaderAndShortIDs,
+    NODE_NETWORK,
+    NODE_WITNESS,
+    NetworkThread,
+    NodeConn,
+    SingleNodeConnCB,
+    ToHex,
+    msg_block,
+    msg_cmpctblock,
+    msg_headers,
+    wait_until,
+)
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import *
+from test_framework.util import (
+    JSONRPCException,
+    assert_equal,
+    connect_nodes,
+    p2p_port,
+    start_node,
+    stop_node,
+    sync_blocks,
+)
 from test_framework.blocktools import create_block, create_coinbase
 import time
 
@@ -87,7 +108,7 @@ class HeadersWorkBoundTest(BitcoinTestFramework):
             args.append("-maxreorgdepth=288")
         return args
 
-    def setup_network(self):
+    def setup_network(self, split=False):
         # The second node starts in part 7.
         self.nodes = [start_node(0, self.options.tmpdir, self.node_args())]
         self.is_network_split = False
