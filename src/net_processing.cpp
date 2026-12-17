@@ -2975,7 +2975,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             MarkBlockAsReceived(hash, pfrom->GetId());
             // A block nobody asked for meets the bound on stored headers
             // here, before its source is recorded: a declined block leaves
-            // no entry in mapBlockSource, which only BlockChecked erases.
+            // no entry in mapBlockSource.
             unsigned int nDeclined = 0;
             if (!forceProcessing && DeclineHeadersBelowTipWork({pblock->GetBlockHeader()}, nDeclined)) {
                 CountHeadersDeclined(pfrom, nDeclined);
