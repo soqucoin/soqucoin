@@ -14,8 +14,10 @@
 #include "net_processing.h"
 #include "netmessagemaker.h"
 #include "pow.h"
+#include "protocol.h"
 #include "script/sign.h"
 #include "serialize.h"
+#include "streams.h"
 #include "util.h"
 #include "utiltime.h"
 #include "validation.h"
@@ -1467,7 +1469,8 @@ static CTransactionRef UniqueTx(uint32_t n)
     return MakeTransactionRef(tx);
 }
 
-//! Adds count transactions to the mempool and announces each to the peer.
+//! Adds count transactions to the mempool and queues each in the peer's
+//! inventory set.
 static std::vector<CTransactionRef> QueueInMempool(CNode& node, uint32_t first, uint32_t count)
 {
     std::vector<CTransactionRef> txs;
@@ -1489,6 +1492,42 @@ static size_t OneTricklePass(CNode& node, CConnman& connman)
     SendMessages(&node, connman, interruptDummy);
     LOCK(node.cs_inventory);
     return node.setInventoryTxToSend.size();
+}
+
+//! The transaction hashes in the INV messages queued to the peer. A node with
+//! no socket keeps every message in vSendMsg: a header, then the payload if
+//! it is not empty.
+static std::vector<uint256> AnnouncedTxs(CNode& node)
+{
+    std::vector<uint256> hashes;
+    LOCK(node.cs_vSend);
+    for (size_t k = 0; k < node.vSendMsg.size(); k++) {
+        BOOST_REQUIRE_EQUAL(node.vSendMsg[k].size(), (size_t)CMessageHeader::HEADER_SIZE);
+        CDataStream header(node.vSendMsg[k], SER_NETWORK, INIT_PROTO_VERSION);
+        CMessageHeader hdr(Params().MessageStart());
+        header >> hdr;
+        if (hdr.nMessageSize == 0) continue;
+        BOOST_REQUIRE(k + 1 < node.vSendMsg.size());
+        const std::vector<unsigned char>& payload = node.vSendMsg[++k];
+        if (hdr.GetCommand() != NetMsgType::INV) continue;
+        CDataStream body(payload, SER_NETWORK, PROTOCOL_VERSION);
+        std::vector<CInv> vInv;
+        body >> vInv;
+        for (const CInv& inv : vInv)
+            if (inv.type == MSG_TX) hashes.push_back(inv.hash);
+    }
+    return hashes;
+}
+
+//! Checks that the peer was sent expected distinct transactions, each held
+//! by the mempool.
+static void CheckAnnounced(CNode& node, size_t expected)
+{
+    std::vector<uint256> hashes = AnnouncedTxs(node);
+    BOOST_CHECK_EQUAL(hashes.size(), expected);
+    BOOST_CHECK_EQUAL(std::set<uint256>(hashes.begin(), hashes.end()).size(), hashes.size());
+    for (const uint256& hash : hashes)
+        BOOST_CHECK(mempool.exists(hash));
 }
 
 struct InventoryPeer {
@@ -1522,7 +1561,8 @@ BOOST_AUTO_TEST_CASE(entries_gone_from_the_mempool_leave_the_set_in_the_first_pa
     BOOST_CHECK_EQUAL(mempool.size(), 100U);
 
     // 35 of the 100 still held are announced; none of the 200 gone stays.
-    BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 100U - INVENTORY_BROADCAST_MAX);
+    BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 100U - INVENTORY_BROADCAST_TARGET);
+    CheckAnnounced(peer.node, INVENTORY_BROADCAST_TARGET);
     LOCK(peer.node.cs_inventory);
     for (const uint256& hash : peer.node.setInventoryTxToSend)
         BOOST_CHECK(mempool.exists(hash));
@@ -1534,17 +1574,20 @@ BOOST_AUTO_TEST_CASE(a_set_of_a_thousand_or_more_drains_five_more_a_pass_for_eac
     {
         InventoryPeer peer(*connman, 0xa0b0c102);
         QueueInMempool(peer.node, 0, 999);
-        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 999U - INVENTORY_BROADCAST_MAX);
+        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 999U - INVENTORY_BROADCAST_TARGET);
+        CheckAnnounced(peer.node, INVENTORY_BROADCAST_TARGET);
     }
     {
         InventoryPeer peer(*connman, 0xa0b0c103);
         QueueInMempool(peer.node, 0, 1000);
-        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 1000U - INVENTORY_BROADCAST_MAX - 5);
+        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 1000U - INVENTORY_BROADCAST_TARGET - 5);
+        CheckAnnounced(peer.node, INVENTORY_BROADCAST_TARGET + 5);
     }
     {
         InventoryPeer peer(*connman, 0xa0b0c104);
         QueueInMempool(peer.node, 0, 2999);
-        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 2999U - INVENTORY_BROADCAST_MAX - 10);
+        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 2999U - INVENTORY_BROADCAST_TARGET - 10);
+        CheckAnnounced(peer.node, INVENTORY_BROADCAST_TARGET + 10);
     }
 }
 
@@ -1553,14 +1596,65 @@ BOOST_AUTO_TEST_CASE(the_faster_drain_announces_at_most_a_thousand_a_pass)
     mempool.clear();
     InventoryPeer peer(*connman, 0xa0b0c105);
     QueueInMempool(peer.node, 0, 1100);
-    // 200,000 more entries for transactions already gone raise the size
+    // 200,000 more entries, for hashes the mempool never held, raise the size
     // the drain is computed from past the cap (35 + 5 * 201 = 1,040).
     {
         LOCK(peer.node.cs_inventory);
         for (uint32_t n = 0; n < 200000; n++)
             peer.node.setInventoryTxToSend.insert(UniqueTx(1000000 + n)->GetHash());
     }
-    BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 100U);
+    BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 1100U - INVENTORY_BROADCAST_MAX);
+    CheckAnnounced(peer.node, INVENTORY_BROADCAST_MAX);
+}
+
+BOOST_AUTO_TEST_CASE(the_announcement_order_is_a_strict_weak_ordering)
+{
+    mempool.clear();
+    TestMemPoolEntryHelper entry;
+    std::vector<uint256> hashes;
+    // Present: three fee levels of three transactions each (equal sizes), and
+    // a child of the first with the highest fee and two ancestors counted.
+    for (uint32_t n = 0; n < 9; n++) {
+        CTransactionRef tx = UniqueTx(5000 + n);
+        mempool.addUnchecked(tx->GetHash(), entry.Fee(1000 + 1000 * (n / 3)).FromTx(*tx));
+        hashes.push_back(tx->GetHash());
+    }
+    CMutableTransaction child;
+    child.vin.resize(1);
+    child.vin[0].prevout = COutPoint(hashes[0], 0);
+    child.vin[0].scriptSig = CScript() << OP_1;
+    child.vout.resize(1);
+    child.vout[0].nValue = COIN / 2;
+    child.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    mempool.addUnchecked(child.GetHash(), entry.Fee(1000000).FromTx(child));
+    hashes.push_back(child.GetHash());
+    const size_t nPresent = hashes.size();
+    // Missing: never in the mempool.
+    for (uint32_t n = 0; n < 5; n++)
+        hashes.push_back(UniqueTx(9000 + n)->GetHash());
+
+    const size_t N = hashes.size();
+    auto less = [&](size_t a, size_t b) { return mempool.CompareDepthAndScore(hashes[a], hashes[b]); };
+    auto tied = [&](size_t a, size_t b) { return !less(a, b) && !less(b, a); };
+    for (size_t a = 0; a < N; a++) {
+        BOOST_CHECK_MESSAGE(!less(a, a), "irreflexivity fails at " << a);
+        for (size_t b = 0; b < N; b++) {
+            BOOST_CHECK_MESSAGE(!(less(a, b) && less(b, a)), "asymmetry fails at " << a << ", " << b);
+            if (a >= nPresent && b < nPresent)
+                BOOST_CHECK_MESSAGE(less(a, b), "missing " << a << " not before present " << b);
+            for (size_t c = 0; c < N; c++) {
+                if (less(a, b) && less(b, c))
+                    BOOST_CHECK_MESSAGE(less(a, c), "transitivity fails at " << a << ", " << b << ", " << c);
+                if (tied(a, b) && tied(b, c))
+                    BOOST_CHECK_MESSAGE(tied(a, c), "tie transitivity fails at " << a << ", " << b << ", " << c);
+            }
+        }
+    }
+    // The child has the highest fee and more ancestors: it comes after every
+    // other present transaction.
+    for (size_t a = 0; a + 1 < nPresent; a++)
+        BOOST_CHECK(less(a, nPresent - 1));
+    mempool.clear();
 }
 
 BOOST_AUTO_TEST_SUITE_END()
