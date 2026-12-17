@@ -585,7 +585,7 @@ UniValue listbanned(const JSONRPCRequest& request)
     if (request.fHelp || request.params.size() != 0)
         throw runtime_error(
                             "listbanned\n"
-                            "\nList all manually banned IPs/Subnets.\n"
+                            "\nList all manually banned IPs/Subnets and, until they expire, the bans an earlier version set for misbehaviour.\n"
                             "\nExamples:\n"
                             + HelpExampleCli("listbanned", "")
                             + HelpExampleRpc("listbanned", "")

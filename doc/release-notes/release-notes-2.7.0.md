@@ -479,19 +479,26 @@ Version rolling is not supported on this chain.
 - A peer whose ban score reaches `-banscore` is now discouraged. The node
   disconnects it as before and no longer bans its address. The address goes
   into a filter held in memory. The filter keeps at least the last 50,000
-  such addresses and takes about 540 kB. The node opens no connection to a
-  discouraged address. It accepts one inbound while two or more inbound slots
-  are free. When the slots fill, the node evicts that peer before the others
-  it doesn't protect. About one other
-  address in a million also matches the filter and is treated the same way.
-  `listbanned` no longer shows a misbehaving peer. It shows the bans set with
-  `setban` or the GUI. It also shows the bans an earlier release wrote to
-  `banlist.dat` until they expire. `clearbanned` and `setban remove` don't
-  clear a discouraged address. A restart clears them all. `-bantime` now sets
-  the default length of a manual ban only. The log line
-  `BAN THRESHOLD EXCEEDED` now reads `DISCOURAGE THRESHOLD EXCEEDED`. Before,
-  each misbehaving address was banned for 24 hours into a list with no cap.
-  The node read the whole list at every connection.
+  discouragements and takes about 540 kB. An address discouraged twice takes
+  two entries. The node picks no discouraged address for its automatic
+  outbound and feeler connections. `-addnode`, `-connect` and `-seednode`
+  still connect to one. So do the `addnode` RPC and the GUI's peer dialog.
+  The node accepts one inbound from a discouraged address while two or more
+  inbound slots are free. When the slots fill, the node evicts that peer
+  before the others it doesn't protect. About one other address in a million
+  also matches the filter and is treated the same way. A discouraged address can
+  reconnect while slots are free. An operator who wants a repeat offender kept
+  out bans it with `setban`. `listbanned` no longer shows a misbehaving peer.
+  It shows the bans set with `setban` or the GUI. It also shows the bans an
+  earlier release wrote to `banlist.dat` until they expire. Those bans still
+  refuse the address. An operator who wants them gone runs `clearbanned` after
+  the upgrade. It also removes the bans set by hand. `clearbanned` and
+  `setban remove` don't clear a discouraged address. A restart clears every
+  discouraged address. `-bantime` now sets the default length of a manual ban
+  only. The log line `BAN THRESHOLD EXCEEDED` now reads
+  `DISCOURAGE THRESHOLD EXCEEDED`. Before, each misbehaving address was banned
+  for 24 hours into a list with no cap. The node read the whole list at every
+  connection.
 
 ### Fixes
 

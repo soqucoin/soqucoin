@@ -17,7 +17,7 @@
 # node stays on its tip); that peer reorganizing onto the armed node's chain
 # once it is the heavier one; a peer that keeps building on the refused block,
 # whose announcements no longer connect, disconnected by the unconnecting-
-# headers rule (a loopback peer is never banned, only disconnected); the armed
+# headers rule (a loopback peer is never discouraged, only disconnected); the armed
 # node's own blocks at the height; the peer restarted with the rule, keeping
 # the chain it connected without it until a replay of its block files; and
 # the option's bounds.
@@ -226,8 +226,8 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
         #    reply whose chain work reaches the armed node's tip, refuses the
         #    parent again at DoS 0, and counts the announcement under the
         #    unconnecting-headers rule, which scores 20 every tenth and so
-        #    reaches the ban threshold at the fiftieth. The armed node then
-        #    disconnects the peer (local, so never banned) and has not moved.
+        #    reaches -banscore at the fiftieth. The armed node then
+        #    disconnects the peer (local, so never discouraged) and has not moved.
         self.reconnect()
         # The armed node asks each new connection for headers at once. Wait
         # until both replies are in, so that no reply below is answered from

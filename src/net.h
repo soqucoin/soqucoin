@@ -252,14 +252,21 @@ public:
     // between nodes running old code and nodes running
     // new code.
     //
-    // Two lists keep peers away. A ban is set by hand (setban, the GUI): the
-    // address or subnet is never accepted inbound and never connected to
-    // until it expires, and it is kept in banlist.dat. A peer whose score
-    // passes -banscore is discouraged: its address goes into a rolling filter
-    // of fixed size, held in memory only. A discouraged address is accepted
-    // inbound while more than one inbound slot is free, is preferred for
-    // eviction, and is not connected to. The filter cannot be listed or
-    // cleared; old entries roll out as new ones arrive, and a restart empties it.
+    // Two lists keep peers away. A ban is set by hand (setban, the GUI) or
+    // read from a banlist.dat an earlier version wrote, and is kept in
+    // banlist.dat until it expires. Until then an inbound connection from the
+    // address or subnet is refused unless it is whitelisted, and automatic
+    // outbound and feeler connections skip it. A manual connection (-addnode,
+    // -connect, -seednode, the addnode RPC, the GUI) still dials it.
+    // A peer whose score passes -banscore is discouraged: its address goes
+    // into a rolling filter of fixed size, held in memory only, one entry per
+    // discouragement. An inbound connection from a discouraged address is
+    // refused when at most one inbound slot is free, unless it is
+    // whitelisted; a peer accepted from a discouraged address that is not
+    // whitelisted is preferred for eviction. Automatic outbound and feeler
+    // connections skip a discouraged address; a manual connection still
+    // dials it. The filter cannot be listed or cleared; old entries roll out
+    // as new ones arrive, and a restart empties it.
     void Ban(const CNetAddr& netAddr, const BanReason& reason, int64_t bantimeoffset = 0, bool sinceUnixEpoch = false);
     void Ban(const CSubNet& subNet, const BanReason& reason, int64_t bantimeoffset = 0, bool sinceUnixEpoch = false);
     //! Mark netAddr discouraged and disconnect every peer at that address.

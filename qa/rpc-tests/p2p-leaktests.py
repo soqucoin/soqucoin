@@ -69,7 +69,7 @@ class CNodeNoVersionBan(CLazyNode):
         super().__init__()
 
     # send a bunch of veracks without sending a message. This should get us disconnected.
-    # NOTE: implementation-specific check here. Remove if soqucoind ban behavior changes
+    # NOTE: implementation-specific check here. Remove if soqucoind discouragement behavior changes
     def on_open(self, conn):
         super().on_open(conn)
         for i in range(banscore):
@@ -131,7 +131,7 @@ class P2PLeakTest(BitcoinTestFramework):
         #Give the node enough time to possibly leak out a message
         time.sleep(5)
 
-        #This node should have been banned
+        #This node should have been disconnected (loopback, so not discouraged)
         assert(no_version_bannode.connection.state == "closed")
 
         [conn.disconnect_node() for conn in connections]
