@@ -1453,4 +1453,114 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
     BOOST_CHECK(mapOrphanTransactions.empty());
 }
 
+//! A transaction no other test transaction conflicts with: its input spends
+//! an outpoint made from n.
+static CTransactionRef UniqueTx(uint32_t n)
+{
+    CMutableTransaction tx;
+    tx.vin.resize(1);
+    tx.vin[0].prevout = COutPoint(Hash(BEGIN(n), END(n)), 0);
+    tx.vin[0].scriptSig = CScript() << OP_1;
+    tx.vout.resize(1);
+    tx.vout[0].nValue = COIN;
+    tx.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    return MakeTransactionRef(tx);
+}
+
+//! Adds count transactions to the mempool and announces each to the peer.
+static std::vector<CTransactionRef> QueueInMempool(CNode& node, uint32_t first, uint32_t count)
+{
+    std::vector<CTransactionRef> txs;
+    TestMemPoolEntryHelper entry;
+    for (uint32_t n = first; n < first + count; n++) {
+        CTransactionRef tx = UniqueTx(n);
+        mempool.addUnchecked(tx->GetHash(), entry.Fee(1000 + n).FromTx(*tx));
+        node.PushInventory(CInv(MSG_TX, tx->GetHash()));
+        txs.push_back(tx);
+    }
+    return txs;
+}
+
+//! Runs one send pass with the trickle due and returns the set's size after it.
+static size_t OneTricklePass(CNode& node, CConnman& connman)
+{
+    std::atomic<bool> interruptDummy(false);
+    node.nNextInvSend = 0;
+    SendMessages(&node, connman, interruptDummy);
+    LOCK(node.cs_inventory);
+    return node.setInventoryTxToSend.size();
+}
+
+struct InventoryPeer {
+    CNode node;
+    CConnman& connman;
+    InventoryPeer(CConnman& connmanIn, uint32_t addr)
+        : node(id++, NODE_NETWORK, 0, INVALID_SOCKET, CAddress(ip(addr), NODE_NONE), 0, 0, "", true),
+          connman(connmanIn)
+    {
+        node.SetSendVersion(PROTOCOL_VERSION);
+        GetNodeSignals().InitializeNode(&node, connman);
+        node.nVersion = PROTOCOL_VERSION;
+        node.fSuccessfullyConnected = true;
+        node.fRelayTxes = true;
+    }
+    ~InventoryPeer()
+    {
+        bool fUpdateConnectionTime = false;
+        GetNodeSignals().FinalizeNode(node.GetId(), fUpdateConnectionTime);
+        mempool.clear();
+    }
+};
+
+BOOST_AUTO_TEST_CASE(entries_gone_from_the_mempool_leave_the_set_in_the_first_pass)
+{
+    mempool.clear();
+    InventoryPeer peer(*connman, 0xa0b0c101);
+    QueueInMempool(peer.node, 0, 100);
+    for (const CTransactionRef& tx : QueueInMempool(peer.node, 100, 200))
+        mempool.removeRecursive(*tx);
+    BOOST_CHECK_EQUAL(mempool.size(), 100U);
+
+    // 35 of the 100 still held are announced; none of the 200 gone stays.
+    BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 100U - INVENTORY_BROADCAST_MAX);
+    LOCK(peer.node.cs_inventory);
+    for (const uint256& hash : peer.node.setInventoryTxToSend)
+        BOOST_CHECK(mempool.exists(hash));
+}
+
+BOOST_AUTO_TEST_CASE(a_set_of_a_thousand_or_more_drains_five_more_a_pass_for_each_thousand)
+{
+    mempool.clear();
+    {
+        InventoryPeer peer(*connman, 0xa0b0c102);
+        QueueInMempool(peer.node, 0, 999);
+        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 999U - INVENTORY_BROADCAST_MAX);
+    }
+    {
+        InventoryPeer peer(*connman, 0xa0b0c103);
+        QueueInMempool(peer.node, 0, 1000);
+        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 1000U - INVENTORY_BROADCAST_MAX - 5);
+    }
+    {
+        InventoryPeer peer(*connman, 0xa0b0c104);
+        QueueInMempool(peer.node, 0, 2999);
+        BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 2999U - INVENTORY_BROADCAST_MAX - 10);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(the_faster_drain_announces_at_most_a_thousand_a_pass)
+{
+    mempool.clear();
+    InventoryPeer peer(*connman, 0xa0b0c105);
+    QueueInMempool(peer.node, 0, 1100);
+    // 200,000 more entries for transactions already gone raise the size
+    // the drain is computed from past the cap (35 + 5 * 201 = 1,040).
+    {
+        LOCK(peer.node.cs_inventory);
+        for (uint32_t n = 0; n < 200000; n++)
+            peer.node.setInventoryTxToSend.insert(UniqueTx(1000000 + n)->GetHash());
+    }
+    BOOST_CHECK_EQUAL(OneTricklePass(peer.node, *connman), 100U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
