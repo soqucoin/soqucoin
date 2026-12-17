@@ -2964,6 +2964,8 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             return true;
         }
 
+        bool fHadSource = false;
+        std::pair<NodeId, bool> sourceBefore;
         {
             LOCK(cs_main);
             // Also always process if we requested the block explicitly, as we may
@@ -2986,7 +2988,13 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             // The record names the sender of this copy, whatever record the
             // hash had: a block that is stored and not connected keeps the
             // record of the peer it came from, and ProcessNewBlock judges the
-            // copy at hand, whose AuxPoW proof may be another.
+            // copy at hand, whose AuxPoW proof may be another. The record the
+            // hash had is put back below.
+            std::map<uint256, std::pair<NodeId, bool>>::iterator itSource = mapBlockSource.find(hash);
+            if (itSource != mapBlockSource.end()) {
+                fHadSource = true;
+                sourceBefore = itSource->second;
+            }
             mapBlockSource[hash] = std::make_pair(pfrom->GetId(), true);
         }
         bool fNewBlock = false;
@@ -2999,10 +3007,21 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             // refused the block and BlockChecked erased the record of its
             // source, or the block was passed over (the node holds it, or did
             // not ask for it and has no use for it) and BlockChecked did not
-            // run. The record goes in both cases: kept, it would charge this
-            // peer for a later copy of the block from another peer.
+            // run. This peer's record goes in both cases: kept, it would
+            // charge this peer for a later copy of the block from another
+            // peer. A block that is stored and has not been connected yet
+            // gets back the record it had: the peer it came from answers for
+            // it when it is connected.
             LOCK(cs_main);
-            mapBlockSource.erase(hash);
+            BlockMap::iterator mi = mapBlockIndex.find(hash);
+            const bool fAwaitsConnect = mi != mapBlockIndex.end() &&
+                                        (mi->second->nStatus & BLOCK_HAVE_DATA) &&
+                                        !(mi->second->nStatus & BLOCK_FAILED_MASK) &&
+                                        !mi->second->IsValid(BLOCK_VALID_SCRIPTS);
+            if (fHadSource && fAwaitsConnect)
+                mapBlockSource[hash] = sourceBefore;
+            else
+                mapBlockSource.erase(hash);
         }
         {
             // Once the block is stored, a request for it held by another
