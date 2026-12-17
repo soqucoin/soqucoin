@@ -2989,6 +2989,17 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         ProcessNewBlock(chainparams, pblock, forceProcessing, &fNewBlock);
         if (fNewBlock)
             pfrom->nLastBlockTime = GetTime();
+        else {
+            // AcceptBlock sets fNewBlock once it has decided to check and
+            // store the block. Left unset, either a check ahead of that
+            // refused the block and BlockChecked erased the record of its
+            // source, or the block was passed over (the node holds it, or did
+            // not ask for it and has no use for it) and BlockChecked did not
+            // run. The record goes in both cases: kept, it would charge this
+            // peer for a later copy of the block from another peer.
+            LOCK(cs_main);
+            mapBlockSource.erase(hash);
+        }
         {
             // Once the block is stored, a request for it held by another
             // peer has nothing left to fetch. fNewBlock does not say so: it
