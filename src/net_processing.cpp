@@ -58,11 +58,14 @@ static constexpr int32_t MAX_PEER_TX_IN_FLIGHT = 100;
  * Maximum number of transactions to consider for requesting, per peer.
  *
  * It provides a reasonable DoS limit to per-peer memory usage spent on
- * announcements, while covering peers continuously sending INVs at the maximum
- * rate for several minutes (see INVENTORY_BROADCAST_MAX), while not receiving
- * the actual transaction (from any peer) in response to requests for them.
+ * announcements, while covering peers continuously sending INVs at the base
+ * rate (by our own policy, see INVENTORY_BROADCAST_PER_SECOND) for several
+ * minutes, while not receiving the actual transaction (from any peer) in
+ * response to requests for them.
  */
 static constexpr int32_t MAX_PEER_TX_ANNOUNCEMENTS = 5000;
+static_assert(INVENTORY_BROADCAST_MAX >= INVENTORY_BROADCAST_TARGET, "INVENTORY_BROADCAST_MAX too low");
+static_assert(INVENTORY_BROADCAST_MAX <= MAX_PEER_TX_ANNOUNCEMENTS, "INVENTORY_BROADCAST_MAX too high");
 /** How many microseconds to delay requesting transactions from inbound peers */
 static constexpr int64_t NONPREF_PEER_TX_DELAY = 2 * 1000000; // 2 seconds
 /** How many microseconds to delay requesting transactions from overloaded peers */
@@ -3708,7 +3711,7 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         std::vector<CInv> vInv;
         {
             LOCK(pto->cs_inventory);
-            vInv.reserve(std::max<size_t>(pto->vInventoryBlockToSend.size(), INVENTORY_BROADCAST_MAX));
+            vInv.reserve(std::max<size_t>(pto->vInventoryBlockToSend.size(), INVENTORY_BROADCAST_TARGET));
 
             // Add blocks
             BOOST_FOREACH(const uint256& hash, pto->vInventoryBlockToSend) {
@@ -3788,7 +3791,9 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
                 // especially since we have many peers and some will draw much shorter delays.
                 unsigned int nRelayedTransactions = 0;
                 LOCK(pto->cs_filter);
-                while (!vInvTx.empty() && nRelayedTransactions < INVENTORY_BROADCAST_MAX) {
+                size_t broadcast_max{INVENTORY_BROADCAST_TARGET + (pto->setInventoryTxToSend.size()/1000)*5};
+                broadcast_max = std::min<size_t>(INVENTORY_BROADCAST_MAX, broadcast_max);
+                while (!vInvTx.empty() && nRelayedTransactions < broadcast_max) {
                     // Fetch the top element from the heap
                     std::pop_heap(vInvTx.begin(), vInvTx.end(), compareInvMempoolOrder);
                     std::set<uint256>::iterator it = vInvTx.back();
