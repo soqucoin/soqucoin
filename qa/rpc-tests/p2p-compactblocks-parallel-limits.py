@@ -38,7 +38,11 @@
 # 8. Three peers hold one block's requests and none answers. All three are
 #    dropped when one download window has passed (50 seconds on regtest), not
 #    later; another peer then completes the block.
-# 9. When the last peer has left, the node is up: it checks its download
+# 9. A peer holds the second request for one block and then the first for
+#    the next. Its reply for the former does not match. The window of the
+#    latter keeps its start: the peer is dropped 50 seconds after its first
+#    request.
+# 10. When the last peer has left, the node is up: it checks its download
 #    counters at that point.
 #
 
@@ -485,7 +489,35 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.now_the_tip(block)
         self.check_in_flight({})
 
-        # 9. The last peer leaves and the node is up.
+        # 9. A reply that does not match starts no new window. i1 holds the
+        # second request for one block, then the first request for the next.
+        below, announce_below, answer_below = self.block_under_test()
+        tx = self.spend()
+        above = self.build_block([tx], prev=below.sha256, height=self.height + 1)
+        started = time.time()
+        assert self.asked(i3, below, announce_below)
+        assert self.asked(i1, below, announce_below)
+        assert self.asked(i1, above, self.announcement(above))
+        self.check_in_flight({i3: [1], i1: [1, 2]})
+        time.sleep(DOWNLOAD_WINDOW // 2)
+        malleated = copy.deepcopy(below.vtx[1])
+        malleated.wit.vtxinwit[0].scriptWitness.stack = [b'\x00\x01']
+        malleated.rehash()
+        assert not self.asked(i1, below, self.answer(below, [malleated]))
+        self.check_in_flight({i3: [1], i1: [2]})
+        self.check_not_scored([i1, i3])
+        # With i3 gone, i1 holds the one counted request: its window is 50
+        # seconds from its first request. From the reply it would be 75.
+        self.leaves(i3)
+        latest = started + DOWNLOAD_WINDOW + 15
+        while not i1.closed and time.time() < latest:
+            time.sleep(0.05)
+        assert i1.closed, "a reply that did not match gave the peer's other download a new window"
+        assert time.time() - started > DOWNLOAD_WINDOW - 2, "the peer was dropped before the download window passed"
+        self.peers.remove(i1)
+        assert wait_until(lambda: len(node.getpeerinfo()) == len(self.peers), timeout=10)
+
+        # 10. The last peer leaves and the node is up.
         self.check_not_scored(self.peers)
         for peer in list(self.peers):
             self.leaves(peer)

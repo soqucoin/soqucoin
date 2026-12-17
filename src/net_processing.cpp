@@ -2845,7 +2845,12 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                     // A second or a third request ends here, with no score:
                     // a collision is an honest outcome. This peer is not
                     // asked for the full block; the older requests stand.
+                    // The reply completed nothing, so the window of this
+                    // peer's other downloads keeps its start.
+                    CNodeState* nodestate = State(pfrom->GetId());
+                    const int64_t nDownloadingSince = nodestate->nDownloadingSince;
                     MarkBlockAsReceived(resp.blockhash, pfrom->GetId());
+                    nodestate->nDownloadingSince = nDownloadingSince;
                     LogPrint("net", "Peer %d sent us block transactions that do not complete a block in flight from another peer\n", pfrom->id);
                     return true;
                 }
