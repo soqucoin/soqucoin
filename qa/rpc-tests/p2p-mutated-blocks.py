@@ -10,34 +10,50 @@
 # transactions, their witnesses, and the AuxPoW proof.
 #
 # Node 0 is under test. Node 1 mines the merge-mined block of case C and is
-# never connected to node 0. Each case has a first peer, from which the block
-# is in flight, and a second peer that sends the changed copy.
+# never connected to node 0; it whitelists the one peer of case W. Each case
+# has a first peer, from which the block is in flight, and other peers that
+# send copies.
 #
 # A. The first peer announces a block by cmpctblock and the node asks it for
 #    the one transaction it lacks. The second peer sends the block with that
 #    transaction changed, so the merkle root no longer matches.
 # B. As A, with the transaction's witness changed: the merkle root matches and
 #    the witness commitment does not.
+# E. The first peer announces a block by headers and the node asks it for the
+#    block. The second peer sends the block as it is.
+# F. As E, for a block beside the tip, with the tip's work: the node stores
+#    such a block only because it asked for it.
+# W. On node 1 a whitelisted peer announces a block, is asked for it and
+#    sends a copy with a changed transaction. A whitelisted peer stays
+#    connected whatever its score.
 # C. The first peer announces a merge-mined block by headers and the node asks
-#    it for the block. The second peer sends the block with its AuxPoW proof
+#    it for the block. The third peer sends the block with a transaction
+#    changed. The second peer then sends the block with its AuxPoW proof
 #    changed: the transactions are the block's own.
 # D. One peer sends a valid block whose previous block the node does not
 #    have. The check for a mutated block reads the witness rule from the
 #    previous block, so it waits for a block that connects.
-# E. The first peer announces a block by headers and the node asks it for the
-#    block. The second peer sends the block as it is.
 #
-# Covered for each case: the block is still in flight from the first peer
-# after the copy, and the node has not asked that peer for it again; the
-# sender of the copy is refused with the reason and the score the copy earns
-# (100 and a disconnection in A and B, 50 in C); the first peer's answer then
-# makes the block the tip. In A and B the copy is refused by the check for a
-# mutated block, which the node's log names, and does not reach block
-# validation. In D the block is handled as it was before the check existed:
-# the sender scores 10 for a block that does not connect and stays, and the
-# block becomes the tip once its previous block has come. In E the block
-# becomes the tip, the second peer scores nothing, and the request the first
-# peer held is cleared: nothing is left to fetch.
+# Covered in A, B and C: the block is still in flight from the first peer
+# after each copy, and the node has not asked that peer for it again; the
+# sender of a copy is refused with the reason and the score the copy earns
+# (100 and a disconnection for changed transactions or witnesses, 50 for a
+# changed proof); the first peer's answer then makes the block the tip. A copy
+# with changed transactions or witnesses is refused by the check for a mutated
+# block, which the node's log names, and does not reach block validation. In A
+# and B a third peer sends the same copy once the block is the tip and is
+# refused as the second was: block validation passes over a block the node
+# holds, and the check does not. In C the refusal of the third peer's copy
+# leaves no record of that peer as the block's source: the changed proof is
+# charged to the peer that sent it.
+#
+# In E the block becomes the tip, the second peer scores nothing, and the
+# request the first peer held is cleared: nothing is left to fetch. In F the
+# block is stored beside the tip and the first peer's request is cleared. In W
+# the peer's own request is cleared by its copy, so the node asks it again. In
+# D the block is handled as it was before the check existed: the sender scores
+# 10 for a block that does not connect and stays, and the block becomes the
+# tip once its previous block has come.
 #
 # Every case runs, and the test fails at its end if any of them did.
 #
@@ -131,15 +147,19 @@ class MutatedBlocksTest(BitcoinTestFramework):
         # -bind=127.0.0.1 makes the peers' address a local one, which the node
         # disconnects and does not ban, so one scored peer does not close the others.
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir,
-                                 [["-bind=127.0.0.1", "-debug=net"], ["-bind=127.0.0.1"]])
+                                 [["-bind=127.0.0.1", "-debug=net"], ["-bind=127.0.0.1", "-whitelist=127.0.0.1"]])
         self.first = {}
         self.second = {}
-        for case in "ABCE":
+        self.third = {}
+        for case in "ABCEF":
             self.first[case] = self.connect()
             self.second[case] = self.connect()
+        for case in "ABC":
+            self.third[case] = self.connect()
         self.first["D"] = self.connect()
+        self.first["W"] = self.connect(1)
         NetworkThread().start()
-        for peer in list(self.first.values()) + list(self.second.values()):
+        for peer in list(self.first.values()) + list(self.second.values()) + list(self.third.values()):
             peer.wait_for_verack()
             # Version 2 compact blocks, the witness form, without asking the
             # node to announce by them.
@@ -148,23 +168,24 @@ class MutatedBlocksTest(BitcoinTestFramework):
             sendcmpct.announce = False
             peer.send_and_ping(sendcmpct)
 
-    def connect(self):
+    def connect(self, node=0):
         peer = Peer()
-        peer.add_connection(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], peer,
+        peer.add_connection(NodeConn('127.0.0.1', p2p_port(node), self.nodes[node], peer,
                                      services=NODE_NETWORK | NODE_WITNESS))
         return peer
 
-    def peer_info(self, peer):
+    def peer_info(self, peer, node=0):
         port = peer.connection.socket.getsockname()[1]
-        found = [info for info in self.nodes[0].getpeerinfo() if info["addr"].endswith(":%d" % port)]
+        found = [info for info in self.nodes[node].getpeerinfo() if info["addr"].endswith(":%d" % port)]
         assert_equal(len(found), 1)
         return found[0]
 
-    def build_block(self, txs=()):
-        coinbase = create_coinbase(self.height + 1)
+    def build_block(self, txs=(), beside_tip=False):
+        """A block on the tip, or one on the tip's previous block."""
+        coinbase = create_coinbase(self.height if beside_tip else self.height + 1)
         coinbase.vout[0].scriptPubKey = ANYONE_CAN_SPEND
         coinbase.rehash()
-        block = create_block(self.tip, coinbase, self.block_time)
+        block = create_block(self.previous_tip if beside_tip else self.tip, coinbase, self.block_time)
         block.vtx.extend(txs)
         add_witness_commitment(block)
         block.solve()
@@ -179,6 +200,7 @@ class MutatedBlocksTest(BitcoinTestFramework):
 
     def accept(self, block):
         self.submit(block.hash, block.serialize(with_witness=True))
+        self.previous_tip = self.tip
         self.tip = block.sha256
         self.height += 1
         self.block_time += 1
@@ -207,7 +229,8 @@ class MutatedBlocksTest(BitcoinTestFramework):
 
     def compact_case(self, case, reason, change):
         """A and B: a block whose reconstruction waits for one transaction from
-        the first peer, and a copy from the second peer that change() made."""
+        the first peer, and a copy that change() made, from the second peer
+        while the block is in flight and from the third once it is stored."""
         node = self.nodes[0]
         first, second = self.first[case], self.second[case]
         tx = self.spend(self.coinbases.pop(0))
@@ -241,20 +264,33 @@ class MutatedBlocksTest(BitcoinTestFramework):
             answer.block_transactions = BlockTransactions(block.sha256, [tx])
             first.send_and_ping(answer)
             assert_equal(node.getbestblockhash(), block.hash)
+
+            # The node holds the block now. The same copy from a peer that
+            # was asked for nothing is refused as it was.
+            third = self.third[case]
+            third.send_message(msg_witness_block(mutated))
+            third.wait_for_reject(reason)
+            third.wait_for_close()
+            assert_equal(node.getbestblockhash(), block.hash)
         finally:
             self.accept(block)
 
-    def proof_case(self):
-        """C: a merge-mined block in flight from the first peer, and a copy
-        from the second peer with another AuxPoW proof."""
-        node, miner = self.nodes
-        first, second = self.first["C"], self.second["C"]
+    def mine_merge_mined(self):
+        """Node 1 mines a block with an AuxPoW proof and keeps it to itself."""
+        miner = self.nodes[1]
         template = miner.getauxblock()
         proof = scrypt_auxpow.computeAuxpowWithChainId(template["hash"], scrypt_auxpow.reverseHex(template["target"]),
                                                        "00", True)
         assert miner.getauxblock(template["hash"], proof)
-        blockhash = template["hash"]
-        raw = hex_str_to_bytes(miner.getblock(blockhash, False))
+        return template["hash"], hex_str_to_bytes(miner.getblock(template["hash"], False))
+
+    def proof_case(self):
+        """C: a merge-mined block in flight from the first peer, a copy from
+        the third peer with a changed transaction, and a copy from the second
+        peer with another AuxPoW proof."""
+        node = self.nodes[0]
+        first, second, third = self.first["C"], self.second["C"], self.third["C"]
+        blockhash, raw = self.mine_merge_mined()
         try:
             proof_end, index_at = auxpow_layout(raw)
             assert proof_end > 80, "the miner's block carries no AuxPoW proof, so the case tests nothing"
@@ -263,8 +299,16 @@ class MutatedBlocksTest(BitcoinTestFramework):
                 assert_equal(first.requested, [int(blockhash, 16)])
             assert_equal(self.peer_info(first)["inflight"], [self.height + 1])
 
+            # The block ends with the lock time of its last transaction.
+            third.send_message(msg_generic(b"block", raw[:-1] + bytes([raw[-1] ^ 1])))
+            third.wait_for_reject(b"bad-txnmrklroot")
+            third.wait_for_close()
+            self.assert_request_kept(first, [int(blockhash, 16)])
+
             # The index of the parent block's coinbase must be 0. The header
-            # and the transactions stay the block's own.
+            # and the transactions stay the block's own. The reject message
+            # and the score go to the sender of this copy: the refusal above
+            # left no record of the third peer as the block's source.
             assert_equal(raw[index_at:index_at + 4], b"\x00" * 4)
             changed = raw[:index_at] + b"\x01\x00\x00\x00" + raw[index_at + 4:]
             second.send_message(msg_generic(b"block", changed))
@@ -275,7 +319,10 @@ class MutatedBlocksTest(BitcoinTestFramework):
 
             self.assert_request_kept(first, [int(blockhash, 16)])
             assert node.getbestblockhash() != blockhash
-            assert_equal([line for line in self.log_lines(blockhash) if "mutated block" in line], [])
+            # The log names the third peer's copy as mutated and no other.
+            refused = [line for line in self.log_lines(blockhash) if "mutated block" in line]
+            assert_equal(len(refused), 1)
+            assert "bad-txnmrklroot" in refused[0], refused[0]
 
             first.send_and_ping(msg_generic(b"block", raw))
             assert_equal(node.getbestblockhash(), blockhash)
@@ -303,6 +350,66 @@ class MutatedBlocksTest(BitcoinTestFramework):
             assert_equal(self.peer_info(second)["banscore"], 0)
             first.sync_with_ping()
             assert_equal(self.peer_info(first)["inflight"], [])
+        finally:
+            self.accept(block)
+
+    def beside_tip_case(self):
+        """F: a block beside the tip, in flight from the first peer, comes
+        whole from the second. A block without more work than the tip is
+        stored only when the node asked for it, whichever peer it asked."""
+        node = self.nodes[0]
+        first, second = self.first["F"], self.second["F"]
+        tip = node.getbestblockhash()
+        block = self.build_block(beside_tip=True)
+        headers = msg_headers()
+        headers.headers = [CBlockHeader(block)]
+        first.send_and_ping(headers)
+        with mininode_lock:
+            assert_equal(first.requested, [block.sha256])
+        assert_equal(self.peer_info(first)["inflight"], [self.height])
+
+        def status():
+            return [entry["status"] for entry in node.getchaintips() if entry["hash"] == block.hash]
+        assert_equal(status(), ["headers-only"])
+        second.send_and_ping(msg_witness_block(block))
+        assert_equal(status(), ["valid-headers"])
+        assert_equal(node.getbestblockhash(), tip)
+        with mininode_lock:
+            assert_equal(second.rejects, [])
+        assert_equal(self.peer_info(second)["banscore"], 0)
+        first.sync_with_ping()
+        assert_equal(self.peer_info(first)["inflight"], [])
+
+    def whitelisted_case(self):
+        """W: the peer a block is in flight from sends a changed copy and
+        stays connected. Its request is cleared with the copy, so the node
+        asks it for the block again."""
+        node = self.nodes[1]
+        peer = self.first["W"]
+        block = self.build_block()
+        try:
+            headers = msg_headers()
+            headers.headers = [CBlockHeader(block)]
+            peer.send_and_ping(headers)
+            with mininode_lock:
+                assert_equal(peer.requested, [block.sha256])
+            assert_equal(self.peer_info(peer, 1)["inflight"], [self.height + 1])
+
+            mutated = copy.deepcopy(block)
+            mutated.vtx[0].nLockTime += 1
+            mutated.vtx[0].rehash()
+            assert_equal(mutated.rehash(), block.sha256)
+            peer.send_message(msg_witness_block(mutated))
+            peer.wait_for_reject(b"bad-txnmrklroot")
+            peer.sync_with_ping()
+            peer.sync_with_ping()
+            assert not peer.closed
+            with mininode_lock:
+                assert_equal(peer.requested, [block.sha256, block.sha256])
+            assert_equal(self.peer_info(peer, 1)["inflight"], [self.height + 1])
+
+            peer.send_and_ping(msg_witness_block(block))
+            assert_equal(node.getbestblockhash(), block.hash)
         finally:
             self.accept(block)
 
@@ -361,6 +468,8 @@ class MutatedBlocksTest(BitcoinTestFramework):
         for case, run in (("A", lambda: self.compact_case("A", b"bad-txnmrklroot", change_version)),
                           ("B", lambda: self.compact_case("B", b"bad-witness-merkle-match", change_witness)),
                           ("E", self.stored_case),
+                          ("F", self.beside_tip_case),
+                          ("W", self.whitelisted_case),
                           ("C", self.proof_case),
                           ("D", self.orphan_case)):
             try:
