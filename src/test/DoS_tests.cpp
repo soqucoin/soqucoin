@@ -132,6 +132,31 @@ BOOST_AUTO_TEST_CASE(DoS_bantime)
     BOOST_CHECK(!connman->IsBanned(addr));
 }
 
+BOOST_AUTO_TEST_CASE(misbehaviour_from_many_addresses_leaves_the_ban_map_bounded)
+{
+    std::atomic<bool> interruptDummy(false);
+    connman->ClearBanned();
+
+    const uint32_t nAddresses = 100000;
+    for (uint32_t i = 0; i < nAddresses; i++) {
+        CAddress addr(ip(htonl(0x0b000000 | i)), NODE_NONE); // 11.0.0.0/8, one address each
+        CNode node(id++, NODE_NETWORK, 0, INVALID_SOCKET, addr, i, i, "", true);
+        node.SetSendVersion(PROTOCOL_VERSION);
+        GetNodeSignals().InitializeNode(&node, *connman);
+        node.nVersion = 1;
+        node.fSuccessfullyConnected = true;
+        Misbehaving(node.GetId(), 100);
+        SendMessages(&node, *connman, interruptDummy);
+        BOOST_REQUIRE(node.fDisconnect);
+        bool fUpdateConnectionTime = false;
+        GetNodeSignals().FinalizeNode(node.GetId(), fUpdateConnectionTime);
+    }
+
+    banmap_t banmap;
+    connman->GetBanned(banmap);
+    BOOST_CHECK_EQUAL(banmap.size(), 0U);
+}
+
 BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_three_that_ran_the_scripts)
 {
     CValidationState valid;
