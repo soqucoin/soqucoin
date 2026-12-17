@@ -46,7 +46,6 @@
 #    counters at that point.
 #
 
-import asyncore
 import copy
 import itertools
 import logging
@@ -54,11 +53,14 @@ import socket
 import time
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, bytes_to_hex_str, p2p_port, start_nodes
+# asyncore is taken from mininode. Imported here by name, Python 3.10 and 3.11
+# write a deprecation warning to stderr, and the test runner fails a test that
+# writes there.
 from test_framework.mininode import (BlockTransactions, CBlockHeader, CTxInWitness, HeaderAndShortIDs, NetworkThread,
                                      NodeConn, P2PHeaderAndShortWitnessIDs, PrefilledTransaction, SingleNodeConnCB,
                                      mininode_lock, mininode_socket_map, msg_cmpctblock, msg_headers, msg_sendcmpct,
                                      msg_version, msg_witness_block, msg_witness_blocktxn, wait_until, NODE_NETWORK,
-                                     NODE_WITNESS)
+                                     NODE_WITNESS, asyncore)
 from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase, create_transaction
 from test_framework.script import CScript, OP_12
 
