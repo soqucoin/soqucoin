@@ -618,9 +618,10 @@ bool IsWitnessCommitmentExpected(const CBlockIndex* pindexPrev);
 /** Whether the transactions of a block are other than the ones its header
  *  commits to: the merkle root does not match or the tree repeats a pair, the
  *  witnesses do not match the coinbase's witness commitment, or a block with
- *  no coinbase holds a 64-byte transaction. Each refusal is one that CheckBlock
- *  or ContextualCheckBlock makes for the same block, so a block those two
- *  accept is never mutated. fExpectWitnessCommitment is
+ *  no coinbase holds a 64-byte transaction. Every block refused here is one
+ *  that CheckBlock or ContextualCheckBlock refuses, though they may name
+ *  another reason first, so a block those two accept is never mutated.
+ *  fExpectWitnessCommitment is
  *  IsWitnessCommitmentExpected for the block's previous block. state takes
  *  the reject reason. The proof of work and the AuxPoW proof are not read. */
 bool IsBlockMutated(const CBlock& block, bool fExpectWitnessCommitment, CValidationState& state);

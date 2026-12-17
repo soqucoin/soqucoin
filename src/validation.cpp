@@ -7765,8 +7765,11 @@ bool IsWitnessCommitmentExpected(const CBlockIndex* pindexPrev)
 
 bool IsBlockMutated(const CBlock& block, bool fExpectWitnessCommitment, CValidationState& state)
 {
-    // Every refusal carries the score, the reject reason and the corruption
-    // mark that CheckBlock or ContextualCheckBlock gives the same finding.
+    // Every refusal scores 100 and carries the reject reason that CheckBlock
+    // or ContextualCheckBlock gives the same finding. Every refusal carries
+    // the corruption mark too, bad-cb-missing included, which CheckBlock gives
+    // without it: a refusal here is of this copy and says nothing of the
+    // block its header names.
     const auto refuse = [&state](const char* reason, const std::string& detail) {
         state.DoS(100, false, REJECT_INVALID, reason, true, detail);
         return true;
@@ -8161,8 +8164,8 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state, const CB
     //   {0xaa, 0x21, 0xa9, 0xed}, and the following 32 bytes are SHA256^2(witness root, witness nonce). In case there are
     //   multiple, the last one is used.
     // IsBlockMutated makes the same three refusals under the condition of
-    // IsWitnessCommitmentExpected, before a block reaches this function: a
-    // change to the rule here is a change there.
+    // IsWitnessCommitmentExpected, and a block from a peer meets it before
+    // this function: a change to the rule here is a change there.
     bool fHaveWitness = false;
     if (VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE || GetBoolArg("-prematurewitness", false)) {
         int commitpos = GetWitnessCommitmentIndex(block);

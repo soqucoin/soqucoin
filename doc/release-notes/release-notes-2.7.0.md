@@ -343,8 +343,10 @@ such a copy apart before it changes any download.
 - The node checks a `block` message against its header first. The
   transactions must match the merkle root. The witnesses must match the
   commitment in the coinbase. A copy that fails is dropped at that point. Its
-  sender scores 100. The reject message carries the reason block validation
-  gave before. The header isn't marked invalid.
+  sender scores 100. The reject message names the check that failed. A copy
+  without its witnesses now draws `bad-witness-nonce-size` or
+  `bad-witness-merkle-match`. Before, one with a spend in it drew
+  `bad-txns-requires-dilithium`. The header isn't marked invalid.
 - A `block` message now clears its sender's request alone. Before, it cleared
   the request whichever peer held it. Now a request stays with the peer the
   node asked. Once a block is stored, the node clears every request for it.
@@ -354,8 +356,10 @@ such a copy apart before it changes any download.
   read. The node asks the same peer for the full block. The request keeps its
   first timer. A peer that doesn't deliver is disconnected when the timer
   ends. The node then asks another peer.
-- The check runs when the node has the header of the previous block. Block
-  validation refuses the same copies for the same reasons. No block's validity
+- The check runs when the node has the header of the previous block. It also
+  covers a copy of a block the node already holds. Before, a changed witness
+  in such a copy drew no answer. Now its sender scores 100.
+- A copy the check refuses is one the block rules refuse. No block's validity
   changes.
 
 ### Block assembly

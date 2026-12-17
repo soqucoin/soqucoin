@@ -16,14 +16,21 @@
 # B. a block of its coinbase alone, served without the coinbase's witness;
 # C. as A, after the block's header was sent on its own.
 #
-# Covered for each case: the tip does not move on the copy; the block's hash is
-# not listed as invalid; the block as mined becomes the tip.
+# Covered for each case: the node answers the copy with the reason
+# bad-witness-nonce-size; the tip does not move on the copy; the block's hash
+# is not listed as invalid; the block as mined becomes the tip.
 #
-# In cases A and C the copy is refused by the first CheckBlock of
-# ProcessNewBlock (validation.cpp), which runs before the block index takes
-# the block: every non-coinbase input needs a Dilithium signature in its
-# witness (CheckTransaction). That check reads witness data, so the block's
-# hash stays unmarked only while it runs ahead of AcceptBlock.
+# In every case the copy is refused when the block message arrives, by the
+# check of a block's contents against its header (IsBlockMutated, called in
+# net_processing.cpp), ahead of ProcessNewBlock and of the block index: the
+# coinbase holds a witness commitment and the copy lacks the coinbase's
+# witness item. The check's refusals leave a block's hash unmarked.
+#
+# Behind that check the copies of cases A and C would meet the first
+# CheckBlock of ProcessNewBlock (validation.cpp): every non-coinbase input
+# needs a Dilithium signature in its witness (CheckTransaction,
+# bad-txns-requires-dilithium). That rule reads witness data too, so it must
+# run ahead of AcceptBlock for the block's hash to stay unmarked.
 #
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -37,10 +44,12 @@ class Peer(SingleNodeConnCB):
     def __init__(self):
         super().__init__()
         self.refused = False
+        self.reasons = []
         self.closed = False
 
     def on_reject(self, conn, message):
         self.refused = True
+        self.reasons.append(message.reason)
 
     def on_close(self, conn):
         self.closed = True
@@ -111,6 +120,8 @@ class BlockWithoutWitnessTest(BitcoinTestFramework):
             sender.send_and_ping(headers)
         sender.send_message(copy)
         sender.wait_for_refusal("the copy of case " + name)
+        with mininode_lock:
+            assert_equal(sender.reasons, [b"bad-witness-nonce-size"])
         assert_equal(node.getbestblockhash(), tip)
         assert not self.listed_invalid(block.hash), \
             name + ": the node lists the block as invalid after it refused a copy of it"

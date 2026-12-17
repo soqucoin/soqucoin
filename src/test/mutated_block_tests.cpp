@@ -6,8 +6,10 @@
  * IsBlockMutated: whether a block's transactions are the ones its header
  * commits to. The node runs it on a block message before any download state
  * changes, and on a compact block once its transactions are in place, so two
- * things are held here. What it refuses: every known way to keep a header and
- * change what is under it. What it never refuses: a block that CheckBlock and
+ * things are held here. What it refuses: the known ways to keep a header and
+ * change the transactions or the witnesses under it. The AuxPoW proof is a
+ * third part that travels beside the header and that the check does not read;
+ * CheckBlock judges it. What it never refuses: a block that CheckBlock and
  * ContextualCheckBlock accept, since a refusal here keeps the block out
  * whichever peer sends it.
  */

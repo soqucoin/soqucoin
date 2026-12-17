@@ -2936,9 +2936,11 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // The hash covers the header alone. A block whose transactions or
         // witnesses are not the ones the header commits to is refused here,
         // before any download state is read or cleared and before validation:
-        // the sender is answered and scored as ProcessNewBlock would have it,
-        // and loses only its own request. The witness rule is read from the
-        // previous block, so the check waits for a block that connects.
+        // the sender is answered with the check's reason and scored 100, and
+        // loses only its own request. This holds for a copy of a block the
+        // node already has, which ProcessNewBlock would pass over. The witness
+        // rule is read from the previous block, so the check waits for a
+        // block that connects.
         bool fPrevKnown = false;
         bool fExpectWitnessCommitment = false;
         {
