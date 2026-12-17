@@ -7754,6 +7754,73 @@ static int GetWitnessCommitmentIndex(const CBlock& block)
     return commitpos;
 }
 
+bool IsWitnessCommitmentExpected(const CBlockIndex* pindexPrev)
+{
+    // The expression of ContextualCheckBlock, for the same height's parameters.
+    const int nHeight = pindexPrev == NULL ? 0 : pindexPrev->nHeight + 1;
+    const Consensus::Params& consensusParams = Params().GetConsensus(nHeight);
+    LOCK(cs_main);
+    return VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE || GetBoolArg("-prematurewitness", false);
+}
+
+bool IsBlockMutated(const CBlock& block, bool fExpectWitnessCommitment, CValidationState& state)
+{
+    // Every refusal scores 100 and carries the reject reason that CheckBlock
+    // or ContextualCheckBlock gives the same finding. Every refusal carries
+    // the corruption mark too, bad-cb-missing included, which CheckBlock gives
+    // without it: a refusal here is of this copy and says nothing of the
+    // block its header names.
+    const auto refuse = [&state](const char* reason, const std::string& detail) {
+        state.DoS(100, false, REJECT_INVALID, reason, true, detail);
+        return true;
+    };
+
+    // The merkle root, as CheckBlock judges it.
+    bool mutated;
+    uint256 hashMerkleRoot2 = BlockMerkleRoot(block, &mutated);
+    if (block.hashMerkleRoot != hashMerkleRoot2)
+        return refuse("bad-txnmrklroot", "hashMerkleRoot mismatch");
+    if (mutated)
+        return refuse("bad-txns-duplicate", "duplicate transaction");
+
+    if (block.vtx.empty() || !block.vtx[0]->IsCoinBase()) {
+        // No valid block is without its coinbase, and the witness rule below
+        // reads the coinbase. A transaction of 64 bytes can stand for an
+        // inner node of the merkle tree, so a block of such transactions can
+        // carry another block's merkle root.
+        for (const auto& tx : block.vtx) {
+            if (::GetSerializeSize(*tx, SER_NETWORK, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS) == 64)
+                return refuse("bad-cb-missing", "64-byte transaction in a block with no coinbase");
+        }
+        return false;
+    }
+
+    // The witness commitment, as ContextualCheckBlock judges it. The coinbase
+    // has one input (IsCoinBase above).
+    bool fHaveWitness = false;
+    if (fExpectWitnessCommitment) {
+        int commitpos = GetWitnessCommitmentIndex(block);
+        if (commitpos != -1) {
+            const std::vector<std::vector<unsigned char> >& stack = block.vtx[0]->vin[0].scriptWitness.stack;
+            if (stack.size() != 1 || stack[0].size() != 32)
+                return refuse("bad-witness-nonce-size", strprintf("%s : invalid witness nonce size", __func__));
+            uint256 hashWitness = BlockWitnessMerkleRoot(block, NULL);
+            CHash256().Write(hashWitness.begin(), 32).Write(&stack[0][0], 32).Finalize(hashWitness.begin());
+            if (memcmp(hashWitness.begin(), &block.vtx[0]->vout[commitpos].scriptPubKey[6], 32))
+                return refuse("bad-witness-merkle-match", strprintf("%s : witness merkle commitment mismatch", __func__));
+            fHaveWitness = true;
+        }
+    }
+    if (!fHaveWitness) {
+        for (const auto& tx : block.vtx) {
+            if (tx->HasWitness())
+                return refuse("unexpected-witness", strprintf("%s : unexpected witness data found", __func__));
+        }
+    }
+
+    return false;
+}
+
 void UpdateUncommittedBlockStructures(CBlock& block, const CBlockIndex* pindexPrev, const Consensus::Params& consensusParams)
 {
     int commitpos = GetWitnessCommitmentIndex(block);
@@ -8096,6 +8163,9 @@ bool ContextualCheckBlock(const CBlock& block, CValidationState& state, const CB
     // * There must be at least one output whose scriptPubKey is a single 36-byte push, the first 4 bytes of which are
     //   {0xaa, 0x21, 0xa9, 0xed}, and the following 32 bytes are SHA256^2(witness root, witness nonce). In case there are
     //   multiple, the last one is used.
+    // IsBlockMutated makes the same three refusals under the condition of
+    // IsWitnessCommitmentExpected, and a block from a peer meets it before
+    // this function: a change to the rule here is a change there.
     bool fHaveWitness = false;
     if (VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_SEGWIT, versionbitscache) == THRESHOLD_ACTIVE || GetBoolArg("-prematurewitness", false)) {
         int commitpos = GetWitnessCommitmentIndex(block);

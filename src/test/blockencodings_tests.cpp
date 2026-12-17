@@ -5,7 +5,11 @@
 #include "blockencodings.h"
 #include "chainparams.h"
 #include "consensus/merkle.h"
+#include "consensus/validation.h"
+#include "hash.h"
 #include "random.h"
+#include "script/script.h"
+#include "validation.h"
 
 #include "test/test_bitcoin.h"
 
@@ -95,21 +99,21 @@ BOOST_AUTO_TEST_CASE(SimpleRoundTripTest)
         CBlock block2;
         {
             PartiallyDownloadedBlock tmp = partialBlock;
-            BOOST_CHECK(partialBlock.FillBlock(block2, {}) == READ_STATUS_INVALID); // No transactions
+            BOOST_CHECK(partialBlock.FillBlock(block2, {}, true) == READ_STATUS_INVALID); // No transactions
             partialBlock = tmp;
         }
 
         // Wrong transaction
         {
             PartiallyDownloadedBlock tmp = partialBlock;
-            partialBlock.FillBlock(block2, {block.vtx[2]}); // Current implementation doesn't check txn here, but don't require that
+            partialBlock.FillBlock(block2, {block.vtx[2]}, true); // Current implementation doesn't check txn here, but don't require that
             partialBlock = tmp;
         }
         bool mutated;
         BOOST_CHECK(block.hashMerkleRoot != BlockMerkleRoot(block2, &mutated));
 
         CBlock block3;
-        BOOST_CHECK(partialBlock.FillBlock(block3, {block.vtx[1]}) == READ_STATUS_OK);
+        BOOST_CHECK(partialBlock.FillBlock(block3, {block.vtx[1]}, true) == READ_STATUS_OK);
         BOOST_CHECK_EQUAL(block.GetHash().ToString(), block3.GetHash().ToString());
         BOOST_CHECK_EQUAL(block.hashMerkleRoot.ToString(), BlockMerkleRoot(block3, &mutated).ToString());
         BOOST_CHECK(!mutated);
@@ -202,14 +206,14 @@ BOOST_AUTO_TEST_CASE(NonCoinbasePreforwardRTTest)
         CBlock block2;
         {
             PartiallyDownloadedBlock tmp = partialBlock;
-            BOOST_CHECK(partialBlock.FillBlock(block2, {}) == READ_STATUS_INVALID); // No transactions
+            BOOST_CHECK(partialBlock.FillBlock(block2, {}, true) == READ_STATUS_INVALID); // No transactions
             partialBlock = tmp;
         }
 
         // Wrong transaction
         {
             PartiallyDownloadedBlock tmp = partialBlock;
-            partialBlock.FillBlock(block2, {block.vtx[1]}); // Current implementation doesn't check txn here, but don't require that
+            partialBlock.FillBlock(block2, {block.vtx[1]}, true); // Current implementation doesn't check txn here, but don't require that
             partialBlock = tmp;
         }
         bool mutated;
@@ -217,7 +221,7 @@ BOOST_AUTO_TEST_CASE(NonCoinbasePreforwardRTTest)
 
         CBlock block3;
         PartiallyDownloadedBlock partialBlockCopy = partialBlock;
-        BOOST_CHECK(partialBlock.FillBlock(block3, {block.vtx[0]}) == READ_STATUS_OK);
+        BOOST_CHECK(partialBlock.FillBlock(block3, {block.vtx[0]}, true) == READ_STATUS_OK);
         BOOST_CHECK_EQUAL(block.GetHash().ToString(), block3.GetHash().ToString());
         BOOST_CHECK_EQUAL(block.hashMerkleRoot.ToString(), BlockMerkleRoot(block3, &mutated).ToString());
         BOOST_CHECK(!mutated);
@@ -269,7 +273,7 @@ BOOST_AUTO_TEST_CASE(SufficientPreforwardRTTest)
 
         CBlock block2;
         PartiallyDownloadedBlock partialBlockCopy = partialBlock;
-        BOOST_CHECK(partialBlock.FillBlock(block2, {}) == READ_STATUS_OK);
+        BOOST_CHECK(partialBlock.FillBlock(block2, {}, true) == READ_STATUS_OK);
         BOOST_CHECK_EQUAL(block.GetHash().ToString(), block2.GetHash().ToString());
         bool mutated;
         BOOST_CHECK_EQUAL(block.hashMerkleRoot.ToString(), BlockMerkleRoot(block2, &mutated).ToString());
@@ -323,10 +327,118 @@ BOOST_AUTO_TEST_CASE(EmptyBlockRoundTripTest)
 
         CBlock block2;
         std::vector<CTransactionRef> vtx_missing;
-        BOOST_CHECK(partialBlock.FillBlock(block2, vtx_missing) == READ_STATUS_OK);
+        BOOST_CHECK(partialBlock.FillBlock(block2, vtx_missing, true) == READ_STATUS_OK);
         BOOST_CHECK_EQUAL(block.GetHash().ToString(), block2.GetHash().ToString());
         BOOST_CHECK_EQUAL(block.hashMerkleRoot.ToString(), BlockMerkleRoot(block2, &mutated).ToString());
         BOOST_CHECK(!mutated);
+    }
+}
+
+// A block that CheckBlock accepts on this chain: a coinbase with a witness
+// commitment, and one spend whose witness item begins 0x00.
+static CBlock BuildWitnessBlockTestCase()
+{
+    CBlock block;
+    block.nVersion = 1;
+    block.hashPrevBlock = InsecureRand256();
+    block.nBits = 0x207fffff;
+
+    CMutableTransaction coinbase;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].scriptSig = CScript() << 1 << OP_0;
+    coinbase.vin[0].scriptWitness.stack.resize(1);
+    coinbase.vin[0].scriptWitness.stack[0] = std::vector<unsigned char>(32, 0x00);
+    coinbase.vout.resize(2);
+    coinbase.vout[0].nValue = 42;
+    coinbase.vout[0].scriptPubKey = CScript() << OP_1 << std::vector<unsigned char>(32, 0x11);
+    coinbase.vout[1].nValue = 0;
+    coinbase.vout[1].scriptPubKey.resize(38);
+    coinbase.vout[1].scriptPubKey[0] = OP_RETURN;
+    coinbase.vout[1].scriptPubKey[1] = 0x24;
+    coinbase.vout[1].scriptPubKey[2] = 0xaa;
+    coinbase.vout[1].scriptPubKey[3] = 0x21;
+    coinbase.vout[1].scriptPubKey[4] = 0xa9;
+    coinbase.vout[1].scriptPubKey[5] = 0xed;
+
+    CMutableTransaction spend;
+    spend.vin.resize(1);
+    spend.vin[0].prevout = COutPoint(InsecureRand256(), 0);
+    spend.vin[0].scriptWitness.stack.resize(1);
+    spend.vin[0].scriptWitness.stack[0] = {0x00, 0x01};
+    spend.vout.resize(1);
+    spend.vout[0].nValue = 42;
+    spend.vout[0].scriptPubKey = CScript() << OP_1 << std::vector<unsigned char>(32, 0x22);
+
+    block.vtx.push_back(MakeTransactionRef(coinbase));
+    block.vtx.push_back(MakeTransactionRef(spend));
+    uint256 commitment = BlockWitnessMerkleRoot(block, NULL);
+    CHash256().Write(commitment.begin(), 32).Write(&coinbase.vin[0].scriptWitness.stack[0][0], 32).Finalize(commitment.begin());
+    memcpy(&coinbase.vout[1].scriptPubKey[6], commitment.begin(), 32);
+    block.vtx[0] = MakeTransactionRef(coinbase);
+
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+    while (!CheckProofOfWork(block.GetPoWHash(), block.nBits, Params().GetConsensus(0)))
+        ++block.nNonce;
+    return block;
+}
+
+// FillBlock reports a block as read only when the transactions it was given
+// match the header's merkle root and the coinbase's witness commitment. A
+// reply with the right transaction under another witness is a failed read,
+// which keeps the block's download with the peer that sent it.
+BOOST_AUTO_TEST_CASE(FillBlockWitnessMalleationTest)
+{
+    CTxMemPool pool(CFeeRate(0));
+    const CBlock block(BuildWitnessBlockTestCase());
+    {
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(CheckBlock(block, state), FormatStateMessage(state));
+    }
+    const CBlockHeaderAndShortTxIDs shortIDs(block, true);
+
+    // The same id under another witness. In the first the last item still
+    // begins 0x00, so CheckBlock has no finding and the commitment alone
+    // tells. In the second it does not, and CheckBlock's transaction check
+    // would report the block as read and failed. The third has no witness.
+    CMutableTransaction longer(*block.vtx[1]);
+    longer.vin[0].scriptWitness.stack[0].push_back(0x07);
+    CMutableTransaction other(*block.vtx[1]);
+    other.vin[0].scriptWitness.stack[0][0] = 0x01;
+    CMutableTransaction stripped(*block.vtx[1]);
+    stripped.vin[0].scriptWitness.SetNull();
+    for (const CMutableTransaction& malleated : {longer, other, stripped}) {
+        BOOST_CHECK(malleated.GetHash() == block.vtx[1]->GetHash());
+        BOOST_CHECK(CTransaction(malleated).GetWitnessHash() != block.vtx[1]->GetWitnessHash());
+
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_REQUIRE(partialBlock.InitData(shortIDs, extra_txn) == READ_STATUS_OK);
+        BOOST_CHECK(partialBlock.IsTxAvailable(0));
+        BOOST_CHECK(!partialBlock.IsTxAvailable(1));
+        CBlock filled;
+        BOOST_CHECK(partialBlock.FillBlock(filled, {MakeTransactionRef(malleated)}, true) == READ_STATUS_FAILED);
+        // The partial block is spent: a second reply is an invalid one.
+        CBlock again;
+        BOOST_CHECK(partialBlock.FillBlock(again, {block.vtx[1]}, true) == READ_STATUS_INVALID);
+    }
+
+    // Another transaction altogether fails on the merkle root, as before.
+    {
+        CMutableTransaction unrelated(*block.vtx[1]);
+        unrelated.vin[0].prevout.n = 1;
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_REQUIRE(partialBlock.InitData(shortIDs, extra_txn) == READ_STATUS_OK);
+        CBlock filled;
+        BOOST_CHECK(partialBlock.FillBlock(filled, {MakeTransactionRef(unrelated)}, true) == READ_STATUS_FAILED);
+    }
+
+    // The transaction as mined completes the block.
+    {
+        PartiallyDownloadedBlock partialBlock(&pool);
+        BOOST_REQUIRE(partialBlock.InitData(shortIDs, extra_txn) == READ_STATUS_OK);
+        CBlock filled;
+        BOOST_CHECK(partialBlock.FillBlock(filled, {block.vtx[1]}, true) == READ_STATUS_OK);
+        BOOST_CHECK_EQUAL(filled.GetHash().ToString(), block.GetHash().ToString());
+        BOOST_CHECK(filled.vtx[1]->GetWitnessHash() == block.vtx[1]->GetWitnessHash());
     }
 }
 

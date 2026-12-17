@@ -334,6 +334,41 @@ A branch announced up to eight headers at a time takes one more round trip.
 The node asks the peer for headers. It stores the branch once its work
 reaches the tip's.
 
+### Block download
+
+A block's hash covers its header alone. A copy of a block can keep the header
+and change the transactions or the witnesses under it. The node now tells
+such a copy apart before it changes any download.
+
+- The node checks a `block` message against its header first. The
+  transactions must match the merkle root. The witnesses must match the
+  commitment in the coinbase. A copy that fails is dropped at that point. Its
+  sender scores 100. The reject message names the check that failed. A copy
+  without its witnesses now draws `bad-witness-nonce-size` or
+  `bad-witness-merkle-match`. Before, one with a spend in it drew
+  `bad-txns-requires-dilithium`. The header isn't marked invalid.
+- A `block` message now clears its sender's request alone. Before, it cleared
+  the request whichever peer held it. Now a request stays with the peer the
+  node asked. Once a block is stored, the node clears every request for it.
+- A compact block is complete once its transactions match the witness
+  commitment too. Before, the node checked a `blocktxn` reply against the
+  merkle root alone. Now a reply with a changed witness counts as a failed
+  read. The node asks the same peer for the full block. The request keeps its
+  first timer. A peer that doesn't deliver is disconnected when the timer
+  ends. The node then asks another peer.
+- The check runs when the node has the header of the previous block. It also
+  covers a copy of a block the node already holds. Before, a changed witness
+  in such a copy drew no answer. Now its sender scores 100.
+- A copy the check refuses is one the block rules refuse. No block's validity
+  changes.
+- The node records which peer sent a block until block validation reports on
+  it. A good copy of a block the node already holds is passed over with no
+  report. Before, the record of its sender stayed. A later copy from another
+  peer could fail a check. The reject message and the score then went to the
+  earlier sender. Now the record of a passed-over copy is dropped. A block
+  stored beside the chain keeps its sender's record until it is connected. A
+  failing copy of it is now scored to the copy's sender.
+
 ### Block assembly
 
 A template now fills a standard lane and takes the rest at a bulk rate.

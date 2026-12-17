@@ -19,8 +19,10 @@
 #include "net_processing.h"
 #include "netmessagemaker.h"
 #include "pow.h"
+#include "scheduler.h"
 #include "script/script.h"
 #include "validation.h"
+#include "validationinterface.h"
 
 #include "test/test_bitcoin.h"
 
@@ -215,6 +217,26 @@ struct SyncedChainSetup : public TestingSetup {
     }
 };
 
+// The unit fixture has no receiver of validation signals. This brings the
+// node's own for its life, so BlockChecked answers and scores peers as on a
+// running node; a signal is delivered in the caller's thread and the scheduler
+// runs nothing.
+struct PeerLogicListening {
+    CScheduler scheduler;
+    PeerLogicValidation peerLogic;
+
+    explicit PeerLogicListening(CConnman* connman) : peerLogic(connman)
+    {
+        RegisterBackgroundSignalScheduler(scheduler);
+        RegisterValidationInterface(&peerLogic);
+    }
+    ~PeerLogicListening()
+    {
+        UnregisterValidationInterface(&peerLogic);
+        UnregisterBackgroundSignalScheduler();
+    }
+};
+
 CAddress PeerAddress(unsigned char nLast)
 {
     struct in_addr s;
@@ -314,6 +336,131 @@ BOOST_FIXTURE_TEST_CASE(a_whitelisted_peers_block_is_processed, SyncedChainSetup
     BOOST_CHECK(!Indexed(header));
     BOOST_CHECK_EQUAL(StatsOf(peer).nHeadersDeclined, 1U);
     BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 0);
+    Disconnect(peer);
+}
+
+// A block message the node passes over leaves no record of its sender as the
+// block's source: the tip's own block sent again, and a block beside the tip
+// that nobody asked for, whose header is stored and whose data is not. Only a
+// block that block validation reports on has its record erased by
+// BlockChecked, so a record left here would stay and would be charged for a
+// later copy of the block from another peer.
+BOOST_FIXTURE_TEST_CASE(a_block_that_is_passed_over_leaves_no_source_record, SyncedChainSetup)
+{
+    CNode peer(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(4), 0, 0, "", true);
+    Connect(peer);
+    const size_t nSourcesBefore = SourceCount();
+
+    CBlock tip;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(ReadBlockFromDisk(tip, chainActive.Tip(), Params().GetConsensus(chainActive.Height()), true));
+    }
+    Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, tip));
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
+
+    const CBlock rival = BlockOn(Below(1), 500);
+    const uint256 hashTip = chainActive.Tip()->GetBlockHash();
+    Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, rival));
+    {
+        LOCK(cs_main);
+        BlockMap::const_iterator mi = mapBlockIndex.find(rival.GetHash());
+        BOOST_REQUIRE(mi != mapBlockIndex.end());
+        BOOST_CHECK(!(mi->second->nStatus & BLOCK_HAVE_DATA));
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == hashTip);
+    }
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 0);
+    BOOST_CHECK(!peer.fDisconnect);
+    Disconnect(peer);
+}
+
+// A block stored beside the tip waits for its turn to be connected, and the
+// record of its source waits with it. Another peer's copy of the block is
+// passed over and leaves that record as it was. When a block on top makes the
+// branch the best one and the stored block fails to connect (its coinbase
+// pays one unit too many), the peer it came from is scored, and neither the
+// sender of the copy nor the sender of the block on top. A record is put back
+// only for a block that still waits: the block on top of the failed one loses
+// its record at the next copy.
+BOOST_FIXTURE_TEST_CASE(a_copy_of_a_stored_block_leaves_its_source_record, SyncedChainSetup)
+{
+    CNode source(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(5), 0, 0, "", true);
+    source.fWhitelisted = true;
+    CNode copier(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(6), 0, 0, "", true);
+    CNode builder(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(7), 0, 0, "", true);
+    Connect(source);
+    Connect(copier);
+    Connect(builder);
+    PeerLogicListening listening(connman);
+    const size_t nSourcesBefore = SourceCount();
+    const uint256 hashTip = chainActive.Tip()->GetBlockHash();
+
+    CBlock stored = BlockOn(Below(1), 600);
+    CMutableTransaction coinbase(*stored.vtx[0]);
+    coinbase.vout[0].nValue += 1;
+    stored.vtx[0] = MakeTransactionRef(coinbase);
+    stored.hashMerkleRoot = BlockMerkleRoot(stored);
+    stored.nNonce = 0;
+    Solve(stored);
+
+    Deliver(*connman, source, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, stored));
+    const CBlockIndex* pindexStored = NULL;
+    {
+        LOCK(cs_main);
+        BlockMap::const_iterator mi = mapBlockIndex.find(stored.GetHash());
+        BOOST_REQUIRE(mi != mapBlockIndex.end());
+        BOOST_REQUIRE(mi->second->nStatus & BLOCK_HAVE_DATA);
+        BOOST_REQUIRE(chainActive.Tip()->GetBlockHash() == hashTip);
+        pindexStored = mi->second;
+    }
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore + 1);
+
+    Deliver(*connman, copier, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, stored));
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore + 1);
+
+    const CBlock onTop = BlockOn(pindexStored, 601);
+    Deliver(*connman, builder, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, onTop));
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(pindexStored->nStatus & BLOCK_FAILED_VALID);
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == hashTip);
+    }
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore + 1); // the block on top: stored, never connected
+    BOOST_CHECK_EQUAL(StatsOf(source).nMisbehavior, 100);
+    BOOST_CHECK_EQUAL(StatsOf(copier).nMisbehavior, 0);
+    BOOST_CHECK_EQUAL(StatsOf(builder).nMisbehavior, 0);
+
+    // The block on top will never be connected. A copy of it is refused as
+    // a duplicate of a failed block, with no score, and the record goes.
+    Deliver(*connman, copier, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, onTop));
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
+    BOOST_CHECK_EQUAL(StatsOf(copier).nMisbehavior, 0);
+    BOOST_CHECK_EQUAL(StatsOf(builder).nMisbehavior, 0);
+    Disconnect(source);
+    Disconnect(copier);
+    Disconnect(builder);
+}
+
+// A copy that fails the check for a mutated block is refused before its
+// sender is recorded as the block's source: the refusal returns at once, and
+// a record made first would stay.
+BOOST_FIXTURE_TEST_CASE(a_mutated_copy_leaves_no_source_record, SyncedChainSetup)
+{
+    CNode peer(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(8), 0, 0, "", true);
+    Connect(peer);
+    const size_t nSourcesBefore = SourceCount();
+
+    CBlock mutated = BlockOn(Below(0), 700);
+    CMutableTransaction coinbase(*mutated.vtx[0]);
+    coinbase.nLockTime += 1;
+    mutated.vtx[0] = MakeTransactionRef(coinbase);
+    BOOST_REQUIRE(mutated.hashMerkleRoot != BlockMerkleRoot(mutated));
+
+    Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, mutated));
+    BOOST_CHECK(!Indexed(mutated));
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 100);
     Disconnect(peer);
 }
 

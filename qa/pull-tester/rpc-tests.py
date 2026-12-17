@@ -210,6 +210,8 @@ testScripts = [
     'p2p-self-connection-log.py',
     'p2p-unscored-log-lines.py',
     'p2p-block-without-witness.py',
+    'p2p-mutated-blocks.py',
+    'p2p-blocktxn-witness.py',
     'replace-by-fee.py',
     'rescan.py',
     'wallet_create_tx.py',
