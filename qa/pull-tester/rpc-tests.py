@@ -212,6 +212,7 @@ testScripts = [
     'p2p-block-without-witness.py',
     'p2p-mutated-blocks.py',
     'p2p-blocktxn-witness.py',
+    'p2p-compactblocks-parallel.py',
     'replace-by-fee.py',
     'rescan.py',
     'wallet_create_tx.py',
