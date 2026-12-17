@@ -84,6 +84,7 @@ import os
 import time
 import traceback
 from io import BytesIO
+from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, bytes_to_hex_str, hex_str_to_bytes, p2p_port, start_nodes
 from test_framework.mininode import (BlockTransactions, CBlockHeader, CTransaction, CTxInWitness, HeaderAndShortIDs,
@@ -419,7 +420,12 @@ class MutatedBlocksTest(BitcoinTestFramework):
             announcement = HeaderAndShortIDs()
             announcement.initialize_from_block(upper, use_witness=True)
             second.send_and_ping(msg_cmpctblock(announcement.to_p2p()))
-            assert_equal(node.getblock(upper.hash)["hash"], upper.hash)
+            try:
+                node.getblock(upper.hash)
+                stored = True
+            except JSONRPCException:
+                stored = False
+            assert stored, "the node did not store the block it could rebuild from the cmpctblock"
             assert node.getbestblockhash() != lower.hash
 
             third.send_and_ping(msg_witness_block(upper))
@@ -429,13 +435,17 @@ class MutatedBlocksTest(BitcoinTestFramework):
             # A reject message leaves the node at its next turn to the peer:
             # the second ping is answered after that turn.
             for peer in (second, third, second, third):
-                peer.sync_with_ping()
+                try:
+                    peer.sync_with_ping()
+                except IOError:
+                    pass  # a closed connection is found below
             with mininode_lock:
                 assert_equal(second.rejects, [(REJECT_INVALID, b"bad-cb-amount")])
                 assert_equal(third.rejects, [])
+            assert not second.closed, "the node disconnected the sender of the cmpctblock"
+            assert not third.closed
             assert_equal(self.peer_info(second)["banscore"], 0)
             assert_equal(self.peer_info(third)["banscore"], 0)
-            assert not second.closed
         finally:
             self.accept(lower)
             self.block_time += 1
