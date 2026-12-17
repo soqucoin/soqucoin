@@ -353,9 +353,9 @@ such a copy apart before it changes any download.
 - A compact block is complete once its transactions match the witness
   commitment too. Before, the node checked a `blocktxn` reply against the
   merkle root alone. Now a reply with a changed witness counts as a failed
-  read. The node asks the same peer for the full block. The request keeps its
-  first timer. A peer that doesn't deliver is disconnected when the timer
-  ends. The node then asks another peer.
+  read. A peer that holds the block's oldest request is asked for the full
+  block. The request keeps its first timer. A peer that doesn't deliver is
+  disconnected when the timer ends. The node then asks another peer.
 - The check runs when the node has the header of the previous block. It also
   covers a copy of a block the node already holds. Before, a changed witness
   in such a copy drew no answer. Now its sender scores 100.
@@ -368,6 +368,38 @@ such a copy apart before it changes any download.
   earlier sender. Now the record of a passed-over copy is dropped. A block
   stored beside the chain keeps its sender's record until it is connected. A
   failing copy of it is now scored to the copy's sender.
+
+The node now asks up to three peers for one block. Before, it asked one. The
+first peer to announce a block held its request. Other peers' announcements
+fetched nothing while that request stood. A peer that didn't answer held the
+block until its download timer ended. The timer is five block intervals. On
+mainnet it is 300 seconds.
+
+- A block's opening request is made as before. Any peer takes it with any
+  announcement.
+- A second and a third request go to peers the node asked to announce by
+  `cmpctblock`. The node keeps three such peers. Each sent a block that became
+  the tip. The node asks such a peer for the missing transactions when its
+  `cmpctblock` arrives.
+- The third request is kept for an outbound peer. An inbound peer takes it
+  once an outbound peer holds a request for the block.
+- Once a block is stored, the node clears every request for it. A reply that
+  arrives later is dropped. Its sender isn't scored.
+- A second or third peer is asked for the missing transactions alone. Its
+  reply can fail to match the header. Its request then ends with no score. The
+  node doesn't ask it for the full block. The older requests stand.
+- The node can ask the sender of a `cmpctblock` for the full block. It now
+  does so only when that sender holds a request for the block. Before, a block
+  in flight from another peer drew such a request in two cases. The block had
+  no more work than the tip. Or it was more than two blocks ahead of the tip.
+- A second or third request adds no time to any peer's download timer. Three
+  unanswered requests for one block end after one timer.
+- A new inbound announcer doesn't take the seat of the last outbound one. It
+  takes an inbound peer's seat.
+- A malformed compact block scores 100 from any peer. Before, the node ignored
+  one from a peer it didn't ask for the block.
+- Initial block download is unchanged. The node gives no announcer seat during
+  it. A block that no announcer sends by `cmpctblock` keeps its one request.
 
 ### Block assembly
 
