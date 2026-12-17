@@ -120,16 +120,19 @@ static const unsigned int AVG_LOCAL_ADDRESS_BROADCAST_INTERVAL = 24 * 24 * 60;
 /** Average delay between peer address broadcasts in seconds. */
 static const unsigned int AVG_ADDRESS_BROADCAST_INTERVAL = 30;
 /** Average delay between trickled inventory transmissions in seconds.
- *  Blocks and whitelisted receivers bypass this, outbound peers get half this delay. */
+ *  Blocks and whitelisted receivers bypass this; outbound peers get a 2-second
+ *  delay (this value shifted right by one). */
 static const unsigned int INVENTORY_BROADCAST_INTERVAL = 5;
 /** Rate of transaction inventory items to send per second to an inbound peer
- *  while fewer than 1,000 are queued for it; outbound peers get twice this.
+ *  while fewer than 1,000 are queued for it; outbound peers get two and a half
+ *  times this (a 2-second interval).
  *  Limits the impact of low-fee transaction floods. */
 static const unsigned int INVENTORY_BROADCAST_PER_SECOND = 7;
 /** Number of transaction inventory items to send per trickle while fewer than
  *  1,000 are queued; from 1,000 queued, five more for each thousand queued. */
 static const unsigned int INVENTORY_BROADCAST_TARGET = INVENTORY_BROADCAST_PER_SECOND * INVENTORY_BROADCAST_INTERVAL;
-/** Maximum number of transaction inventory items to send per trickle. */
+/** Maximum number of transaction inventory items to send per trickle from the
+ *  peer's queue. */
 static const unsigned int INVENTORY_BROADCAST_MAX = 1000;
 /** Average delay between feefilter broadcasts in seconds. */
 static const unsigned int AVG_FEEFILTER_BROADCAST_INTERVAL = 10 * 60;

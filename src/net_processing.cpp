@@ -58,7 +58,7 @@ static constexpr int32_t MAX_PEER_TX_IN_FLIGHT = 100;
  * Maximum number of transactions to consider for requesting, per peer.
  *
  * It provides a reasonable DoS limit to per-peer memory usage spent on
- * announcements, while covering peers continuously sending INVs at the maximum
+ * announcements, while covering peers continuously sending INVs at the base
  * rate (by our own policy, see INVENTORY_BROADCAST_PER_SECOND) for several
  * minutes, while not receiving the actual transaction (from any peer) in
  * response to requests for them.

@@ -98,9 +98,9 @@ class FeeFilterTest(BitcoinTestFramework):
         # we can sync the test on receipt (if node1's txs were relayed, they'd
         # be received by the time this node0 tx is received). This is
         # unfortunately reliant on the current relay behavior where we batch up
-        # to 35 entries in an inv, which means that when this next transaction
-        # is eligible for relay, the prior transactions from node1 are eligible
-        # as well.
+        # to 35 entries in an inv while fewer than 1,000 are queued, which means
+        # that when this next transaction is eligible for relay, the prior
+        # transactions from node1 are eligible as well.
         node0.settxfee(Decimal("0.20000000"))
         txids = [node0.sendtoaddress(node0.getnewaddress(), 1)]
         assert(allInvsMatch(txids, test_node))
