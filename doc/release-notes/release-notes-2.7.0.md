@@ -361,13 +361,13 @@ such a copy apart before it changes any download.
   in such a copy drew no answer. Now its sender scores 100.
 - A copy the check refuses is one the block rules refuse. No block's validity
   changes.
-- The node records which peer sent a block until the block is checked. It
-  passes over a block it already holds and runs no check. Before, the record
-  stayed. A later copy from another peer could fail a check. The reject
-  message and the score then went to the earlier sender. Now a copy the node
-  passes over leaves no record. A block stored beside the chain keeps the
-  record of its own sender. A failing copy of it is now scored to the copy's
-  sender.
+- The node records which peer sent a block until block validation reports on
+  it. A good copy of a block the node already holds is passed over with no
+  report. Before, the record of its sender stayed. A later copy from another
+  peer could fail a check. The reject message and the score then went to the
+  earlier sender. Now the record of a passed-over copy is dropped. A block
+  stored beside the chain keeps its sender's record until it is connected. A
+  failing copy of it is now scored to the copy's sender.
 
 ### Block assembly
 
