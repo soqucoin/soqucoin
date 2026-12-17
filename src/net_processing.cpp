@@ -2983,7 +2983,11 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             }
             // mapBlockSource is only used for sending reject messages and DoS scores,
             // so the race between here and cs_main in ProcessNewBlock is fine.
-            mapBlockSource.emplace(hash, std::make_pair(pfrom->GetId(), true));
+            // The record names the sender of this copy, whatever record the
+            // hash had: a block that is stored and not connected keeps the
+            // record of the peer it came from, and ProcessNewBlock judges the
+            // copy at hand, whose AuxPoW proof may be another.
+            mapBlockSource[hash] = std::make_pair(pfrom->GetId(), true);
         }
         bool fNewBlock = false;
         ProcessNewBlock(chainparams, pblock, forceProcessing, &fNewBlock);

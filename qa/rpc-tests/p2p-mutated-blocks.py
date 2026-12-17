@@ -34,6 +34,10 @@
 #    second peer sends the block and it becomes the tip. The first peer then
 #    answers with the block. The third peer sends the block with its AuxPoW
 #    proof changed.
+# G. Node 0 takes a block of its own as the tip, so the merge-mined block of
+#    node 1 stands beside it. The first peer announces that block and is
+#    asked for it. The second peer sends it and it is stored beside the tip.
+#    The third peer sends it with its AuxPoW proof changed.
 # D. One peer sends a valid block whose previous block the node does not
 #    have. The check for a mutated block reads the witness rule from the
 #    previous block, so it waits for a block that connects.
@@ -57,7 +61,10 @@
 # the peer's own request is cleared by its copy, so the node asks it again. In
 # H the first peer's late answer leaves no record of it as the block's source:
 # the changed proof is charged to the third peer, and the first keeps a score
-# of 0 and its connection. In D the block is handled as it was before the
+# of 0 and its connection. In G the second peer's block is stored and never
+# connected, so the node still holds the record of that peer as its source:
+# the changed proof is charged to the third peer all the same, and the second
+# keeps a score of 0. In D the block is handled as it was before the
 # check existed: the sender scores 10 for a block that does not connect and
 # stays, and the block becomes the tip once its previous block has come.
 #
@@ -157,10 +164,10 @@ class MutatedBlocksTest(BitcoinTestFramework):
         self.first = {}
         self.second = {}
         self.third = {}
-        for case in "ABCEFH":
+        for case in "ABCEFGH":
             self.first[case] = self.connect()
             self.second[case] = self.connect()
-        for case in "ABCH":
+        for case in "ABCGH":
             self.third[case] = self.connect()
         self.first["D"] = self.connect()
         self.first["W"] = self.connect(1)
@@ -368,6 +375,45 @@ class MutatedBlocksTest(BitcoinTestFramework):
         finally:
             self.submit(blockhash, raw)
 
+    def stored_beside_tip_case(self):
+        """G: a merge-mined block stored beside the tip from the second peer,
+        and then with another AuxPoW proof from the third. From here on the
+        two nodes have different tips."""
+        node = self.nodes[0]
+        first, second, third = self.first["G"], self.second["G"], self.third["G"]
+        best = node.getbestblockhash()
+        self.tip = int(best, 16)
+        self.height = node.getblockcount()
+        self.block_time = max(self.block_time, node.getblock(best)["time"]) + 1
+        blockhash, raw = self.mine_merge_mined()
+        rival = self.build_block()
+        assert_equal(node.submitblock(bytes_to_hex_str(rival.serialize(with_witness=True))), None)
+        assert_equal(node.getbestblockhash(), rival.hash)
+
+        def status():
+            return [entry["status"] for entry in node.getchaintips() if entry["hash"] == blockhash]
+        proof_end, index_at = auxpow_layout(raw)
+        first.send_and_ping(msg_generic(b"headers", ser_compact_size(1) + raw[:proof_end] + b"\x00"))
+        with mininode_lock:
+            assert_equal(first.requested, [int(blockhash, 16)])
+        second.send_and_ping(msg_generic(b"block", raw))
+        assert_equal(status(), ["valid-headers"])
+        assert_equal(node.getbestblockhash(), rival.hash)
+
+        assert_equal(raw[index_at:index_at + 4], b"\x00" * 4)
+        third.send_message(msg_generic(b"block", raw[:index_at] + b"\x01\x00\x00\x00" + raw[index_at + 4:]))
+        # A reject message leaves the node at its next turn to the peer: the
+        # second ping is answered after that turn.
+        for peer in (third, second, third, second):
+            peer.sync_with_ping()
+        with mininode_lock:
+            assert_equal(second.rejects, [])
+            assert_equal(third.rejects, [(REJECT_INVALID, b"high-hash")])
+        assert_equal(self.peer_info(second)["banscore"], 0)
+        assert_equal(self.peer_info(third)["banscore"], 50)
+        assert not second.closed
+        assert_equal(status(), ["valid-headers"])
+
     def stored_case(self):
         """E: the block in flight from the first peer comes whole from the
         second."""
@@ -511,6 +557,7 @@ class MutatedBlocksTest(BitcoinTestFramework):
                           ("W", self.whitelisted_case),
                           ("C", self.proof_case),
                           ("H", self.late_answer_case),
+                          ("G", self.stored_beside_tip_case),
                           ("D", self.orphan_case)):
             try:
                 run()
