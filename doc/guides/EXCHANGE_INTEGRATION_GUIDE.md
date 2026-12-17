@@ -392,7 +392,11 @@ tail -f ~/.soqucoin/debug.log
 grep -i error ~/.soqucoin/debug.log | tail -20
 
 # Check for network issues
-grep -i "connection\|peer\|banned" ~/.soqucoin/debug.log
+grep -i "connection\|peer\|banned\|discourag" ~/.soqucoin/debug.log
+
+# List the bans set with setban. A peer disconnected for misbehaviour is
+# discouraged instead, and listbanned doesn't show it.
+soqucoin-cli listbanned
 ```
 
 ### 8.3 Node Recovery

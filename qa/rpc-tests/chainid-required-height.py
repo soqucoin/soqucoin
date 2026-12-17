@@ -17,7 +17,7 @@
 # node stays on its tip); that peer reorganizing onto the armed node's chain
 # once it is the heavier one; a peer that keeps building on the refused block,
 # whose announcements no longer connect, disconnected by the unconnecting-
-# headers rule (a loopback peer is never banned, only disconnected); the armed
+# headers rule (a loopback peer is never discouraged, only disconnected); the armed
 # node's own blocks at the height; the peer restarted with the rule, keeping
 # the chain it connected without it until a replay of its block files; and
 # the option's bounds.
@@ -189,7 +189,7 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
         log = self.wait_for_log(0, lambda log: log.count(refusal) >= 3)
         assert_equal(log.count(refusal), 3)
         assert "invalid header received" in log or "sent us invalid header via cmpctblock" in log
-        assert "BAN THRESHOLD EXCEEDED" not in log
+        assert "DISCOURAGE THRESHOLD EXCEEDED" not in log
         assert_equal([peer['banscore'] for peer in armed.getpeerinfo()], [0, 0])
         assert_equal(armed.getblockcount(), HEIGHT - 1)
         assert_equal(armed.getbestblockhash(), child_hash)
@@ -226,8 +226,8 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
         #    reply whose chain work reaches the armed node's tip, refuses the
         #    parent again at DoS 0, and counts the announcement under the
         #    unconnecting-headers rule, which scores 20 every tenth and so
-        #    reaches the ban threshold at the fiftieth. The armed node then
-        #    disconnects the peer (local, so never banned) and has not moved.
+        #    reaches -banscore at the fiftieth. The armed node then
+        #    disconnects the peer (local, so never discouraged) and has not moved.
         self.reconnect()
         # The armed node asks each new connection for headers at once. Wait
         # until both replies are in, so that no reply below is answered from
@@ -271,8 +271,8 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
             time.sleep(0.5)
         assert_equal(armed.getpeerinfo(), [])
         log = self.debug_log(0)
-        assert "BAN THRESHOLD EXCEEDED" in log
-        assert "not banning local peer" in log
+        assert "DISCOURAGE THRESHOLD EXCEEDED" in log
+        assert "disconnecting but not discouraging local peer" in log
         assert_equal(armed.listbanned(), [])
         assert_equal(armed.getbestblockhash(), armed_tip)
         assert_equal(plain.getblockcount(), HEIGHT + ANNOUNCEMENTS_TO_DISCONNECT)

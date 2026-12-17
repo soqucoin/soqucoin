@@ -11,8 +11,8 @@
 # it cannot: the -minblock1time regtest path through init and its startup line,
 # getblocktemplate refused before the launch hour and its mintime at the gate,
 # a block 1 timed before the gate arriving from a peer that has no gate (refused
-# with DoS 100, so the peer is dropped; a loopback peer is never banned, only
-# disconnected), the gated node mining its own block 1 once its clock reaches
+# with DoS 100, so the peer is dropped; a loopback peer is never discouraged,
+# only disconnected), the gated node mining its own block 1 once its clock reaches
 # the gate, height 2 carrying no gate, and the option's bound at the 32-bit
 # nTime maximum.
 #
@@ -92,7 +92,7 @@ class Block1TimeGateTest(BitcoinTestFramework):
         assert_equal(gated.getpeerinfo(), [])
         log = self.debug_log(0)
         assert ("AcceptBlockHeader: Consensus::ContextualCheckBlockHeader: %s, block1-before-launch" % plain_hash) in log
-        assert "BAN THRESHOLD EXCEEDED" in log
+        assert "DISCOURAGE THRESHOLD EXCEEDED" in log
 
         # 3. At the gate the gated node mines block 1, timed at or after it.
         gated.setmocktime(GATE)

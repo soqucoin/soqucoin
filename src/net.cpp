@@ -37,6 +37,7 @@
 #endif
 
 
+#include <algorithm>
 #include <math.h>
 
 // Dump addresses to peers.dat and banlist.dat every 15 minutes (900s)
@@ -514,6 +515,26 @@ void CConnman::Ban(const CSubNet& subNet, const BanReason &banReason, int64_t ba
         DumpBanlist(); //store banlist to disk immediately if user requested ban
 }
 
+void CConnman::Discourage(const CNetAddr& addr)
+{
+    {
+        LOCK(cs_setBanned);
+        m_discouraged.insert(addr.GetAddrBytes());
+    }
+    CSubNet subNet(addr);
+    LOCK(cs_vNodes);
+    BOOST_FOREACH(CNode* pnode, vNodes) {
+        if (subNet.Match((CNetAddr)pnode->addr))
+            pnode->fDisconnect = true;
+    }
+}
+
+bool CConnman::IsDiscouraged(const CNetAddr& addr)
+{
+    LOCK(cs_setBanned);
+    return m_discouraged.contains(addr.GetAddrBytes());
+}
+
 bool CConnman::Unban(const CNetAddr &addr) {
     CSubNet subNet(addr);
     return Unban(subNet);
@@ -879,20 +900,6 @@ size_t CConnman::SocketSendData(CNode *pnode) const
     return nSentSize;
 }
 
-struct NodeEvictionCandidate
-{
-    NodeId id;
-    int64_t nTimeConnected;
-    int64_t nMinPingUsecTime;
-    int64_t nLastBlockTime;
-    int64_t nLastTXTime;
-    bool fRelevantServices;
-    bool fRelayTxes;
-    bool fBloomFilter;
-    CAddress addr;
-    uint64_t nKeyedNetGroup;
-};
-
 static bool ReverseCompareNodeMinPingTime(const NodeEvictionCandidate &a, const NodeEvictionCandidate &b)
 {
     return a.nMinPingUsecTime > b.nMinPingUsecTime;
@@ -932,27 +939,8 @@ static bool CompareNodeTXTime(const NodeEvictionCandidate &a, const NodeEviction
  *   to forge.  In order to partition a node the attacker must be
  *   simultaneously better at all of them than honest peers.
  */
-bool CConnman::AttemptToEvictConnection()
+bool SelectNodeToEvict(std::vector<NodeEvictionCandidate>&& vEvictionCandidates, NodeId& evicted)
 {
-    std::vector<NodeEvictionCandidate> vEvictionCandidates;
-    {
-        LOCK(cs_vNodes);
-
-        BOOST_FOREACH(CNode *node, vNodes) {
-            if (node->fWhitelisted)
-                continue;
-            if (!node->fInbound)
-                continue;
-            if (node->fDisconnect)
-                continue;
-            NodeEvictionCandidate candidate = {node->id, node->nTimeConnected, node->nMinPingUsecTime,
-                                               node->nLastBlockTime, node->nLastTXTime,
-                                               (node->nServices & nRelevantServices) == nRelevantServices,
-                                               node->fRelayTxes, node->pfilter != NULL, node->addr, node->nKeyedNetGroup};
-            vEvictionCandidates.push_back(candidate);
-        }
-    }
-
     if (vEvictionCandidates.empty()) return false;
 
     // Protect connections with certain characteristics
@@ -992,6 +980,14 @@ bool CConnman::AttemptToEvictConnection()
 
     if (vEvictionCandidates.empty()) return false;
 
+    // If any remaining peer is preferred for eviction, consider only those.
+    // The protections above run first, so a discouraged peer that relays
+    // blocks or transactions or has a low ping keeps its slot.
+    if (std::any_of(vEvictionCandidates.begin(), vEvictionCandidates.end(), [](const NodeEvictionCandidate& n) { return n.fPreferEvict; })) {
+        vEvictionCandidates.erase(std::remove_if(vEvictionCandidates.begin(), vEvictionCandidates.end(),
+                                  [](const NodeEvictionCandidate& n) { return !n.fPreferEvict; }), vEvictionCandidates.end());
+    }
+
     // Identify the network group with the most connections and youngest member.
     // (vEvictionCandidates is already sorted by reverse connect time)
     uint64_t naMostConnections;
@@ -1014,7 +1010,34 @@ bool CConnman::AttemptToEvictConnection()
     vEvictionCandidates = std::move(mapNetGroupNodes[naMostConnections]);
 
     // Disconnect from the network group with the most connections
-    NodeId evicted = vEvictionCandidates.front().id;
+    evicted = vEvictionCandidates.front().id;
+    return true;
+}
+
+bool CConnman::AttemptToEvictConnection()
+{
+    std::vector<NodeEvictionCandidate> vEvictionCandidates;
+    {
+        LOCK(cs_vNodes);
+
+        BOOST_FOREACH(CNode *node, vNodes) {
+            if (node->fWhitelisted)
+                continue;
+            if (!node->fInbound)
+                continue;
+            if (node->fDisconnect)
+                continue;
+            NodeEvictionCandidate candidate = {node->id, node->nTimeConnected, node->nMinPingUsecTime,
+                                               node->nLastBlockTime, node->nLastTXTime,
+                                               (node->nServices & nRelevantServices) == nRelevantServices,
+                                               node->fRelayTxes, node->pfilter != NULL, node->addr, node->nKeyedNetGroup,
+                                               node->fPreferEvict};
+            vEvictionCandidates.push_back(candidate);
+        }
+    }
+
+    NodeId evicted;
+    if (!SelectNodeToEvict(std::move(vEvictionCandidates), evicted)) return false;
     LOCK(cs_vNodes);
     for(std::vector<CNode*>::const_iterator it(vNodes.begin()); it != vNodes.end(); ++it) {
         if ((*it)->GetId() == evicted) {
@@ -1025,25 +1048,35 @@ bool CConnman::AttemptToEvictConnection()
     return false;
 }
 
+bool CConnman::RefuseInbound(const CNetAddr& addr, bool fWhitelisted, int nInbound, int nMaxInbound, bool& fDiscouraged)
+{
+    if (!fWhitelisted && IsBanned(addr))
+    {
+        LogPrintf("connection from %s dropped (banned)\n", addr.ToString());
+        return true;
+    }
+
+    // Only accept connections from discouraged peers if our inbound slots aren't (almost) full.
+    fDiscouraged = IsDiscouraged(addr);
+    if (!fWhitelisted && fDiscouraged && nInbound + 1 >= nMaxInbound)
+    {
+        LogPrint("net", "connection from %s dropped (discouraged)\n", addr.ToString());
+        return true;
+    }
+    return false;
+}
+
 void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     struct sockaddr_storage sockaddr;
     socklen_t len = sizeof(sockaddr);
     SOCKET hSocket = accept(hListenSocket.socket, (struct sockaddr*)&sockaddr, &len);
     CAddress addr;
-    int nInbound = 0;
-    int nMaxInbound = nMaxConnections - (nMaxOutbound + nMaxFeeler);
 
     if (hSocket != INVALID_SOCKET)
         if (!addr.SetSockAddr((const struct sockaddr*)&sockaddr))
             LogPrintf("Warning: Unknown socket family\n");
 
     bool whitelisted = hListenSocket.whitelisted || IsWhitelistedRange(addr);
-    {
-        LOCK(cs_vNodes);
-        BOOST_FOREACH(CNode* pnode, vNodes)
-            if (pnode->fInbound)
-                nInbound++;
-    }
 
     if (hSocket == INVALID_SOCKET)
     {
@@ -1075,20 +1108,31 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     setsockopt(hSocket, IPPROTO_TCP, TCP_NODELAY, (void*)&set, sizeof(int));
 #endif
 
-    if (IsBanned(addr) && !whitelisted)
-    {
-        LogPrintf("connection from %s dropped (banned)\n", addr.ToString());
+    if (!CreateNodeFromAcceptedSocket(hSocket, whitelisted, addr))
         CloseSocket(hSocket);
-        return;
+}
+
+CNode* CConnman::CreateNodeFromAcceptedSocket(SOCKET hSocket, bool whitelisted, const CAddress& addr)
+{
+    int nInbound = 0;
+    int nMaxInbound = nMaxConnections - (nMaxOutbound + nMaxFeeler);
+    {
+        LOCK(cs_vNodes);
+        BOOST_FOREACH(CNode* pnode, vNodes)
+            if (pnode->fInbound)
+                nInbound++;
     }
+
+    bool fDiscouraged = false;
+    if (RefuseInbound(addr, whitelisted, nInbound, nMaxInbound, fDiscouraged))
+        return NULL;
 
     if (nInbound >= nMaxInbound)
     {
         if (!AttemptToEvictConnection()) {
             // No connection to evict, disconnect the new connection
             LogPrint("net", "failed to find an eviction candidate - connection dropped (full)\n");
-            CloseSocket(hSocket);
-            return;
+            return NULL;
         }
     }
 
@@ -1098,6 +1142,7 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     CNode* pnode = new CNode(id, nLocalServices, GetBestHeight(), hSocket, addr, CalculateKeyedNetGroup(addr), nonce, "", true);
     pnode->AddRef();
     pnode->fWhitelisted = whitelisted;
+    pnode->fPreferEvict = fDiscouraged;
     GetNodeSignals().InitializeNode(pnode, *this);
 
     LogPrint("net", "connection from %s accepted\n", addr.ToString());
@@ -1106,6 +1151,7 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
         LOCK(cs_vNodes);
         vNodes.push_back(pnode);
     }
+    return pnode;
 }
 
 void CConnman::DisconnectUnusedNodes()
@@ -2040,7 +2086,7 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect, bool fCountFai
     }
     if (!pszDest) {
         if (IsLocal(addrConnect) ||
-            FindNode((CNetAddr)addrConnect) || IsBanned(addrConnect) ||
+            FindNode((CNetAddr)addrConnect) || IsDiscouraged(addrConnect) || IsBanned(addrConnect) ||
             FindNode(addrConnect.ToStringIPPort()))
             return false;
     } else if (FindNode(std::string(pszDest)))

@@ -17,10 +17,12 @@
 #include "script/sign.h"
 #include "serialize.h"
 #include "util.h"
+#include "utiltime.h"
 #include "validation.h"
 
 #include "test/test_bitcoin.h"
 
+#include <limits>
 #include <stdint.h>
 
 #include <boost/assign/list_of.hpp> // for 'map_list_of()'
@@ -49,6 +51,46 @@ CService ip(uint32_t i)
 
 static NodeId id = 0;
 
+//! Puts nodes with no socket into a CConnman's node list and runs the accept
+//! path on them. Node ids come from the shared counter above.
+struct CConnmanTest {
+    static CNode* AddInbound(CConnman& connman, const CAddress& addr, uint64_t nKeyedNetGroup)
+    {
+        CNode* pnode = new CNode(id++, NODE_NETWORK, 0, INVALID_SOCKET, addr, nKeyedNetGroup, 0, "", true);
+        GetNodeSignals().InitializeNode(pnode, connman);
+        LOCK(connman.cs_vNodes);
+        connman.vNodes.push_back(pnode);
+        return pnode;
+    }
+    static CNode* Accept(CConnman& connman, const CAddress& addr)
+    {
+        connman.nLastNodeId = id;
+        CNode* pnode = connman.CreateNodeFromAcceptedSocket(INVALID_SOCKET, false, addr);
+        id = connman.nLastNodeId;
+        return pnode;
+    }
+    //! Also sets the service flags the accept and eviction paths read, which
+    //! a CConnman that was never started leaves uninitialized.
+    static void SetMaxInbound(CConnman& connman, int nMaxInbound)
+    {
+        connman.nMaxConnections = nMaxInbound;
+        connman.nMaxOutbound = 0;
+        connman.nMaxFeeler = 0;
+        connman.nLocalServices = NODE_NONE;
+        connman.nRelevantServices = NODE_NONE;
+    }
+    static void ClearNodes(CConnman& connman)
+    {
+        std::vector<CNode*> nodes;
+        {
+            LOCK(connman.cs_vNodes);
+            nodes.swap(connman.vNodes);
+        }
+        for (CNode* pnode : nodes)
+            connman.DeleteNode(pnode);
+    }
+};
+
 BOOST_FIXTURE_TEST_SUITE(DoS_tests, TestingSetup)
 
 BOOST_AUTO_TEST_CASE(DoS_banning)
@@ -62,10 +104,10 @@ BOOST_AUTO_TEST_CASE(DoS_banning)
     GetNodeSignals().InitializeNode(&dummyNode1, *connman);
     dummyNode1.nVersion = 1;
     dummyNode1.fSuccessfullyConnected = true;
-    Misbehaving(dummyNode1.GetId(), 100); // Should get banned
+    Misbehaving(dummyNode1.GetId(), 100); // Should get discouraged
     SendMessages(&dummyNode1, *connman, interruptDummy);
-    BOOST_CHECK(connman->IsBanned(addr1));
-    BOOST_CHECK(!connman->IsBanned(ip(0xa0b0c001|0x0000ff00))); // Different IP, not banned
+    BOOST_CHECK(connman->IsDiscouraged(addr1));
+    BOOST_CHECK(!connman->IsDiscouraged(ip(0xa0b0c001|0x0000ff00))); // Different IP, not discouraged
 
     CAddress addr2(ip(0xa0b0c002), NODE_NONE);
     CNode dummyNode2(id++, NODE_NETWORK, 0, INVALID_SOCKET, addr2, 1, 1, "", true);
@@ -75,11 +117,11 @@ BOOST_AUTO_TEST_CASE(DoS_banning)
     dummyNode2.fSuccessfullyConnected = true;
     Misbehaving(dummyNode2.GetId(), 50);
     SendMessages(&dummyNode2, *connman, interruptDummy);
-    BOOST_CHECK(!connman->IsBanned(addr2)); // 2 not banned yet...
-    BOOST_CHECK(connman->IsBanned(addr1));  // ... but 1 still should be
+    BOOST_CHECK(!connman->IsDiscouraged(addr2)); // 2 not discouraged yet...
+    BOOST_CHECK(connman->IsDiscouraged(addr1));  // ... but 1 still should be
     Misbehaving(dummyNode2.GetId(), 50);
     SendMessages(&dummyNode2, *connman, interruptDummy);
-    BOOST_CHECK(connman->IsBanned(addr2));
+    BOOST_CHECK(connman->IsDiscouraged(addr2));
 }
 
 BOOST_AUTO_TEST_CASE(DoS_banscore)
@@ -96,13 +138,13 @@ BOOST_AUTO_TEST_CASE(DoS_banscore)
     dummyNode1.fSuccessfullyConnected = true;
     Misbehaving(dummyNode1.GetId(), 100);
     SendMessages(&dummyNode1, *connman, interruptDummy);
-    BOOST_CHECK(!connman->IsBanned(addr1));
+    BOOST_CHECK(!connman->IsDiscouraged(addr1));
     Misbehaving(dummyNode1.GetId(), 10);
     SendMessages(&dummyNode1, *connman, interruptDummy);
-    BOOST_CHECK(!connman->IsBanned(addr1));
+    BOOST_CHECK(!connman->IsDiscouraged(addr1));
     Misbehaving(dummyNode1.GetId(), 1);
     SendMessages(&dummyNode1, *connman, interruptDummy);
-    BOOST_CHECK(connman->IsBanned(addr1));
+    BOOST_CHECK(connman->IsDiscouraged(addr1));
     ForceSetArg("-banscore", std::to_string(DEFAULT_BANSCORE_THRESHOLD));
 }
 
@@ -123,13 +165,288 @@ BOOST_AUTO_TEST_CASE(DoS_bantime)
 
     Misbehaving(dummyNode.GetId(), 100);
     SendMessages(&dummyNode, *connman, interruptDummy);
-    BOOST_CHECK(connman->IsBanned(addr));
-
-    SetMockTime(nStartTime+60*60);
-    BOOST_CHECK(connman->IsBanned(addr));
-
-    SetMockTime(nStartTime+60*60*24+1);
+    BOOST_CHECK(connman->IsDiscouraged(addr));
     BOOST_CHECK(!connman->IsBanned(addr));
+
+    // Discouragement does not expire with -bantime.
+    SetMockTime(nStartTime+60*60*24+1);
+    BOOST_CHECK(connman->IsDiscouraged(addr));
+    SetMockTime(0);
+}
+
+BOOST_AUTO_TEST_CASE(misbehaviour_from_many_addresses_discourages_each_and_leaves_the_ban_map_empty)
+{
+    std::atomic<bool> interruptDummy(false);
+    connman->ClearBanned();
+
+    const uint32_t nAddresses = 100000;
+    uint32_t nNotDiscouraged = 0;
+    for (uint32_t i = 0; i < nAddresses; i++) {
+        CAddress addr(ip(htonl(0x0b000000 | i)), NODE_NONE); // 11.0.0.0/8, one address each
+        CNode node(id++, NODE_NETWORK, 0, INVALID_SOCKET, addr, i, i, "", true);
+        node.SetSendVersion(PROTOCOL_VERSION);
+        GetNodeSignals().InitializeNode(&node, *connman);
+        node.nVersion = 1;
+        node.fSuccessfullyConnected = true;
+        Misbehaving(node.GetId(), 100);
+        SendMessages(&node, *connman, interruptDummy);
+        BOOST_REQUIRE(node.fDisconnect);
+        if (!connman->IsDiscouraged(addr)) nNotDiscouraged++;
+        bool fUpdateConnectionTime = false;
+        GetNodeSignals().FinalizeNode(node.GetId(), fUpdateConnectionTime);
+    }
+    BOOST_CHECK_EQUAL(nNotDiscouraged, 0U);
+
+    banmap_t banmap;
+    connman->GetBanned(banmap);
+    BOOST_CHECK_EQUAL(banmap.size(), 0U);
+
+    // The filter holds at least the 50,000 most recent discouragements, here
+    // one for each address.
+    for (uint32_t i = nAddresses - 50000; i < nAddresses; i++) {
+        if (!connman->IsDiscouraged(ip(htonl(0x0b000000 | i)))) nNotDiscouraged++;
+    }
+    BOOST_CHECK_EQUAL(nNotDiscouraged, 0U);
+}
+
+BOOST_AUTO_TEST_CASE(misbehaviour_from_a_whitelisted_addnode_or_local_peer_discourages_nothing)
+{
+    std::atomic<bool> interruptDummy(false);
+
+    CAddress addrWhite(ip(htonl(0x0c000001)), NODE_NONE);
+    CAddress addrAdded(ip(htonl(0x0c000002)), NODE_NONE);
+    CAddress addrLocal(ip(htonl(0x7f000001)), NODE_NONE); // 127.0.0.1
+    CNode white(id++, NODE_NETWORK, 0, INVALID_SOCKET, addrWhite, 6, 6, "", true);
+    CNode added(id++, NODE_NETWORK, 0, INVALID_SOCKET, addrAdded, 7, 7, "", false);
+    CNode local(id++, NODE_NETWORK, 0, INVALID_SOCKET, addrLocal, 8, 8, "", true);
+    white.fWhitelisted = true;
+    added.fAddnode = true;
+    for (CNode* pnode : {&white, &added, &local}) {
+        pnode->SetSendVersion(PROTOCOL_VERSION);
+        GetNodeSignals().InitializeNode(pnode, *connman);
+        pnode->nVersion = 1;
+        pnode->fSuccessfullyConnected = true;
+        Misbehaving(pnode->GetId(), 100);
+        SendMessages(pnode, *connman, interruptDummy);
+        BOOST_CHECK(!connman->IsDiscouraged(pnode->addr));
+        BOOST_CHECK(!connman->IsBanned(pnode->addr));
+    }
+    BOOST_CHECK(!white.fDisconnect);
+    BOOST_CHECK(!added.fDisconnect);
+    BOOST_CHECK(local.fDisconnect);
+
+    bool fUpdateConnectionTime = false;
+    for (CNode* pnode : {&white, &added, &local})
+        GetNodeSignals().FinalizeNode(pnode->GetId(), fUpdateConnectionTime);
+}
+
+BOOST_AUTO_TEST_CASE(a_manual_ban_stays_in_the_ban_map)
+{
+    connman->ClearBanned();
+    CNetAddr addr = ip(htonl(0x0d000001));
+    connman->Ban(addr, BanReasonManuallyAdded);
+    BOOST_CHECK(connman->IsBanned(addr));
+    BOOST_CHECK(!connman->IsDiscouraged(addr));
+    banmap_t banmap;
+    connman->GetBanned(banmap);
+    BOOST_REQUIRE_EQUAL(banmap.size(), 1U);
+    BOOST_CHECK(banmap.begin()->first.Match(addr));
+    BOOST_CHECK_EQUAL(banmap.begin()->second.banReason, BanReasonManuallyAdded);
+    connman->ClearBanned();
+    BOOST_CHECK(!connman->IsBanned(addr));
+}
+
+BOOST_AUTO_TEST_CASE(a_manual_ban_lasts_bantime_by_default)
+{
+    connman->ClearBanned();
+    ForceSetArg("-bantime", "600");
+    int64_t nStartTime = GetTime();
+    SetMockTime(nStartTime);
+    CNetAddr addr = ip(htonl(0x0d000002));
+    connman->Ban(addr, BanReasonManuallyAdded);
+    banmap_t banmap;
+    connman->GetBanned(banmap);
+    BOOST_REQUIRE_EQUAL(banmap.size(), 1U);
+    BOOST_CHECK_EQUAL(banmap.begin()->second.nBanUntil, nStartTime + 600);
+    SetMockTime(nStartTime + 599);
+    BOOST_CHECK(connman->IsBanned(addr));
+    SetMockTime(nStartTime + 600);
+    BOOST_CHECK(!connman->IsBanned(addr));
+    SetMockTime(0);
+    ForceSetArg("-bantime", std::to_string(DEFAULT_MISBEHAVING_BANTIME));
+    connman->ClearBanned();
+}
+
+BOOST_AUTO_TEST_CASE(an_inbound_connection_from_a_discouraged_address_is_refused_only_with_one_slot_left)
+{
+    connman->ClearBanned();
+    CNetAddr plain = ip(htonl(0x0e000001));
+    CNetAddr discouraged = ip(htonl(0x0e000002));
+    CNetAddr banned = ip(htonl(0x0e000003));
+    connman->Discourage(discouraged);
+    connman->Ban(banned, BanReasonManuallyAdded);
+    const int nMaxInbound = 10;
+    bool fDiscouraged = false;
+
+    // Two or more slots free: accepted and marked to be evicted first.
+    BOOST_CHECK(!connman->RefuseInbound(discouraged, false, nMaxInbound - 2, nMaxInbound, fDiscouraged));
+    BOOST_CHECK(fDiscouraged);
+    // One slot free, or none: refused.
+    BOOST_CHECK(connman->RefuseInbound(discouraged, false, nMaxInbound - 1, nMaxInbound, fDiscouraged));
+    BOOST_CHECK(connman->RefuseInbound(discouraged, false, nMaxInbound, nMaxInbound, fDiscouraged));
+    // A whitelisted address is never refused.
+    BOOST_CHECK(!connman->RefuseInbound(discouraged, true, nMaxInbound, nMaxInbound, fDiscouraged));
+
+    // An address not discouraged passes with the slots full; eviction decides.
+    BOOST_CHECK(!connman->RefuseInbound(plain, false, nMaxInbound, nMaxInbound, fDiscouraged));
+    BOOST_CHECK(!fDiscouraged);
+
+    // A banned address is refused with every slot free.
+    BOOST_CHECK(connman->RefuseInbound(banned, false, 0, nMaxInbound, fDiscouraged));
+    BOOST_CHECK(!connman->RefuseInbound(banned, true, 0, nMaxInbound, fDiscouraged));
+    connman->ClearBanned();
+}
+
+static std::vector<NodeEvictionCandidate> EvictionCandidates(NodeId preferred)
+{
+    std::vector<NodeEvictionCandidate> candidates;
+    // Thirty peers in distinct net groups, each older and with a lower ping
+    // than the four below. The protections cover twenty-seven of them: 26 to
+    // 29 by net group, 0 to 7 by ping, 8 to 15 by connection time in the
+    // transaction and block steps (none has relayed either), and 16 to 22 as
+    // the older half of the rest. Peers 23, 24 and 25 stay unprotected, each
+    // alone in its net group.
+    for (int i = 0; i < 30; i++)
+        candidates.push_back({i, i, i + 1, 0, 0, true, true, false, CAddress(), static_cast<uint64_t>(10 + i), i == preferred});
+    // Three young peers sharing one net group: the largest group left, and the
+    // one evicted when no unprotected peer is preferred.
+    for (int i = 30; i < 33; i++)
+        candidates.push_back({i, 50, 900, 0, 0, true, true, false, CAddress(), 1, i == preferred});
+    // The youngest peer, alone in its net group, with the worst ping.
+    candidates.push_back({33, 100, 1000, 0, 0, true, true, false, CAddress(), 0, preferred == 33});
+    return candidates;
+}
+
+BOOST_AUTO_TEST_CASE(eviction_prefers_a_discouraged_peer)
+{
+    NodeId evicted = -1;
+    BOOST_REQUIRE(SelectNodeToEvict(EvictionCandidates(-1), evicted));
+    BOOST_CHECK(evicted >= 30 && evicted < 33);
+
+    BOOST_REQUIRE(SelectNodeToEvict(EvictionCandidates(33), evicted));
+    BOOST_CHECK_EQUAL(evicted, 33);
+}
+
+BOOST_AUTO_TEST_CASE(eviction_keeps_a_discouraged_peer_that_a_protection_covers)
+{
+    // Each of the thirty peers preferred in turn. The three that no protection
+    // covers are evicted. Each of the other twenty-seven keeps its slot, and
+    // the choice is the one made with no peer preferred.
+    for (NodeId preferred = 0; preferred < 30; preferred++) {
+        NodeId evicted = -1;
+        BOOST_REQUIRE(SelectNodeToEvict(EvictionCandidates(preferred), evicted));
+        if (preferred >= 23 && preferred <= 25)
+            BOOST_CHECK_EQUAL(evicted, preferred);
+        else
+            BOOST_CHECK_MESSAGE(evicted >= 30 && evicted < 33, "preferred " << preferred << ", evicted " << evicted);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(discouraging_an_address_disconnects_every_peer_at_it)
+{
+    std::atomic<bool> interruptDummy(false);
+    connman->ClearBanned();
+    CAddress addr(ip(htonl(0x0f000001)), NODE_NONE);
+    CAddress addrOther(ip(htonl(0x0f000002)), NODE_NONE);
+    CNode* misbehaving = CConnmanTest::AddInbound(*connman, addr, 1);
+    CNode* second = CConnmanTest::AddInbound(*connman, addr, 1);
+    CNode* other = CConnmanTest::AddInbound(*connman, addrOther, 1);
+    misbehaving->SetSendVersion(PROTOCOL_VERSION);
+    misbehaving->nVersion = 1;
+    misbehaving->fSuccessfullyConnected = true;
+
+    Misbehaving(misbehaving->GetId(), 100);
+    SendMessages(misbehaving, *connman, interruptDummy);
+    BOOST_CHECK(connman->IsDiscouraged(addr));
+    BOOST_CHECK(misbehaving->fDisconnect);
+    BOOST_CHECK(second->fDisconnect);
+    BOOST_CHECK(!other->fDisconnect);
+    CConnmanTest::ClearNodes(*connman);
+}
+
+BOOST_AUTO_TEST_CASE(an_accepted_inbound_from_a_discouraged_address_is_marked_to_be_evicted_first)
+{
+    connman->ClearBanned();
+    CConnmanTest::SetMaxInbound(*connman, 4);
+    CAddress discouraged(ip(htonl(0x10000001)), NODE_NONE);
+    CAddress plain(ip(htonl(0x10000002)), NODE_NONE);
+    connman->Discourage(discouraged);
+    CConnmanTest::AddInbound(*connman, CAddress(ip(htonl(0x10000003)), NODE_NONE), 1);
+    CConnmanTest::AddInbound(*connman, CAddress(ip(htonl(0x10000004)), NODE_NONE), 2);
+
+    // Two of four slots free: accepted and marked.
+    CNode* pnode = CConnmanTest::Accept(*connman, discouraged);
+    BOOST_REQUIRE(pnode);
+    BOOST_CHECK(pnode->fPreferEvict);
+    // One slot free: the same address is refused, counted against the three
+    // inbound peers now in the list.
+    BOOST_CHECK(!CConnmanTest::Accept(*connman, discouraged));
+    // Another address takes the last slot, unmarked.
+    pnode = CConnmanTest::Accept(*connman, plain);
+    BOOST_REQUIRE(pnode);
+    BOOST_CHECK(!pnode->fPreferEvict);
+    CConnmanTest::ClearNodes(*connman);
+    connman->ClearBanned();
+}
+
+BOOST_AUTO_TEST_CASE(an_inbound_connection_with_the_slots_full_evicts_the_discouraged_peer)
+{
+    connman->ClearBanned();
+    const int nMaxInbound = 28;
+    CConnmanTest::SetMaxInbound(*connman, nMaxInbound);
+    CAddress discouraged(ip(htonl(0x11000001)), NODE_NONE);
+    CAddress plain(ip(htonl(0x11000002)), NODE_NONE);
+    connman->Discourage(discouraged);
+
+    // Twenty-four older peers. Twenty win a protection: four by net group,
+    // eight by ping, four by a transaction and four by a block. Four win none.
+    std::vector<CNode*> older;
+    for (int i = 0; i < 24; i++) {
+        CNode* pnode = CConnmanTest::AddInbound(*connman, CAddress(ip(htonl(0x11000100 + i)), NODE_NONE),
+                                                i < 4 ? std::numeric_limits<uint64_t>::max() - i : 100 + i);
+        pnode->nMinPingUsecTime = (i >= 4 && i < 12) ? i : 1000;
+        if (i >= 12 && i < 16) pnode->nLastTXTime = i;
+        if (i >= 16 && i < 20) pnode->nLastBlockTime = i;
+        older.push_back(pnode);
+    }
+    // The four younger peers connect at least one second later, so the older
+    // half of the eight unprotected peers is the four above.
+    int64_t nOlderTime = GetSystemTimeInSeconds();
+    while (GetSystemTimeInSeconds() <= nOlderTime)
+        MilliSleep(50);
+    // The discouraged peer comes through the accept path with four slots free,
+    // alone in its net group with no ping. Three peers share one net group:
+    // the largest group, evicted when no peer is preferred.
+    CNode* preferred = CConnmanTest::Accept(*connman, discouraged);
+    BOOST_REQUIRE(preferred);
+    BOOST_REQUIRE(preferred->nKeyedNetGroup < std::numeric_limits<uint64_t>::max() - 3);
+    BOOST_REQUIRE(preferred->nKeyedNetGroup != 1);
+    std::vector<CNode*> group;
+    for (int i = 0; i < 3; i++) {
+        CNode* pnode = CConnmanTest::AddInbound(*connman, CAddress(ip(htonl(0x11000200 + i)), NODE_NONE), 1);
+        pnode->nMinPingUsecTime = 1000;
+        group.push_back(pnode);
+    }
+
+    // The slots are full: a connection from another address evicts the
+    // discouraged peer and takes its place.
+    CNode* pnode = CConnmanTest::Accept(*connman, plain);
+    BOOST_REQUIRE(pnode);
+    BOOST_CHECK(preferred->fDisconnect);
+    for (CNode* p : older) BOOST_CHECK(!p->fDisconnect);
+    for (CNode* p : group) BOOST_CHECK(!p->fDisconnect);
+    CConnmanTest::ClearNodes(*connman);
+    connman->ClearBanned();
 }
 
 BOOST_AUTO_TEST_CASE(unscored_script_refusals_are_the_three_that_ran_the_scripts)
@@ -187,6 +504,7 @@ BOOST_AUTO_TEST_CASE(a_peer_past_the_unscored_script_refusal_budget_keeps_its_li
     BOOST_CHECK(!node.fDisconnect);
     SendMessages(&node, *connman, interruptDummy);
     BOOST_CHECK(!connman->IsBanned(addr));
+    BOOST_CHECK(!connman->IsDiscouraged(addr));
     CNodeStateStats stats;
     BOOST_CHECK(GetNodeStateStats(node.GetId(), stats));
     BOOST_CHECK_EQUAL(stats.nMisbehavior, 0);

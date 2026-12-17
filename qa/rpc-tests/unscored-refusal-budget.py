@@ -270,7 +270,7 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         assert_equal(node.listbanned(), [])
         log = self.debug_log(0)
         assert (PAUSE_LINE % attacker_id) in log and LOG_LINE in log, "no pause line in the log"
-        assert "BAN THRESHOLD EXCEEDED" not in log
+        assert "DISCOURAGE THRESHOLD EXCEEDED" not in log
         refused_line = "from peer=%d was not accepted" % attacker_id
         assert_equal(log.count(refused_line), BUDGET + 1)
         self.attacker.send_message(msg_witness_tx(minimalif_copies.next()))
@@ -332,7 +332,7 @@ class UnscoredRefusalBudgetTest(BitcoinTestFramework):
         log = self.debug_log(0)
         assert_equal(log.count(LOG_LINE), before + 1)
         assert_equal(log.count("removed orphan tx"), BUDGET + 1)
-        assert "BAN THRESHOLD EXCEEDED" not in log
+        assert "DISCOURAGE THRESHOLD EXCEEDED" not in log
 
         # A refusal that runs no script is not counted: BUDGET + 2 spends of
         # the parent's input, each refused as a conflict, and the peer stays.
