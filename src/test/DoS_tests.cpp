@@ -69,11 +69,15 @@ struct CConnmanTest {
         id = connman.nLastNodeId;
         return pnode;
     }
+    //! Also sets the service flags the accept and eviction paths read, which
+    //! a CConnman that was never started leaves uninitialized.
     static void SetMaxInbound(CConnman& connman, int nMaxInbound)
     {
         connman.nMaxConnections = nMaxInbound;
         connman.nMaxOutbound = 0;
         connman.nMaxFeeler = 0;
+        connman.nLocalServices = NODE_NONE;
+        connman.nRelevantServices = NODE_NONE;
     }
     static void ClearNodes(CConnman& connman)
     {
