@@ -364,9 +364,10 @@ such a copy apart before it changes any download.
 - The node records which peer sent a block until the block is checked. It
   passes over a block it already holds and runs no check. Before, the record
   stayed. A later copy from another peer could fail a check. The reject
-  message and the score then went to the earlier sender. Now the record is
-  dropped when the block is passed over. A block stored beside the chain kept
-  its record too. A failing copy of it is now scored to the copy's sender.
+  message and the score then went to the earlier sender. Now a copy the node
+  passes over leaves no record. A block stored beside the chain keeps the
+  record of its own sender. A failing copy of it is now scored to the copy's
+  sender.
 
 ### Block assembly
 
