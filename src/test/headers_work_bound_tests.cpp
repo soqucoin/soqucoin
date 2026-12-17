@@ -317,6 +317,42 @@ BOOST_FIXTURE_TEST_CASE(a_whitelisted_peers_block_is_processed, SyncedChainSetup
     Disconnect(peer);
 }
 
+// A block message the node passes over without a check leaves no record of
+// its sender as the block's source: the tip's own block sent again, and a
+// block beside the tip that nobody asked for, whose header is stored and
+// whose data is not. Only a block that was checked has its record erased by
+// BlockChecked, so a record left here would stay and would be charged for a
+// later copy of the block from another peer.
+BOOST_FIXTURE_TEST_CASE(a_block_that_is_passed_over_leaves_no_source_record, SyncedChainSetup)
+{
+    CNode peer(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(4), 0, 0, "", true);
+    Connect(peer);
+    const size_t nSourcesBefore = SourceCount();
+
+    CBlock tip;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(ReadBlockFromDisk(tip, chainActive.Tip(), Params().GetConsensus(chainActive.Height()), true));
+    }
+    Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, tip));
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
+
+    const CBlock rival = BlockOn(Below(1), 500);
+    const uint256 hashTip = chainActive.Tip()->GetBlockHash();
+    Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, rival));
+    {
+        LOCK(cs_main);
+        BlockMap::const_iterator mi = mapBlockIndex.find(rival.GetHash());
+        BOOST_REQUIRE(mi != mapBlockIndex.end());
+        BOOST_CHECK(!(mi->second->nStatus & BLOCK_HAVE_DATA));
+        BOOST_CHECK(chainActive.Tip()->GetBlockHash() == hashTip);
+    }
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 0);
+    BOOST_CHECK(!peer.fDisconnect);
+    Disconnect(peer);
+}
+
 // A branch from ten below the tip: its first nine headers end below the tip's
 // work and are declined; ten end at the tip's work and are stored; the whole
 // branch of twelve, ten of them now known, is stored and its last header is
