@@ -802,7 +802,7 @@ bool CTxMemPool::CompareDepthAndScore(const uint256& hasha, const uint256& hashb
     /* Return `true` if hasha should be considered sooner than hashb. Namely when:
      *   a is not in the mempool, but b is
      *   both are in the mempool and a has fewer ancestors than b
-     *   both are in the mempool and a has a higher score than b
+     *   both are in the mempool with the same number of ancestors and a has a higher score than b
      */
     LOCK(cs);
     indexed_transaction_set::const_iterator j = mapTx.find(hashb);
