@@ -9,8 +9,8 @@
 # the 80-byte header alone, so three things can differ under one hash: the
 # transactions, their witnesses, and the AuxPoW proof.
 #
-# Node 0 is under test. Node 1 mines the merge-mined block of case C and is
-# never connected to node 0; it whitelists the one peer of case W. Each case
+# Node 0 is under test. Node 1 mines the merge-mined blocks of cases C, H and
+# G and is never connected to node 0; it whitelists the one peer of case W. Each case
 # has a first peer, from which the block is in flight, and other peers that
 # send copies.
 #
@@ -34,6 +34,11 @@
 #    second peer sends the block and it becomes the tip. The first peer then
 #    answers with the block. The third peer sends the block with its AuxPoW
 #    proof changed.
+# P. The first peer announces two blocks and is asked for both. The second
+#    peer sends the upper one by cmpctblock with every transaction in it, and
+#    the node stores it. The third peer sends the same block by a block
+#    message. The first peer then sends the lower block, and the upper one
+#    fails to connect: its coinbase pays one unit too many.
 # G. Node 0 takes a block of its own as the tip, so the merge-mined block of
 #    node 1 stands beside it. The first peer announces that block and is
 #    asked for it. The second peer sends it and it is stored beside the tip.
@@ -50,8 +55,8 @@
 # with changed transactions or witnesses is refused by the check for a mutated
 # block, which the node's log names, and does not reach block validation. In A
 # and B a third peer sends the same copy once the block is the tip and is
-# refused as the second was: block validation passes over a block the node
-# holds, and the check does not. In C the refusal of the third peer's copy
+# refused as the second was: the check runs on a copy of a block the node
+# holds as on any other. In C the refusal of the third peer's copy
 # leaves no record of that peer as the block's source: the changed proof is
 # charged to the peer that sent it.
 #
@@ -64,7 +69,10 @@
 # of 0 and its connection. In G the second peer's block is stored and never
 # connected, so the node still holds the record of that peer as its source:
 # the changed proof is charged to the third peer all the same, and the second
-# keeps a score of 0. In D the block is handled as it was before the
+# keeps a score of 0. In P the record of the stored block's source is the
+# second peer's, made by a cmpctblock and so without a score, and the third
+# peer's copy leaves it as it was: the second peer gets the reject message,
+# scores nothing and stays, and the third gets no answer. In D the block is handled as it was before the
 # check existed: the sender scores 10 for a block that does not connect and
 # stays, and the block becomes the tip once its previous block has come.
 #
@@ -164,10 +172,10 @@ class MutatedBlocksTest(BitcoinTestFramework):
         self.first = {}
         self.second = {}
         self.third = {}
-        for case in "ABCEFGH":
+        for case in "ABCEFGHP":
             self.first[case] = self.connect()
             self.second[case] = self.connect()
-        for case in "ABCGH":
+        for case in "ABCGHP":
             self.third[case] = self.connect()
         self.first["D"] = self.connect()
         self.first["W"] = self.connect(1)
@@ -217,6 +225,16 @@ class MutatedBlocksTest(BitcoinTestFramework):
         self.tip = block.sha256
         self.height += 1
         self.block_time += 1
+
+    def read_tip(self):
+        """The blocks node 1 mined are not counted in the test's own record of
+        the tip, so a case that builds on them reads the tip from node 0."""
+        node = self.nodes[0]
+        best = node.getblock(node.getbestblockhash())
+        self.previous_tip = int(best["previousblockhash"], 16)
+        self.tip = int(best["hash"], 16)
+        self.height = best["height"]
+        self.block_time = max(self.block_time, best["time"]) + 1
 
     def spend(self, coinbase):
         tx = create_transaction(coinbase, 0, b'', coinbase.vout[0].nValue - 100000, ANYONE_CAN_SPEND)
@@ -375,16 +393,60 @@ class MutatedBlocksTest(BitcoinTestFramework):
         finally:
             self.submit(blockhash, raw)
 
+    def compact_source_case(self):
+        """P: a block the node stored from a cmpctblock, before its previous
+        block, comes again by a block message and then fails to connect."""
+        node = self.nodes[0]
+        first, second, third = self.first["P"], self.second["P"], self.third["P"]
+        self.read_tip()
+        lower = self.build_block()
+        try:
+            coinbase = create_coinbase(self.height + 2)
+            coinbase.vout[0].scriptPubKey = ANYONE_CAN_SPEND
+            coinbase.vout[0].nValue += 1
+            coinbase.rehash()
+            upper = create_block(lower.sha256, coinbase, self.block_time + 1)
+            add_witness_commitment(upper)
+            upper.solve()
+            headers = msg_headers()
+            headers.headers = [CBlockHeader(lower), CBlockHeader(upper)]
+            first.send_and_ping(headers)
+            with mininode_lock:
+                assert_equal(sorted(first.requested), sorted([lower.sha256, upper.sha256]))
+
+            # The block is in flight from the first peer, so the node rebuilds
+            # it from the second peer's cmpctblock at once and stores it.
+            announcement = HeaderAndShortIDs()
+            announcement.initialize_from_block(upper, use_witness=True)
+            second.send_and_ping(msg_cmpctblock(announcement.to_p2p()))
+            assert_equal(node.getblock(upper.hash)["hash"], upper.hash)
+            assert node.getbestblockhash() != lower.hash
+
+            third.send_and_ping(msg_witness_block(upper))
+            first.send_and_ping(msg_witness_block(lower))
+            assert_equal(node.getbestblockhash(), lower.hash)
+            assert_equal([entry["status"] for entry in node.getchaintips() if entry["hash"] == upper.hash], ["invalid"])
+            # A reject message leaves the node at its next turn to the peer:
+            # the second ping is answered after that turn.
+            for peer in (second, third, second, third):
+                peer.sync_with_ping()
+            with mininode_lock:
+                assert_equal(second.rejects, [(REJECT_INVALID, b"bad-cb-amount")])
+                assert_equal(third.rejects, [])
+            assert_equal(self.peer_info(second)["banscore"], 0)
+            assert_equal(self.peer_info(third)["banscore"], 0)
+            assert not second.closed
+        finally:
+            self.accept(lower)
+            self.block_time += 1
+
     def stored_beside_tip_case(self):
         """G: a merge-mined block stored beside the tip from the second peer,
         and then with another AuxPoW proof from the third. From here on the
         two nodes have different tips."""
         node = self.nodes[0]
         first, second, third = self.first["G"], self.second["G"], self.third["G"]
-        best = node.getbestblockhash()
-        self.tip = int(best, 16)
-        self.height = node.getblockcount()
-        self.block_time = max(self.block_time, node.getblock(best)["time"]) + 1
+        self.read_tip()
         blockhash, raw = self.mine_merge_mined()
         rival = self.build_block()
         assert_equal(node.submitblock(bytes_to_hex_str(rival.serialize(with_witness=True))), None)
@@ -503,11 +565,7 @@ class MutatedBlocksTest(BitcoinTestFramework):
         block."""
         node = self.nodes[0]
         peer = self.first["D"]
-        # Case C's block came from the other node.
-        best = node.getbestblockhash()
-        self.tip = int(best, 16)
-        self.height = node.getblockcount()
-        self.block_time = max(self.block_time, node.getblock(best)["time"]) + 1
+        self.read_tip()
         parent = self.build_block()
         self.tip = parent.sha256
         self.height += 1
@@ -557,6 +615,7 @@ class MutatedBlocksTest(BitcoinTestFramework):
                           ("W", self.whitelisted_case),
                           ("C", self.proof_case),
                           ("H", self.late_answer_case),
+                          ("P", self.compact_source_case),
                           ("G", self.stored_beside_tip_case),
                           ("D", self.orphan_case)):
             try:

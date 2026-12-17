@@ -339,10 +339,10 @@ BOOST_FIXTURE_TEST_CASE(a_whitelisted_peers_block_is_processed, SyncedChainSetup
     Disconnect(peer);
 }
 
-// A block message the node passes over without a check leaves no record of
-// its sender as the block's source: the tip's own block sent again, and a
-// block beside the tip that nobody asked for, whose header is stored and
-// whose data is not. Only a block that was checked has its record erased by
+// A block message the node passes over leaves no record of its sender as the
+// block's source: the tip's own block sent again, and a block beside the tip
+// that nobody asked for, whose header is stored and whose data is not. Only a
+// block that block validation reports on has its record erased by
 // BlockChecked, so a record left here would stay and would be charged for a
 // later copy of the block from another peer.
 BOOST_FIXTURE_TEST_CASE(a_block_that_is_passed_over_leaves_no_source_record, SyncedChainSetup)
@@ -440,6 +440,28 @@ BOOST_FIXTURE_TEST_CASE(a_copy_of_a_stored_block_leaves_its_source_record, Synce
     Disconnect(source);
     Disconnect(copier);
     Disconnect(builder);
+}
+
+// A copy that fails the check for a mutated block is refused before its
+// sender is recorded as the block's source: the refusal returns at once, and
+// a record made first would stay.
+BOOST_FIXTURE_TEST_CASE(a_mutated_copy_leaves_no_source_record, SyncedChainSetup)
+{
+    CNode peer(nNextPeer++, NODE_NETWORK, 0, INVALID_SOCKET, PeerAddress(8), 0, 0, "", true);
+    Connect(peer);
+    const size_t nSourcesBefore = SourceCount();
+
+    CBlock mutated = BlockOn(Below(0), 700);
+    CMutableTransaction coinbase(*mutated.vtx[0]);
+    coinbase.nLockTime += 1;
+    mutated.vtx[0] = MakeTransactionRef(coinbase);
+    BOOST_REQUIRE(mutated.hashMerkleRoot != BlockMerkleRoot(mutated));
+
+    Deliver(*connman, peer, CNetMsgMaker(PROTOCOL_VERSION).Make(NetMsgType::BLOCK, mutated));
+    BOOST_CHECK(!Indexed(mutated));
+    BOOST_CHECK_EQUAL(SourceCount(), nSourcesBefore);
+    BOOST_CHECK_EQUAL(StatsOf(peer).nMisbehavior, 100);
+    Disconnect(peer);
 }
 
 // A branch from ten below the tip: its first nine headers end below the tip's
