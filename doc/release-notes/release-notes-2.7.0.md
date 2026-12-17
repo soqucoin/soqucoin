@@ -531,6 +531,11 @@ Version rolling is not supported on this chain.
   `DISCOURAGE THRESHOLD EXCEEDED`. Before, each misbehaving address was banned
   for 24 hours into a list with no cap. The node read the whole list at every
   connection.
+- Each peer's queue of transactions to announce drains faster as it grows.
+  A queue of 1,000 or more sends five more each pass for every thousand it
+  holds, up to 1,000 a pass. Before, a pass sent 35 at most. A queued
+  transaction that has left the mempool now leaves the queue at the next
+  pass. Below 1,000 the node announces as before.
 
 ### Fixes
 
