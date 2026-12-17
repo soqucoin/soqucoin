@@ -146,6 +146,7 @@ struct CSerializedNetMsg
 
 class CConnman
 {
+    friend struct CConnmanTest; // test/DoS_tests.cpp
 public:
 
     enum NumConnections {
@@ -350,6 +351,10 @@ private:
     void ThreadOpenConnections();
     void ThreadMessageHandler();
     void AcceptConnection(const ListenSocket& hListenSocket);
+    //! Count the inbound peers, refuse addr or evict a peer to make room,
+    //! then add a node for hSocket. Returns NULL when the connection is
+    //! refused; the caller closes hSocket.
+    CNode* CreateNodeFromAcceptedSocket(SOCKET hSocket, bool whitelisted, const CAddress& addr);
     void ThreadSocketHandler();
     void ThreadDNSAddressSeed();
 

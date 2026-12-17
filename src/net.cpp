@@ -1071,20 +1071,12 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     socklen_t len = sizeof(sockaddr);
     SOCKET hSocket = accept(hListenSocket.socket, (struct sockaddr*)&sockaddr, &len);
     CAddress addr;
-    int nInbound = 0;
-    int nMaxInbound = nMaxConnections - (nMaxOutbound + nMaxFeeler);
 
     if (hSocket != INVALID_SOCKET)
         if (!addr.SetSockAddr((const struct sockaddr*)&sockaddr))
             LogPrintf("Warning: Unknown socket family\n");
 
     bool whitelisted = hListenSocket.whitelisted || IsWhitelistedRange(addr);
-    {
-        LOCK(cs_vNodes);
-        BOOST_FOREACH(CNode* pnode, vNodes)
-            if (pnode->fInbound)
-                nInbound++;
-    }
 
     if (hSocket == INVALID_SOCKET)
     {
@@ -1116,20 +1108,31 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     setsockopt(hSocket, IPPROTO_TCP, TCP_NODELAY, (void*)&set, sizeof(int));
 #endif
 
+    if (!CreateNodeFromAcceptedSocket(hSocket, whitelisted, addr))
+        CloseSocket(hSocket);
+}
+
+CNode* CConnman::CreateNodeFromAcceptedSocket(SOCKET hSocket, bool whitelisted, const CAddress& addr)
+{
+    int nInbound = 0;
+    int nMaxInbound = nMaxConnections - (nMaxOutbound + nMaxFeeler);
+    {
+        LOCK(cs_vNodes);
+        BOOST_FOREACH(CNode* pnode, vNodes)
+            if (pnode->fInbound)
+                nInbound++;
+    }
+
     bool fDiscouraged = false;
     if (RefuseInbound(addr, whitelisted, nInbound, nMaxInbound, fDiscouraged))
-    {
-        CloseSocket(hSocket);
-        return;
-    }
+        return NULL;
 
     if (nInbound >= nMaxInbound)
     {
         if (!AttemptToEvictConnection()) {
             // No connection to evict, disconnect the new connection
             LogPrint("net", "failed to find an eviction candidate - connection dropped (full)\n");
-            CloseSocket(hSocket);
-            return;
+            return NULL;
         }
     }
 
@@ -1148,6 +1151,7 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
         LOCK(cs_vNodes);
         vNodes.push_back(pnode);
     }
+    return pnode;
 }
 
 void CConnman::DisconnectUnusedNodes()
