@@ -189,7 +189,7 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
         log = self.wait_for_log(0, lambda log: log.count(refusal) >= 3)
         assert_equal(log.count(refusal), 3)
         assert "invalid header received" in log or "sent us invalid header via cmpctblock" in log
-        assert "BAN THRESHOLD EXCEEDED" not in log
+        assert "DISCOURAGE THRESHOLD EXCEEDED" not in log
         assert_equal([peer['banscore'] for peer in armed.getpeerinfo()], [0, 0])
         assert_equal(armed.getblockcount(), HEIGHT - 1)
         assert_equal(armed.getbestblockhash(), child_hash)
@@ -271,8 +271,8 @@ class ChainIdRequiredHeightTest(BitcoinTestFramework):
             time.sleep(0.5)
         assert_equal(armed.getpeerinfo(), [])
         log = self.debug_log(0)
-        assert "BAN THRESHOLD EXCEEDED" in log
-        assert "not banning local peer" in log
+        assert "DISCOURAGE THRESHOLD EXCEEDED" in log
+        assert "disconnecting but not discouraging local peer" in log
         assert_equal(armed.listbanned(), [])
         assert_equal(armed.getbestblockhash(), armed_tip)
         assert_equal(plain.getblockcount(), HEIGHT + ANNOUNCEMENTS_TO_DISCONNECT)

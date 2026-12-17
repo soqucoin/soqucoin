@@ -94,7 +94,7 @@ static const size_t DEFAULT_MAXSENDBUFFER    = 1 * 1000;
 static const ServiceFlags REQUIRED_SERVICES = NODE_NETWORK;
 
 // NOTE: When adjusting this, update rpcnet:setban's help ("24h")
-static const unsigned int DEFAULT_MISBEHAVING_BANTIME = 60 * 60 * 24;  // Default 24-hour ban
+static const unsigned int DEFAULT_MISBEHAVING_BANTIME = 60 * 60 * 24;  // Default 24-hour manual ban
 
 typedef int64_t NodeId;
 
@@ -105,6 +105,26 @@ struct AddedNodeInfo
     bool fConnected;
     bool fInbound;
 };
+
+struct NodeEvictionCandidate
+{
+    NodeId id;
+    int64_t nTimeConnected;
+    int64_t nMinPingUsecTime;
+    int64_t nLastBlockTime;
+    int64_t nLastTXTime;
+    bool fRelevantServices;
+    bool fRelayTxes;
+    bool fBloomFilter;
+    CAddress addr;
+    uint64_t nKeyedNetGroup;
+    bool fPreferEvict;
+};
+
+/** Choose an inbound peer to evict from vEvictionCandidates, after protecting
+ *  the peers that are hard to forge. Returns
+ *  false when every candidate is protected. Exposed for unit testing. */
+bool SelectNodeToEvict(std::vector<NodeEvictionCandidate>&& vEvictionCandidates, NodeId& evicted);
 
 class CTransaction;
 class CNodeStats;
@@ -231,11 +251,28 @@ public:
     // dangerous, because it can cause a network split
     // between nodes running old code and nodes running
     // new code.
+    //
+    // Two lists keep peers away. A ban is set by hand (setban, the GUI): the
+    // address or subnet is never accepted inbound and never connected to
+    // until it expires, and it is kept in banlist.dat. A peer whose score
+    // passes -banscore is discouraged: its address goes into a rolling filter
+    // of fixed size, held in memory only. A discouraged address is accepted
+    // inbound while more than one inbound slot is free, is preferred for
+    // eviction, and is not connected to. The filter cannot be listed or
+    // cleared; old entries roll out as new ones arrive, and a restart empties it.
     void Ban(const CNetAddr& netAddr, const BanReason& reason, int64_t bantimeoffset = 0, bool sinceUnixEpoch = false);
     void Ban(const CSubNet& subNet, const BanReason& reason, int64_t bantimeoffset = 0, bool sinceUnixEpoch = false);
+    //! Mark netAddr discouraged and disconnect every peer at that address.
+    void Discourage(const CNetAddr& netAddr);
+    bool IsDiscouraged(const CNetAddr& netAddr);
     void ClearBanned(); // needed for unit testing
     bool IsBanned(CNetAddr ip);
     bool IsBanned(CSubNet subnet);
+    //! Whether an inbound connection from addr is refused while nInbound of
+    //! nMaxInbound inbound slots are taken: a banned address always, a
+    //! discouraged one when at most one slot is free. A whitelisted address is
+    //! never refused. fDiscouraged is set to the filter's answer for addr.
+    bool RefuseInbound(const CNetAddr& addr, bool fWhitelisted, int nInbound, int nMaxInbound, bool& fDiscouraged);
     bool Unban(const CNetAddr &ip);
     bool Unban(const CSubNet &ip);
     void GetBanned(banmap_t &banmap);
@@ -368,6 +405,7 @@ private:
     std::atomic<bool> fNetworkActive;
     banmap_t setBanned;
     CCriticalSection cs_setBanned;
+    CRollingBloomFilter m_discouraged{50000, 0.000001}; // protected by cs_setBanned
     bool setBannedIsDirty;
     bool fAddressesInitialized;
     CAddrMan addrman;
@@ -616,6 +654,7 @@ public:
     std::string strSubVer, cleanSubVer;
     CCriticalSection cs_SubVer; // used for both cleanSubVer and strSubVer
     bool fWhitelisted; // This peer can bypass DoS banning.
+    bool fPreferEvict = false; // Discouraged when it connected: evicted first.
     bool fFeeler; // If true this node is being used as a short lived feeler.
     bool fOneShot;
     bool fAddnode;

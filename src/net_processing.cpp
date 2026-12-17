@@ -201,8 +201,8 @@ struct CNodeState {
     bool fCurrentlyConnected;
     //! Accumulated misbehaviour score for this peer.
     int nMisbehavior;
-    //! Whether this peer should be disconnected and banned (unless whitelisted).
-    bool fShouldBan;
+    //! Whether this peer should be disconnected and discouraged (unless whitelisted).
+    bool fShouldDiscourage;
     //! Transactions from this peer that the scripts refused with no score at
     //! the tip hashUnscoredScriptRefusalsTip, held at
     //! MAX_UNSCORED_SCRIPT_REFUSALS + 1 once past it; set to zero when the tip
@@ -270,7 +270,7 @@ struct CNodeState {
     CNodeState(CAddress addrIn, std::string addrNameIn) : address(addrIn), name(addrNameIn) {
         fCurrentlyConnected = false;
         nMisbehavior = 0;
-        fShouldBan = false;
+        fShouldDiscourage = false;
         nUnscoredScriptRefusals = 0;
         pindexBestKnownBlock = NULL;
         hashLastUnknownBlock.SetNull();
@@ -915,7 +915,8 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
     return nEvicted;
 }
 
-// Requires cs_main.
+// Requires cs_main. A score that passes -banscore marks the peer to be
+// disconnected and its address discouraged.
 void Misbehaving(NodeId pnode, int howmuch)
 {
     if (howmuch == 0)
@@ -929,8 +930,8 @@ void Misbehaving(NodeId pnode, int howmuch)
     int banscore = GetArg("-banscore", DEFAULT_BANSCORE_THRESHOLD);
     if (state->nMisbehavior >= banscore && state->nMisbehavior - howmuch < banscore)
     {
-        LogPrintf("%s: %s peer=%d (%d -> %d) BAN THRESHOLD EXCEEDED\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
-        state->fShouldBan = true;
+        LogPrintf("%s: %s peer=%d (%d -> %d) DISCOURAGE THRESHOLD EXCEEDED\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
+        state->fShouldDiscourage = true;
     } else
         LogPrintf("%s: %s peer=%d (%d -> %d)\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
 }
@@ -3258,7 +3259,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
     return true;
 }
 
-static bool SendRejectsAndCheckIfBanned(CNode* pnode, CConnman& connman)
+static bool SendRejectsAndMaybeDiscourage(CNode* pnode, CConnman& connman)
 {
     AssertLockHeld(cs_main);
     CNodeState &state = *State(pnode->GetId());
@@ -3268,8 +3269,8 @@ static bool SendRejectsAndCheckIfBanned(CNode* pnode, CConnman& connman)
     }
     state.rejects.clear();
 
-    if (state.fShouldBan) {
-        state.fShouldBan = false;
+    if (state.fShouldDiscourage) {
+        state.fShouldDiscourage = false;
         if (pnode->fWhitelisted)
             LogPrintf("Warning: not punishing whitelisted peer %s!\n", pnode->addr.ToString());
         else if (pnode->fAddnode)
@@ -3277,10 +3278,12 @@ static bool SendRejectsAndCheckIfBanned(CNode* pnode, CConnman& connman)
         else {
             pnode->fDisconnect = true;
             if (pnode->addr.IsLocal())
-                LogPrintf("Warning: not banning local peer %s!\n", pnode->addr.ToString());
+                LogPrintf("Warning: disconnecting but not discouraging local peer %s!\n", pnode->addr.ToString());
             else
             {
-                connman.Ban(pnode->addr, BanReasonNodeMisbehaving);
+                // Disconnect and discourage every peer at the address.
+                LogPrint("net", "Disconnecting and discouraging peer %s!\n", pnode->addr.ToString());
+                connman.Discourage(pnode->addr);
             }
         }
         return true;
@@ -3414,7 +3417,7 @@ bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& i
         }
 
         LOCK(cs_main);
-        SendRejectsAndCheckIfBanned(pfrom, connman);
+        SendRejectsAndMaybeDiscourage(pfrom, connman);
 
     return fMoreWork;
 }
@@ -3480,7 +3483,7 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         if (!lockMain)
             return true;
 
-        if (SendRejectsAndCheckIfBanned(pto, connman))
+        if (SendRejectsAndMaybeDiscourage(pto, connman))
             return true;
         CNodeState &state = *State(pto->GetId());
 

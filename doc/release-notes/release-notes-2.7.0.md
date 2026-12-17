@@ -476,6 +476,22 @@ Version rolling is not supported on this chain.
 - A message that fails to parse for any other reason now writes one line in
   the `net` category. Before, it wrote a block of seven lines to `debug.log`.
   It wrote the same block to standard error.
+- A peer whose ban score reaches `-banscore` is now discouraged. The node
+  disconnects it as before and no longer bans its address. The address goes
+  into a filter held in memory. The filter keeps at least the last 50,000
+  such addresses and takes about 540 kB. The node opens no connection to a
+  discouraged address. It accepts one inbound while two or more inbound slots
+  are free. When the slots fill, the node evicts that peer before the others
+  it doesn't protect. About one other
+  address in a million also matches the filter and is treated the same way.
+  `listbanned` no longer shows a misbehaving peer. It shows the bans set with
+  `setban` or the GUI. It also shows the bans an earlier release wrote to
+  `banlist.dat` until they expire. `clearbanned` and `setban remove` don't
+  clear a discouraged address. A restart clears them all. `-bantime` now sets
+  the default length of a manual ban only. The log line
+  `BAN THRESHOLD EXCEEDED` now reads `DISCOURAGE THRESHOLD EXCEEDED`. Before,
+  each misbehaving address was banned for 24 hours into a list with no cap.
+  The node read the whole list at every connection.
 
 ### Fixes
 
