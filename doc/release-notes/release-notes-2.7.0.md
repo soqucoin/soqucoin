@@ -118,7 +118,9 @@ again.
 A pool that serves `getblocktemplate` and submits with `submitblock` on one
 node upgrades that node now. An earlier release can deadlock it (see
 "Fixes" below). Until it upgrades, the pool can poll templates from one node
-and submit blocks to another. A pool that mines through `getauxblock` or
+and submit blocks to another. It then sends no `submitblock` to the template
+node and no `getblocktemplate` to the other. A setting that sends each block
+to every node or polls every node undoes the split. A pool that mines through `getauxblock` or
 `createauxblock` and `submitauxblock` isn't affected.
 
 The data directory of a 2.6.x node carries over on every network. A mainnet
@@ -589,8 +591,8 @@ that holds a transaction whose sequence lock hasn't passed is now refused.
 - `submitblock` could deadlock the node while a `getblocktemplate` call ran.
   Both calls then waited for good. The node stopped connecting and relaying
   blocks. A block passed to `submitblock` could fail to reach the network.
-  Every later RPC call was refused with HTTP 500 `Work queue depth exceeded`.
-  Only killing the process ended it. Every earlier mainnet release has the
+  Later RPC calls hung. Once the work queue was full, each new call was
+  refused with HTTP 500 `Work queue depth exceeded`. Only killing the process ended it. Every earlier mainnet release has the
   fault. It reaches a node that serves `getblocktemplate` and takes blocks
   through `submitblock`. A pool on `getauxblock` or `createauxblock` and
   `submitauxblock` wasn't exposed. Those calls take a lock of their own.
