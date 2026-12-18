@@ -31,9 +31,11 @@ version's rules. From block 131,000 it accepts a spend of a version 6 output
 that 2.7.0 refuses. It relays such a spend. A producer on 2.6.x mines it from
 its own templates. The producer needs no change to its own policy for that.
 
-A 2.7.0 node refuses such a spend when a peer sends it. The reason is
-`mandatory-script-verify-flag-failed`. The peer's ban score stays at 0, as
-below block 131,000. A 2.6.x peer that relays the spend stays connected and
+A 2.7.0 node refuses such a spend when a peer sends it. Where the scripts
+refuse the spend, the reason begins `mandatory-script-verify-flag-failed`. A
+relay rule can refuse it first under its own reason. The peer's ban score
+stays at 0, as below block 131,000. A 2.6.x peer that relays the spend stays
+connected and
 is not banned. The 2.7.0 node never relays the refused spend. It doesn't
 relay one from a whitelisted peer either. A peer that sends a block holding
 the spend is still scored. On a network where the version's height is 0, the
@@ -68,16 +70,18 @@ What follows depends on the hash power that runs 2.7.0.
   The 2.7.0 nodes then stop at the block before the refused one. They extend
   only what 2.7.0 producers build. The version 6 rules do not hold on the
   heavier branch.
-- The finality horizon limits the way back. It applies outside initial block
-  download. A node there refuses a new header that forks 288 blocks or more
-  below its tip. A 2.6.x node can follow the refused branch that far. It can
-  then refuse new headers of the 2.7.0 branch. A running node in that state
-  recovers only by hand, as below.
+- The finality horizon limits the way back. A node refuses a new header that
+  forks 288 blocks or more below its tip. The rule holds on mainnet, testnet
+  and stagenet outside initial block download. On regtest the horizon is off
+  unless `-maxreorgdepth` sets one. A 2.6.x node can follow the refused
+  branch that far. It can then refuse new headers of the 2.7.0 branch. A
+  running node in that state recovers only by hand, as below.
 
 A node upgraded after it connected such a block stays on it. Blocks already
 connected are not checked again. Its operator runs `invalidateblock` on the
-hash of the earliest block that 2.7.0 refuses. The node then moves to the
-2.7.0 branch.
+hash of the earliest block that 2.7.0 refuses. `invalidateblock` is a hidden
+RPC that `help` doesn't list. `soqucoin-cli invalidateblock <hash>` runs it.
+The node then moves to the 2.7.0 branch.
 
 `invalidateblock` needs the block and undo data back to that block. Without it
 the node stops. A node run with `-prune` keeps at least the last 1,440 blocks
@@ -100,14 +104,24 @@ expected about 6 January 2027 at the rate above.
 Below 90 percent a point release is cut that day. It moves the height later.
 
 Every operator installs that point release the day it appears. A 2.7.0 node
-that skips it keeps block 131,000. From there it refuses blocks that the point
-release accepts.
+that skips it keeps block 131,000. From block 131,000 to the new height it
+enforces the rules that start at 131,000. The point release doesn't enforce
+them there. The node that skipped it refuses a block in that range that breaks
+them. The point release accepts that block.
 
 Upgrading
 ---------
 
 Stop the running daemon. Replace `soqucoind` and `soqucoin-cli`. Start it
 again.
+
+A pool that serves `getblocktemplate` and submits with `submitblock` on one
+node upgrades that node now. An earlier release can deadlock it (see
+"Fixes" below). Until it upgrades, the pool can poll templates from one node
+and submit blocks to another. It then sends no `submitblock` to the template
+node and no `getblocktemplate` to the other. A setting that sends each block
+to every node or polls every node undoes the split. A pool that mines through `getauxblock` or
+`createauxblock` and `submitauxblock` isn't affected.
 
 The data directory of a 2.6.x node carries over on every network. A mainnet
 node that last ran 2.5.0 or older still needs a fresh data directory.
@@ -119,22 +133,34 @@ The node now refuses to start on some block assembly settings (see "Block
 assembly" below). Check `-blocklaneweight`, `-blockbulktxfee` and `-blockmintxfee` in
 `soqucoin.conf` before the restart.
 
+A node with its wallet enabled has three more checks at start. It refuses a
+`-blocklaneweight` under 100,000 and a `-bytespersigop` above 20. "Relay
+rules" below describes both. It also stops on an unencrypted key record that
+fails the new load check. "Wallet" below describes that check.
+
 To confirm after the restart:
 
+    soqucoind -version | head -1
     soqucoin-cli getnetworkinfo | grep subversion
     soqucoin-cli getblockchaininfo | grep -A3 activation_heights
 
-One line shows `"subversion": "/Soqucoin Core:2.7.0/"`. On mainnet the other
-shows `activation_heights` with 131000 for each of the three deployments.
-Testnet, regtest and stagenet show 0. The startup log carries one line for
-each. On mainnet it reads:
+`soqucoind -version` prints the build. The release archives show
+`v2.7.0.0-` and the start of the `v2.7.0` tag's commit hash. A build of a
+clean checkout of the tag shows `v2.7.0`. `git rev-parse v2.7.0^{commit}` prints the tag's
+commit. The second command shows `"subversion": "/Soqucoin Core:2.7.0/"`. On
+mainnet the third shows `activation_heights` with 131000 for each of the three
+deployments. Testnet, regtest and stagenet show 0. The startup log carries one
+line for each. On mainnet it reads:
 
     Deployment p2wsh_dilithium: active from height 131000
 
-A node built from the `main` branch before this tag reports 2.6.1. One built
-after pull request 174 (`dd5c2db87`) sets the bit 9 mark. One built after pull
-request 179 (`3d3c30830`) carries the height as well. Neither is this release.
-Rebuild from the `v2.7.0` tag or install the release build.
+A build of the `main` branch at another commit is not this release. Pull
+request 174 (`dd5c2db87`) put the bit 9 mark in builds of `main`. Pull request
+179 (`3d3c30830`) added the height. Builds of `main` report 2.7.0 in
+`subversion` since pull request 181 (`9b63ad79a`), as the release does. Before
+it they reported 2.6.1. The commit that `soqucoind -version` names tells such a
+build from the release. Rebuild from the `v2.7.0` tag or install the release
+build.
 
 Notable changes
 ---------------
@@ -151,14 +177,15 @@ under:
 
 - The script may hold only the opcodes version 6 executes. Any other byte is
   refused before execution. A byte in a branch not taken is refused too. The
-  set is the pushes and these opcodes:
+  set is the data pushes, `OP_0` and `OP_1` to `OP_16`. `OP_1NEGATE` is
+  refused. The set also holds these opcodes:
 
       IF NOTIF ELSE ENDIF DROP SIZE EQUAL EQUALVERIFY SHA256
       CHECKLOCKTIMEVERIFY CHECKSEQUENCEVERIFY CHECKDILITHIUMKEYHASH
       CAT SUBSTR LEFT RIGHT AND OR XOR MUL DIV MOD
 
-- `OP_SIZE` pushes the length of the top item. The hashed time-lock template
-  now holds its preimage to 32 bytes with `OP_SIZE 32 OP_EQUALVERIFY`.
+- `OP_SIZE` pushes the length of the top item. A hashed time-lock script can
+  hold its preimage to 32 bytes with `OP_SIZE 32 OP_EQUALVERIFY`.
 - `OP_CHECKSEQUENCEVERIFY` follows BIP 112. It fails below transaction version
   2. It fails on an input whose sequence carries the disable flag.
 - A witness holds at most 1,000 satisfaction items. Each item is at most
@@ -207,8 +234,9 @@ No block is refused for any rule below. The top five apply where standardness
 is required, as on mainnet and stagenet.
 
 - A spend of an output of a dormant witness version is refused with
-  `dormant-witness-version`. After the tip moves back the mempool drops what
-  the next block's output rule refuses.
+  `dormant-witness-version`. After the tip moves back, a witness version can
+  be dormant at the next block. The mempool then drops each transaction that
+  pays to that version. It drops their descendants too.
 - An input that spends a witness program with a non-empty scriptSig is
   refused with `witness-scriptsig-not-empty`.
 - A version 6 or 11 script with more than 16 hash opcodes is non-standard.
@@ -236,11 +264,15 @@ is required, as on mainnet and stagenet.
 - A waiting spend of a version 6 output with a lock time of zero is replaced
   by no spend that sets a lock time. The refusal is `txn-mempool-conflict`. A
   claim and a refund do not replace each other in turn.
-- The two rules above read the spend's lock time. A refund by
-  `OP_CHECKSEQUENCEVERIFY` sets a lock time of zero. The two rules do not
-  apply to it. A claim and such a refund replace each other under the fee
-  rules of replacement. A contract whose claim must take a waiting refund's place
-  locks its refund with `OP_CHECKLOCKTIMEVERIFY`.
+- The two rules above read the spend's lock time. Relay takes a refund locked
+  by `OP_CHECKSEQUENCEVERIFY` alone only with a lock time of zero. The
+  `v6-locktime-unchecked` rule below refuses one that sets a lock time.
+  The two rules treat such a refund as they treat a claim. Each has a lock
+  time of zero. A waiting claim or such a refund can be replaced only when it
+  signals replacement. The fee rules of replacement then decide between them.
+  A contract whose
+  claim must take a waiting refund's place locks its refund with
+  `OP_CHECKLOCKTIMEVERIFY`.
 - No transaction may spend an output of a waiting version 6 spend that sets a
   lock time. It is refused with `v6-locktime-parent`. Spend a refund's output
   once a block holds the refund. A child of a claim with a lock time of zero
@@ -327,8 +359,10 @@ peer. No block's validity changes.
 A batch that reaches the tip's work can still stop part way. The node stores
 its headers in order and stops at a header it refuses. The headers ahead of
 that one stay stored, even below the tip's work. A header at a target the
-retarget didn't ask for scores 100. One refused for its time, chain ID or
-version scores 0. Each stored header carries real work at its own target.
+retarget didn't ask for scores 100. One refused as `late-legacy-block` or
+`early-auxpow-block` scores 100 too. One refused as `time-too-old` or
+`time-too-new` scores 0. So does one refused as `bad-chain-id` or
+`bad-version(...)`. Each stored header carries real work at its own target.
 
 A branch announced up to eight headers at a time takes one more round trip.
 The node asks the peer for headers. It stores the branch once its work
@@ -425,7 +459,8 @@ A template now fills a standard lane and takes the rest at a bulk rate.
 A default 2.7.0 template takes a transaction heavier than the lane only at
 the bulk rate. The wallet builds no transaction heavier than half the default
 lane, 100,000 weight. Over that bound it chooses its coins again, largest
-first. A send still over the bound is refused with `Transaction too large`.
+first. A send still over the bound is refused with `Transaction too large: it
+is heavier than the wallet builds in one transaction`.
 Send it in smaller parts.
 
 `doc/pool-integration.md` describes both settings for a pool. The exchange
@@ -437,9 +472,10 @@ Templates built by this release set bit 9 beside the bit 15 mark of 2.6.0. A
 directly mined block reads `0x53518204`. A merge-mined block reads
 `0x53518304`. A 2.6.x block reads `0x53518004` or `0x53518104`.
 
-No header check reads bit 9. Bit 9 is the bit of the CSFS deployment. No
-network starts that deployment as configured. A block that carries the chain id never counts
-as a version-bits signal.
+No header check reads bit 9. Bit 9 is the bit of the CSFS deployment. On
+testnet, regtest and stagenet CSFS is active from height 0 with no
+signalling. It never starts on mainnet. A block that carries the chain id
+never counts as a version-bits signal.
 
 A marked block shows that its template came from code carrying the mark.
 Builds of `main` made between the mark's merge and this tag carry the mark
@@ -475,8 +511,8 @@ Version rolling is not supported on this chain.
   zero still answers -1 when it has no estimate and the lane has room.
 - `getblockchaininfo` now reports `verificationprogress` below 1 while a
   mainnet node syncs. The chain's transaction statistics are pinned at block
-  92,364. A synced node reads below 0.9995 only after about three hours
-  with no new block.
+  92,364. With no new block, a synced node reads below 0.9995 only after
+  about 3.4 hours. The wait grows longer as the chain grows.
 - `getblockchaininfo` carries `headers_declined`. It counts the headers
   declined since the node started. `getpeerinfo` carries the same count for
   each peer.
@@ -543,8 +579,25 @@ Version rolling is not supported on this chain.
   transaction that has left the mempool now leaves the queue at the next
   pass. Below 1,000 the node announces as before.
 
+### Regtest
+
+Regtest now has the CSV deployment active from genesis, as the other networks
+do. Regtest blocks enforce BIP 68 sequence locks and BIP 113 median time past
+from height 0. Before, neither applied to a regtest block. A regtest block
+that holds a transaction whose sequence lock hasn't passed is now refused.
+
 ### Fixes
 
+- `submitblock` could deadlock the node while a `getblocktemplate` call ran.
+  Both calls then waited for good. The node stopped connecting and relaying
+  blocks. A block passed to `submitblock` could fail to reach the network.
+  Later RPC calls hung. Once the work queue was full, each new call was
+  refused with HTTP 500 `Work queue depth exceeded`. Only killing the process ended it. Every earlier mainnet release has the
+  fault. It reaches a node that serves `getblocktemplate` and takes blocks
+  through `submitblock`. A pool on `getauxblock` or `createauxblock` and
+  `submitauxblock` wasn't exposed. Those calls take a lock of their own.
+  `submitblock` now runs one call at a time under a lock of its own too.
+  PowerPool found and fixed the fault in pull request 215.
 - Six functions computed a value through a step C++ leaves undefined. They
   include the SHA-256 and RIPEMD-160 write loops. Each now computes the same
   value without that step. No digest, verdict or address changes.
@@ -565,8 +618,7 @@ Version rolling is not supported on this chain.
   limit below that amount and applies at every height. A block's token mint
   and burn totals get the same check on testnet, regtest and stagenet. Neither
   token is scheduled on mainnet. A coinbase is one
-  transaction and pays 20 billion SOQ at most. A mempool whose fees passed
-  that with the subsidy made every block template fail. The miner now leaves
+  transaction and pays 20 billion SOQ at most. The miner now leaves
   out a transaction whose fee would carry the coinbase past it. The mempool
   refuses a transaction whose inputs do not fit as
   `bad-txns-inputvalues-outofrange`. The fee totals the mempool keeps for a
@@ -603,7 +655,11 @@ The archive's line must read OK.
 
 - The version is 2.7.0 in `configure.ac`, `src/clientversion.h` and
   `doc/Doxyfile`.
-- The release archives are built as the 2.6.1 archives were. The release page
+- The macOS archives now carry the wallet. Their build makes Berkeley DB 5.3
+  for it. The 2.6.1 macOS archives were built without the wallet. A macOS
+  node now loads a wallet unless it runs with `-disablewallet`. The three
+  wallet checks at start under "Upgrading" then apply to it. The Linux
+  and Windows archives are built as the 2.6.1 archives were. The release page
   shows this file as its notes.
 
 ### Documentation
@@ -630,4 +686,5 @@ Known limitations
 Credits
 -------
 
+Thanks to PowerPool for finding and fixing the `submitblock` deadlock.
 Thanks to everyone who contributed to this release.
