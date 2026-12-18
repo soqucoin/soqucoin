@@ -10,18 +10,18 @@ and how to build from source.
 
 The current release is 2.7.0. Its [release page](https://github.com/soqucoin/soqucoin/releases)
 ships five archives and two check files: `SHA256SUMS` and its signature
-`SHA256SUMS.asc`. Each archive holds two programs at
-the top level: `soqucoind`, the node, and `soqucoin-cli`, the command line tool
-you use to talk to it (`.exe` on Windows). There's no graphical wallet app and
-no 32-bit build. Older releases carried other archives as well, so check the
-asset list on the release you download.
+`SHA256SUMS.asc`. Each archive holds two programs at the top level.
+`soqucoind` is the node. `soqucoin-cli` is the command line tool you use to
+talk to it. On Windows both names end in `.exe`. There's no graphical wallet
+app and no 32-bit build. Older releases carried other archives as well. Check
+the asset list on the release you download.
 
 | Archive | System | Node wallet |
 | :--- | :--- | :--- |
-| `linux-x64.tar.gz` | 64-bit Linux, x86-64: Ubuntu 22.04 or newer, Debian 12 or newer, Fedora | Included |
-| `linux-arm64.tar.gz` | 64-bit Linux, ARM64: the same distributions, Raspberry Pi OS (Trixie) | Included |
-| `macos-arm64.tar.gz` | macOS 15 or later, Apple silicon | Built without it |
-| `macos-x64.tar.gz` | macOS 15 or later, Intel | Built without it |
+| `linux-x64.tar.gz` | 64-bit Linux on x86-64 | Included |
+| `linux-arm64.tar.gz` | 64-bit Linux on ARM64, Raspberry Pi OS (Trixie) among them | Included |
+| `macos-arm64.tar.gz` | macOS 15 or later, Apple silicon | Included |
+| `macos-x64.tar.gz` | macOS 15 or later, Intel | Included |
 | `windows-x64.zip` | 64-bit Windows | Included |
 
 **Linux.** Both Linux builds carry their libraries and need nothing installed.
@@ -41,9 +41,9 @@ xattr -d com.apple.quarantine soqucoind soqucoin-cli
 **Windows.** Unzip anywhere, for example `C:\soqucoin`, and run the programs
 from PowerShell in that folder.
 
-If you need the node wallet on a Mac, build from source.
-The wallet is part of a source build unless you configure with
-`--disable-wallet`.
+The macOS archives carry the wallet from 2.7.0 on. The 2.6.1 macOS archives
+were built without it. A source build includes the wallet unless you configure
+with `--disable-wallet`.
 
 ### Checking your download
 
@@ -55,6 +55,8 @@ You need GnuPG (`gpg`). Most Linux systems have it. On macOS, install it with
 Homebrew: `brew install gnupg`. On Windows, Gpg4win installs it.
 
 Download `SHA256SUMS`, `SHA256SUMS.asc` and your archive into one folder.
+`SHA256SUMS.asc` goes up on the release page after the archives. If it isn't
+listed yet, wait for it. Don't run the archive before both checks pass.
 Import the release key and check the signature:
 
 ```bash
@@ -93,18 +95,17 @@ Get-FileHash .\soqucoin-v2.7.0-windows-x64.zip
 Select-String windows SHA256SUMS
 ```
 
-The two hashes have to match. PowerShell prints its hash in capitals, which
+The two hashes have to match. PowerShell prints its hash in capitals. The case
 doesn't matter. Use the version number of the release you downloaded in place
 of `v2.7.0`.
 
 A good signature tells you `SHA256SUMS` was signed with the release key. A
 matching hash tells you the archive is the one `SHA256SUMS` lists. Releases
 before 2.7.0 carry no signature. For those, a match only tells you the archive
-arrived intact. The archives and `SHA256SUMS` are
-built from the tagged commit by the [release workflow](.github/workflows/release.yml)
-on GitHub Actions, and the run for each tag is public in the repository's
-Actions tab. If you'd rather not trust a prebuilt binary at all, build from
-source.
+arrived intact. The [release workflow](.github/workflows/release.yml) builds
+the archives and `SHA256SUMS` from the tagged commit on GitHub Actions. The run
+for each tag is public in the repository's Actions tab. If you'd rather not
+trust a prebuilt binary at all, build from source.
 
 ## The node wallet
 

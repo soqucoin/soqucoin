@@ -8,8 +8,8 @@ You don't need a node to mine on SOQUPOOL or to hold SOQ in SoquShield. You run 
 
 New chains attract scammers. Most of what goes wrong for new operators is somebody offering "help".
 
-- Download only from the [GitHub releases page](https://github.com/soqucoin/soqucoin/releases). Check the signature and the checksum (step 1 shows how).
-- Nobody on our team will DM you a download link, a config file or a list of peers. If someone does, it's a scam.
+- Check the signature and the checksum of what you download (step 1 shows how). Download only from the [GitHub releases page](https://github.com/soqucoin/soqucoin/releases).
+- Our team never DMs you a download link, a config file or a peer list. If someone does, it's a scam.
 - Don't add `addnode=` or `connect=` lines that anyone gives you. Your node finds the network on its own through the seeds built into it. A stranger's peer list is the easiest way to get you onto a fake chain.
 - Never share a seed phrase or a `wallet.dat` file with anyone, for any reason.
 
@@ -26,7 +26,7 @@ Our official channels are X [@soqucoin](https://x.com/soqucoin), Telegram [t.me/
 
 The chain started on 13 October 2026 and is still small, so it won't use much for a long time. Our own stagenet nodes run in about 120 MB of memory. A machine with 2 GB of RAM and 20 GB of free disk has plenty of room, and that includes a small cloud server.
 
-The current release is **2.7.0**. It enforces the rules of witness version 6 from mainnet block **131,000**. Three deployments carry them: `p2wsh_dilithium`, `dilithium_keyhash` and `v6_controlflow`. Block 131,000 is expected about 13 January 2027. A miner on a 2.7.0 node changes nothing. Its templates follow the new rules. Every node operator upgrades before block 131,000. From that block a node still on 2.6.x accepts spends that 2.7.0 refuses. It can follow a branch the network then abandons. A confirmation seen on that branch is undone. The [release notes](release-notes/release-notes-2.7.0.md) describe what happens then. They also say how a point release can move the height later. Mainnet needs 2.5.1 or newer to start at all: block 1 carries the genesis migration, and only those releases know the rule for it, so an older release rejects block 1 and stops there.
+The current release is **2.7.0**. It enforces the rules of witness version 6 from mainnet block **131,000**. Three deployments carry them: `p2wsh_dilithium`, `dilithium_keyhash` and `v6_controlflow`. Block 131,000 is expected about 13 January 2027. A miner on a 2.7.0 node changes nothing. Its templates follow the new rules. Every node operator upgrades before block 131,000. From that block a node still on 2.6.x accepts spends that 2.7.0 refuses. It can follow a branch the network then abandons. A confirmation seen on that branch is undone. The [release notes](release-notes/release-notes-2.7.0.md) describe what happens then. They also say how a point release can move the height later. Mainnet needs 2.5.1 or newer to start at all. Block 1 carries the genesis migration. Only those releases know its rule. An older release rejects block 1 and stops there.
 
 ## Step 1: Download and check it
 
@@ -44,7 +44,7 @@ gpg --import release-key.asc
 gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
 
-`gpg` must print `Good signature` and the primary key fingerprint `6CB8525003694A4A1AC8434DAAA487B347D88593`. A warning that the key isn't certified with a trusted signature is expected. The fingerprint is what you check. If `gpg` is missing, install the `gnupg` package.
+`gpg` must print `Good signature` and the primary key fingerprint `6CB8525003694A4A1AC8434DAAA487B347D88593`. A warning that the key isn't certified with a trusted signature is expected. The fingerprint is what you check. If `gpg` is missing, install the `gnupg` package. `SHA256SUMS.asc` goes up on the release page after the archives. If it isn't listed yet, wait for it and download it again.
 
 Then check the archive:
 
@@ -83,7 +83,7 @@ Same checks as on Linux: the fingerprint, then `OK`. Anything else from either c
 tar xzf soqucoin-v2.7.0-macos-arm64.tar.gz
 ```
 
-If you downloaded with a browser instead of `curl`, macOS will block the programs because they aren't notarized by Apple. Clear that with:
+Apple hasn't notarized the programs. If you downloaded with a browser instead of `curl`, macOS blocks them. Clear that with:
 
 ```bash
 xattr -d com.apple.quarantine soqucoind soqucoin-cli
@@ -100,7 +100,7 @@ Get-FileHash .\soqucoin-v2.7.0-windows-x64.zip
 Select-String windows SHA256SUMS
 ```
 
-`gpg` must print `Good signature` and the fingerprint shown under Linux. The two long hashes have to match (PowerShell prints its hash in capitals; that's fine). Unzip it to a folder such as `C:\soqucoin`. In the steps below, use `.\soqucoind.exe` and `.\soqucoin-cli.exe` from that folder in place of `./soqucoind` and `./soqucoin-cli`, and run the node in its own window without `-daemon`.
+`gpg` must print `Good signature` and the fingerprint shown under Linux. The two long hashes have to match. PowerShell prints its hash in capitals. The case doesn't matter. Unzip the archive to a folder such as `C:\soqucoin`. In the steps below, run `.\soqucoind.exe` and `.\soqucoin-cli.exe` from that folder. They take the place of `./soqucoind` and `./soqucoin-cli`. Run the node in its own window without `-daemon`.
 
 ## Step 2: Start it
 
@@ -124,7 +124,7 @@ Check you're running the right release:
 ./soqucoind -version
 ```
 
-It should print `Soqucoin Core Daemon version v2.7.0.0-` followed by the release commit (or just `v2.7.0` if you built it yourself).
+The release build prints `Soqucoin Core Daemon version v2.7.0.0-c7944d8` on its first line. If you built the `v2.7.0` tag yourself, it prints `version v2.7.0`.
 
 Then check that it carries the activation heights:
 
@@ -144,8 +144,8 @@ The node keeps its data and its log (`debug.log`) here:
 
 Two things catch people who've run a node before:
 
-- **You ran stagenet.** If `soqucoin.conf` in the data folder has a `stagenet=1` line, your node is on stagenet. `getblockchaininfo` tells you which one: `"chain": "main"` is mainnet and `"chain": "stagenet"` is stagenet. Delete that line and restart.
-- **You ran a mainnet node with 2.5.0 or older.** Stop it, rename the data folder (for example to `Soqucoin.old`) and start 2.7.0 fresh. Renaming instead of deleting keeps any wallet that was in it.
+- **You ran stagenet.** A `stagenet=1` line in the data folder's `soqucoin.conf` means stagenet. `getblockchaininfo` tells you which one: `"chain": "main"` is mainnet and `"chain": "stagenet"` is stagenet. Delete that line and restart.
+- **You ran a mainnet node with 2.5.0 or older.** Stop it. Rename the data folder, for example to `Soqucoin.old`. Then start 2.7.0 fresh. Renaming instead of deleting keeps any wallet that was in it.
 
 ## Step 3: What normal looks like
 
@@ -211,7 +211,7 @@ Your node doesn't need mining turned on. On a regular node, `getblocktemplate` r
 
 The node's built-in wallet works on mainnet and stagenet. If you only need to validate and relay blocks, add `disablewallet=1` to `soqucoin.conf` in the data folder. That takes the wallet out of startup and out of the RPC commands. SoquShield and the SDK give you addresses and signing without the node wallet.
 
-The Linux and Windows builds come with the wallet. The macOS builds are made without it, so wallet commands like `getnewaddress` answer `error code: -32601` there. If you need the node wallet on a Mac, build from source. The wallet is part of a source build. The [source build steps](#building-from-source) on this page cover Linux, and [INSTALL.md](../INSTALL.md) points to the macOS build steps.
+Every 2.7.0 release build comes with the wallet. The macOS builds of earlier releases were made without it. On a 2.6.1 macOS build, wallet commands like `getnewaddress` answer `error code: -32601`. A source build includes the wallet too. The [source build steps](#building-from-source) on this page cover Linux. [INSTALL.md](../INSTALL.md) points to the macOS build steps.
 
 ## When something goes wrong
 
@@ -241,7 +241,7 @@ Keep `debug.log` and tell us in the Telegram channel which release file you down
 
 ## Updates in the first weeks
 
-Release 2.6.0 pins the chain's history: a minimum chain work a node must reach before it leaves initial block download, an assumed-valid block, and checkpoints at blocks 1, 1,502 and 2,029 below which a node that holds them accepts no fork. Stay on the current release. Each release's notes name the height by which you need it to stay in sync. For 2.7.0 that height is block 131,000. If a point release moves the height, the release page and our channels carry the new height at least a week before the old one, and every node installs the point release the day it appears.
+Release 2.6.0 pins the chain's history. A node must reach a minimum chain work before it leaves initial block download. The release also sets an assumed-valid block. It adds checkpoints at blocks 1, 1,502 and 2,029. A node that holds them accepts no fork below them. Stay on the current release. Each release's notes name the height by which you need it to stay in sync. For 2.7.0 that height is block 131,000. A point release can move the height. The release page and our channels then carry the new height. They carry it at least a week before the old one. Every node installs the point release the day it appears.
 
 ## Practicing on stagenet
 
