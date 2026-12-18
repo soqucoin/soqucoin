@@ -136,6 +136,7 @@ testScripts = [
     'wallet_lane_bound.py',
     'lane_bulk_rate_relay.py',
     'estimate_fee_floor.py',
+    'submitblock-gbt-concurrency.py',
     'pat-commitment.py',
     'witness-prune-serving.py',
     'witness-prune-ibd.py',
