@@ -49,8 +49,10 @@ from test_framework.blocktools import add_witness_commitment, create_block, crea
 from test_framework.script import CScript, OP_12
 
 COINBASE_MATURITY = 60
-# The longest a block may take from its first announcement to the tip.
-COMPLETED_WITHIN = 5
+# The longest a block may take from its first announcement to the tip, in
+# seconds. The time measured holds two RPC calls and three ping round trips;
+# the download window the first peer could hold the block for is 50 seconds.
+COMPLETED_WITHIN = 20
 BLOCKS_UNDER_TEST = 5
 
 # An output a test can spend without a signature: a witness program of a

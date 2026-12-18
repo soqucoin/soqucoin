@@ -7,8 +7,9 @@
 # What a second or a third request for a block is held to. The companion of
 # p2p-compactblocks-parallel.py, which covers who is asked.
 #
-# One node. It opened the connections to the peers named o and so, so it
-# counts them as outbound; the others connected to it. A block under test
+# One node. It opened the connections to the peers named h, o and so, so it
+# counts them as outbound; the others connected to it. h is the first peer in
+# the node's list and never announces by cmpctblock. A block under test
 # carries one transaction the node does not have. The requests the node holds
 # are read from getpeerinfo (inflight) by peer address.
 #
@@ -35,14 +36,37 @@
 #    the node drops the peer.
 # 7. Three peers hold one block's requests and leave, in each of the six
 #    orders. Every time the requests of those that stay are the ones left.
-# 8. Three peers hold one block's requests and none answers. All three are
-#    dropped when one download window has passed (50 seconds on regtest), not
-#    later; another peer then completes the block.
+# 8. Requests for one block made one after another, none answered: the
+#    second at once, the third 44 seconds after the first. The peer holding
+#    the first is dropped when one download window has passed (50 seconds on
+#    regtest). The other two requests end then, with no score and both peers
+#    still connected, and the block is asked for in full of one peer: h, the
+#    peer the node connected to first, which has the header and held no
+#    request, in all but a rare ordering of the node's turns.
 # 9. A peer holds the second request for one block and then the first for
 #    the next. Its reply for the former does not match. The window of the
 #    latter keeps its start: the peer is dropped 50 seconds after its first
-#    request.
-# 10. When the last peer has left, the node is up: it checks its download
+#    request. Meanwhile another peer takes a second request for the former
+#    block 44 seconds after its first, and the peer holding the first leaves.
+#    That late request ends one window after the block's first request, and
+#    h is asked for the block.
+# 10. A compact block that reads whole, from a peer holding no request, ends
+#    the request another peer holds for the block.
+# 11. A blocktxn reply with one transaction too many from the peer holding a
+#    block's second request is scored 100: the node drops the peer, and the
+#    first request stands.
+# 12. A block the node refuses before storing it (a transaction spends one
+#    output twice), completed by the peer holding the second request: that
+#    request ends, the first stands, no peer is scored.
+# 13. A peer with sixteen blocks in flight takes no second request.
+# 14. The stalling timer. The node is 1,025 blocks behind and has every block
+#    of its download window but the first two. One peer holds the first
+#    request for the first of them and the second request for the next; a
+#    second peer holds the second request for the first. The node times the
+#    peer with the oldest request, and a reply from it that does not match,
+#    1.4 seconds into the 2 seconds, starts no new 2 seconds: the peer is
+#    dropped on time and the second peer is still connected then.
+# 15. When the last peer has left, the node is up: it checks its download
 #    counters at that point.
 #
 
@@ -56,18 +80,25 @@ from test_framework.util import assert_equal, bytes_to_hex_str, p2p_port, start_
 # asyncore is taken from mininode. Imported here by name, Python 3.10 and 3.11
 # write a deprecation warning to stderr, and the test runner fails a test that
 # writes there.
-from test_framework.mininode import (BlockTransactions, CBlockHeader, CTxInWitness, HeaderAndShortIDs, NetworkThread,
-                                     NodeConn, P2PHeaderAndShortWitnessIDs, PrefilledTransaction, SingleNodeConnCB,
-                                     mininode_lock, mininode_socket_map, msg_cmpctblock, msg_headers, msg_sendcmpct,
-                                     msg_version, msg_witness_block, msg_witness_blocktxn, wait_until, NODE_NETWORK,
-                                     NODE_WITNESS, asyncore)
+from test_framework.mininode import (BlockTransactions, CBlockHeader, CInv, CTxInWitness, HeaderAndShortIDs,
+                                     NetworkThread, NodeConn, P2PHeaderAndShortWitnessIDs, PrefilledTransaction,
+                                     SingleNodeConnCB, mininode_lock, mininode_socket_map, msg_cmpctblock, msg_headers,
+                                     msg_inv, msg_sendcmpct, msg_version, msg_witness_block, msg_witness_blocktxn,
+                                     wait_until, NODE_NETWORK, NODE_WITNESS, asyncore)
 from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase, create_transaction
 from test_framework.script import CScript, OP_12
 
 COINBASE_MATURITY = 60
-BLOCKS_UNDER_TEST = 20
+BLOCKS_UNDER_TEST = 26
 # max(the block spacing, 10 seconds) times 5 (net_processing.cpp, SendMessages).
 DOWNLOAD_WINDOW = 50
+# How long after a block's first request a late request for it is made.
+LATE_REQUEST = DOWNLOAD_WINDOW - 6
+# MAX_BLOCKS_IN_TRANSIT_PER_PEER and BLOCK_DOWNLOAD_WINDOW (validation.h).
+BLOCKS_IN_TRANSIT_PER_PEER = 16
+BLOCK_DOWNLOAD_WINDOW = 1024
+# BLOCK_STALLING_TIMEOUT (validation.h), in seconds.
+STALLING_TIMEOUT = 2
 # Three peers, the first of them outbound, for each order of leaving.
 ORDERS = list(itertools.permutations(range(3)))
 
@@ -88,6 +119,8 @@ class Peer(SingleNodeConnCB):
         self.asked_to_announce = False
         self.block_txn_requests = []
         self.block_requests = []
+        # The blocks the peer sends when asked, by hash.
+        self.serving = {}
 
     def on_inv(self, conn, message):
         pass
@@ -105,6 +138,8 @@ class Peer(SingleNodeConnCB):
     def on_getdata(self, conn, message):
         for inv in message.inv:
             self.block_requests.append(inv.hash)
+            if inv.hash in self.serving:
+                conn.send_message(msg_witness_block(self.serving[inv.hash]))
 
     def wait_for_verack(self):
         assert wait_until(lambda: self.verack_received, timeout=30)
@@ -171,12 +206,14 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.is_network_split = False
         self.nodes = start_nodes(self.num_nodes, self.options.tmpdir, [["-bind=127.0.0.1", "-debug=net"]])
         node = self.nodes[0]
+        self.h = Peer("h")
         self.o1 = Peer("o1")
         self.inbound = [Peer("i%d" % n) for n in range(1, 6)]
         # For each order of leaving: an outbound peer and two inbound.
         self.leaving = [(Peer("so%d" % n), Peer("sf%d" % n), Peer("st%d" % n)) for n in range(len(ORDERS))]
-        outbound = [self.o1] + [trio[0] for trio in self.leaving]
-        inbound = self.inbound + [peer for trio in self.leaving for peer in trio[1:]]
+        self.extra = [Peer("e%d" % n) for n in range(1, 9)]
+        outbound = [self.h, self.o1] + [trio[0] for trio in self.leaving]
+        inbound = self.inbound + [peer for trio in self.leaving for peer in trio[1:]] + self.extra
         self.peers = outbound + inbound
         for peer in outbound:
             dialled_by(node, peer)
@@ -283,6 +320,16 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
             expected[peer.addr] = [self.height + n for n in above]
         assert_equal(held, expected)
 
+    def headers_for(self, blocks):
+        headers = msg_headers()
+        headers.headers = [CBlockHeader(block) for block in blocks]
+        return headers
+
+    def asked_in_full(self, peers, block):
+        """The peers among those named that the node asked for the full block."""
+        with mininode_lock:
+            return [peer for peer in peers if block.sha256 in peer.block_requests]
+
     def leaves(self, peer):
         peer.connection.disconnect = True
         self.peers.remove(peer)
@@ -297,6 +344,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
 
     def run_test(self):
         node = self.nodes[0]
+        h = self.h
         o1 = self.o1
         i1, i2, i3, i4, i5 = self.inbound
         self.tip = int(node.getbestblockhash(), 16)
@@ -458,41 +506,48 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
             i1.send_and_ping(msg_witness_block(block))
             self.now_the_tip(block)
 
-        # 8. Three requests for one block, none answered.
+        # 8. Requests for one block made one after another, none answered.
         self.deliver(o1)
         self.deliver(i2)
         block, announce, answer = self.block_under_test()
         started = time.time()
-        holders = [i5, o1, i2]
-        for peer in holders:
-            assert self.asked(peer, block, announce), "%s was not asked" % peer.name
-        self.check_in_flight(dict((peer, [1]) for peer in holders))
-
-        def dropped():
-            with mininode_lock:
-                return [peer for peer in holders if peer.closed]
-        # A request counted beside the first would add half a window to
-        # the others' timers: 75 seconds or more.
+        assert self.asked(i5, block, announce)
+        h.send_and_ping(self.headers_for([block]))
+        assert self.asked(o1, block, announce)
+        self.check_in_flight({i5: [1], o1: [1]})
+        time.sleep(max(0, started + LATE_REQUEST - time.time()))
+        assert self.asked(i2, block, announce)
+        self.check_in_flight({i5: [1], o1: [1], i2: [1]})
+        assert_equal(self.asked_in_full([h, o1, i2], block), [])
+        # A request counted beside the first would add half a window to the
+        # first peer's timer: 75 seconds or more.
         latest = started + DOWNLOAD_WINDOW + 20
-        while not dropped() and time.time() < latest:
+        while not i5.closed and time.time() < latest:
             time.sleep(0.05)
-        assert dropped(), "no peer was dropped for the block"
+        assert i5.closed, "the peer holding the block's first request was not dropped"
         assert time.time() - started > DOWNLOAD_WINDOW - 2, "a peer was dropped before the download window passed"
-        while len(dropped()) < 3 and time.time() < latest:
-            time.sleep(0.05)
-        assert len(dropped()) == 3, \
-            "requests for one block were held past one download window: dropped %s" % [p.name for p in dropped()]
-        for peer in holders:
-            self.peers.remove(peer)
+        self.peers.remove(i5)
         assert wait_until(lambda: len(node.getpeerinfo()) == len(self.peers), timeout=10)
+        # Each of the other two would hold the block for a window of its
+        # own: to 94 seconds for the request made at 44.
+        while not self.asked_in_full([h, o1, i2], block) and time.time() < latest:
+            time.sleep(0.05)
+        in_full = self.asked_in_full([h, o1, i2], block)
+        assert in_full, "requests made one after another held a block past one download window"
+        # h, but for the rare turn in which the first peer's removal falls
+        # between the node's turns to o1 and to i2.
+        assert_equal(len(in_full), 1)
+        self.check_in_flight({in_full[0]: [1]})
+        self.check_not_scored([o1, i2])
         assert node.getbestblockhash() != block.hash
-        assert self.asked(i1, block, announce)
-        i1.send_and_ping(answer)
+        in_full[0].send_and_ping(msg_witness_block(block))
         self.now_the_tip(block)
         self.check_in_flight({})
 
         # 9. A reply that does not match starts no new window. i1 holds the
         # second request for one block, then the first request for the next.
+        self.deliver(i1)
+        self.deliver(i2)
         below, announce_below, answer_below = self.block_under_test()
         tx = self.spend()
         above = self.build_block([tx], prev=below.sha256, height=self.height + 1)
@@ -500,6 +555,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         assert self.asked(i3, below, announce_below)
         assert self.asked(i1, below, announce_below)
         assert self.asked(i1, above, self.announcement(above))
+        h.send_and_ping(self.headers_for([below]))
         self.check_in_flight({i3: [1], i1: [1, 2]})
         time.sleep(DOWNLOAD_WINDOW // 2)
         malleated = copy.deepcopy(below.vtx[1])
@@ -508,6 +564,12 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         assert not self.asked(i1, below, self.answer(below, [malleated]))
         self.check_in_flight({i3: [1], i1: [2]})
         self.check_not_scored([i1, i3])
+        # i2 takes a second request for the block late, and i3, which holds
+        # the first, leaves: i2's is the one request left for it.
+        time.sleep(max(0, started + LATE_REQUEST - time.time()))
+        assert self.asked(i2, below, announce_below)
+        self.check_in_flight({i3: [1], i1: [2], i2: [1]})
+        assert_equal(self.asked_in_full([h, i2], below), [])
         # With i3 gone, i1 holds the one counted request: its window is 50
         # seconds from its first request. From the reply it would be 75.
         self.leaves(i3)
@@ -518,8 +580,147 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         assert time.time() - started > DOWNLOAD_WINDOW - 2, "the peer was dropped before the download window passed"
         self.peers.remove(i1)
         assert wait_until(lambda: len(node.getpeerinfo()) == len(self.peers), timeout=10)
+        # i2's request ends one window after the block's first request. On a
+        # window of its own it would stand to 94 seconds. The block is asked
+        # for in full at the node's next turn to h, and i2 is passed over.
+        while not self.asked_in_full([h, i2], below) and time.time() < latest:
+            time.sleep(0.05)
+        assert_equal([peer.name for peer in self.asked_in_full([h, i2], below)], ["h"])
+        self.check_in_flight({h: [1]})
+        self.check_not_scored([i2])
+        h.send_and_ping(msg_witness_block(below))
+        self.now_the_tip(below)
+        self.check_in_flight({})
 
-        # 10. The last peer leaves and the node is up.
+        # 10. A compact block that reads whole ends another peer's request.
+        e1, e2, e3, e4, e5, e6, e7, e8 = self.extra
+        block, announce, answer = self.block_under_test()
+        assert self.asked(e1, block, announce)
+        whole = HeaderAndShortIDs()
+        whole.initialize_from_block(block, prefill_list=[0, 1], use_witness=True)
+        e2.send_and_ping(msg_cmpctblock(whole.to_p2p()))
+        self.now_the_tip(block)
+        self.check_in_flight({})
+        self.check_not_scored([e1, e2])
+
+        # 11. One transaction too many from the second requester. e2 took a
+        # seat with the block above.
+        block, announce, answer = self.block_under_test()
+        assert self.asked(e1, block, announce)
+        assert self.asked(e2, block, announce)
+        e2.send_message(self.answer(block, [block.vtx[1], block.vtx[1]]))
+        assert wait_until(lambda: e2.closed, timeout=10), \
+            "a blocktxn reply with a transaction too many drew no score from the second requester"
+        self.peers.remove(e2)
+        assert wait_until(lambda: len(node.getpeerinfo()) == len(self.peers), timeout=10)
+        self.check_in_flight({e1: [1]})
+        self.check_not_scored([e1])
+        e1.send_and_ping(answer)
+        self.now_the_tip(block)
+        self.check_in_flight({})
+
+        # 12. A block refused before it is stored, completed by the second
+        # requester. Its transaction spends one output twice.
+        self.deliver(e3)
+        spendable = self.spendable.pop()
+        twice = create_transaction(spendable, 0, b'', spendable.vout[0].nValue - 100000, ANYONE_CAN_SPEND)
+        twice.vin.append(copy.deepcopy(twice.vin[0]))
+        twice.wit.vtxinwit = [CTxInWitness(), CTxInWitness()]
+        for witness in twice.wit.vtxinwit:
+            witness.scriptWitness.stack = [b'\x00']
+        twice.rehash()
+        refused = self.build_block([twice])
+        announce = self.announcement(refused)
+        assert self.asked(e4, refused, announce)
+        assert self.asked(e3, refused, announce)
+        self.check_in_flight({e4: [1], e3: [1]})
+        e3.send_and_ping(self.answer(refused, [twice]))
+        assert node.getbestblockhash() != refused.hash
+        self.check_in_flight({e4: [1]})
+        self.check_not_scored([e3, e4])
+        # Both leave: no peer that stays has announced the block.
+        self.leaves(e3)
+        self.leaves(e4)
+
+        # 13. Sixteen blocks in flight from e5, an announcer; it then
+        # announces a block e6 holds the first request for.
+        self.deliver(e5)
+        block, announce, answer = self.block_under_test()
+        assert self.asked(e6, block, announce)
+        chain = [block]
+        for n in range(1, BLOCKS_IN_TRANSIT_PER_PEER + 1):
+            self.block_time += 1
+            chain.append(self.build_block(prev=chain[-1].sha256, height=self.height + n))
+        with mininode_lock:
+            before = len(e5.block_requests)
+        e5.send_and_ping(self.headers_for(chain))
+        with mininode_lock:
+            assert_equal(e5.block_requests[before:], [b.sha256 for b in chain[1:]])
+        holders = {e6: [1], e5: list(range(2, BLOCKS_IN_TRANSIT_PER_PEER + 2))}
+        self.check_in_flight(holders)
+        assert not self.asked(e5, block, announce), "a peer with sixteen blocks in flight took a second request"
+        self.check_in_flight(holders)
+        e6.send_and_ping(answer)
+        self.now_the_tip(block)
+        for b in chain[1:]:
+            e5.send_and_ping(msg_witness_block(b))
+            self.now_the_tip(b)
+        self.check_in_flight({})
+
+        # 14. The stalling timer. e6 and e7 take seats; e8 will serve the
+        # window; e1 will know a block past it.
+        self.deliver(e6)
+        self.deliver(e7)
+        tx = self.spend()
+        chain = [self.build_block([tx])]
+        self.block_time += 1
+        next_tx = self.spend()
+        chain.append(self.build_block([next_tx], prev=chain[-1].sha256, height=self.height + 1))
+        for n in range(2, BLOCK_DOWNLOAD_WINDOW + 1):
+            self.block_time += 1
+            chain.append(self.build_block(prev=chain[-1].sha256, height=self.height + n))
+        first, second, past_window = chain[0], chain[1], chain[BLOCK_DOWNLOAD_WINDOW]
+        assert self.asked(e6, first, self.announcement(first))
+        assert self.asked(e7, first, self.announcement(first))
+        # e8 announces the 1,025 by headers and sends each block it is asked
+        # for but the second.
+        with mininode_lock:
+            e8.serving = dict((b.sha256, b) for b in chain[2:])
+        e8.send_and_ping(self.headers_for(chain))
+
+        def window_served():
+            with mininode_lock:
+                return chain[BLOCK_DOWNLOAD_WINDOW - 1].sha256 in e8.block_requests
+        assert wait_until(window_served, timeout=120), "the node did not ask for the blocks of its download window"
+        assert e8.sync_with_ping(), "e8: no pong"
+        with mininode_lock:
+            assert_equal(e8.block_requests.count(second.sha256), 1)
+            assert past_window.sha256 not in e8.block_requests
+        assert self.asked(e6, second, self.announcement(second))
+        self.check_in_flight({e6: [1, 2], e7: [1], e8: [2]})
+        assert_equal(node.getblockcount(), self.height)
+        # e1 has a block past the window and nothing in flight: the node
+        # cannot ask it for anything, and times the peer it waits for.
+        e1.send_and_ping(msg_inv([CInv(2, past_window.sha256)]))
+        time.sleep(0.7 * STALLING_TIMEOUT)
+        malleated = copy.deepcopy(next_tx)
+        malleated.wit.vtxinwit[0].scriptWitness.stack = [b'\x00\x01']
+        malleated.rehash()
+        e6.send_message(self.answer(second, [malleated]))
+        replied = time.time()
+        # From the reply the 2 seconds would end 2 seconds after it.
+        latest = replied + 0.8 * STALLING_TIMEOUT
+        while not e6.closed and time.time() < latest:
+            time.sleep(0.02)
+        assert e6.closed, "the peer with the block's oldest request was not dropped 2 seconds into the stall"
+        assert not e7.closed, "the peer with the block's newest request was timed for the stall"
+        self.peers.remove(e6)
+        # The node would time e7 next.
+        self.leaves(e7)
+        self.leaves(e8)
+        assert_equal(node.getblockcount(), self.height)
+
+        # 15. The last peer leaves and the node is up.
         self.check_not_scored(self.peers)
         for peer in list(self.peers):
             self.leaves(peer)
