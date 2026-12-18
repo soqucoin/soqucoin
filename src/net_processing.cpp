@@ -166,6 +166,8 @@ namespace {
         //! request's own time when no other stood for the block, otherwise
         //! the time carried by the oldest request that stood.
         int64_t nBlockSince;
+        //! When this request was made (microseconds).
+        int64_t nSince;
         std::unique_ptr<PartiallyDownloadedBlock> partialBlock;  //!< Optional, used for CMPCTBLOCK downloads
     };
     /**
@@ -478,7 +480,10 @@ bool MarkBlockAsReceived(const uint256& hash, NodeId from_peer) {
 // Requires cs_main.
 // Ends the peer's request for a block when nothing that completes the block
 // came for it. The peer's download and stalling timers stay as they were:
-// MarkBlockAsReceived moves both as for a block that arrived.
+// MarkBlockAsReceived moves both as for a block that arrived. One case moves
+// the download timer: the request now first on the peer's queue was made
+// after the timer's start. The timer then starts when that request was made,
+// so that no request is timed from before it existed.
 void EndBlockRequestUnanswered(const uint256& hash, NodeId nodeid) {
     CNodeState *state = State(nodeid);
     assert(state != NULL);
@@ -486,6 +491,8 @@ void EndBlockRequestUnanswered(const uint256& hash, NodeId nodeid) {
     const int64_t nStallingSince = state->nStallingSince;
     MarkBlockAsReceived(hash, nodeid);
     state->nDownloadingSince = nDownloadingSince;
+    if (!state->vBlocksInFlight.empty())
+        state->nDownloadingSince = std::max(state->nDownloadingSince, state->vBlocksInFlight.front().nSince);
     state->nStallingSince = nStallingSince;
 }
 
@@ -514,11 +521,12 @@ bool MarkBlockAsInFlight(NodeId nodeid, const uint256& hash, const Consensus::Pa
     // A request made while another stands carries the time of the block's
     // first request: SendMessages ends it one download window after that.
     BlocksInFlightMap::iterator itOldest = mapBlocksInFlight.lower_bound(hash);
+    const int64_t nSince = GetTimeMicros();
     const int64_t nBlockSince = (itOldest != mapBlocksInFlight.end() && itOldest->first == hash) ?
-        itOldest->second.second->nBlockSince : GetTimeMicros();
+        itOldest->second.second->nBlockSince : nSince;
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {hash, pindex, fCounted, nBlockSince, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool) : NULL)});
+            {hash, pindex, fCounted, nBlockSince, nSince, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool) : NULL)});
     state->nBlocksInFlight++;
     state->nBlocksInFlightValidHeaders += it->fValidatedHeaders;
     if (state->nBlocksInFlight == 1) {
