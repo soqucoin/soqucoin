@@ -259,8 +259,10 @@ is required, as on mainnet and stagenet.
 - The two rules above read the spend's lock time. Relay takes a refund locked
   by `OP_CHECKSEQUENCEVERIFY` alone only with a lock time of zero. The
   `v6-locktime-unchecked` rule below refuses one that sets a lock time.
-  Neither rule above applies to such a refund. A claim and such a refund
-  replace each other under the fee rules of replacement. A contract whose
+  The two rules treat such a refund as they treat a claim. Each has a lock
+  time of zero. A waiting claim or such a refund can be replaced only when it
+  signals replacement. The fee rules of replacement then decide between them.
+  A contract whose
   claim must take a waiting refund's place locks its refund with
   `OP_CHECKLOCKTIMEVERIFY`.
 - No transaction may spend an output of a waiting version 6 spend that sets a
@@ -352,7 +354,7 @@ that one stay stored, even below the tip's work. A header at a target the
 retarget didn't ask for scores 100. One refused as `late-legacy-block` or
 `early-auxpow-block` scores 100 too. One refused as `time-too-old` or
 `time-too-new` scores 0. So does one refused as `bad-chain-id` or
-`bad-version`. Each stored header carries real work at its own target.
+`bad-version(...)`. Each stored header carries real work at its own target.
 
 A branch announced up to eight headers at a time takes one more round trip.
 The node asks the peer for headers. It stores the branch once its work
@@ -502,7 +504,7 @@ Version rolling is not supported on this chain.
 - `getblockchaininfo` now reports `verificationprogress` below 1 while a
   mainnet node syncs. The chain's transaction statistics are pinned at block
   92,364. With no new block, a synced node reads below 0.9995 only after
-  about 3.5 hours.
+  about 3.4 hours. The wait grows longer as the chain grows.
 - `getblockchaininfo` carries `headers_declined`. It counts the headers
   declined since the node started. `getpeerinfo` carries the same count for
   each peer.
@@ -636,7 +638,9 @@ The archive's line must read OK.
 - The version is 2.7.0 in `configure.ac`, `src/clientversion.h` and
   `doc/Doxyfile`.
 - The macOS archives now carry the wallet. Their build makes Berkeley DB 5.3
-  for it. The 2.6.1 macOS archives were built without the wallet. The Linux
+  for it. The 2.6.1 macOS archives were built without the wallet. A macOS
+  node now loads a wallet unless it runs with `-disablewallet`. The three
+  wallet checks at start under "Upgrading" then apply to it. The Linux
   and Windows archives are built as the 2.6.1 archives were. The release page
   shows this file as its notes.
 
