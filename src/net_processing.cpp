@@ -162,6 +162,10 @@ namespace {
         //! block had a validated header at the time of request and no other
         //! peer held a request for it.
         bool fValidatedHeaders;
+        //! When the block's first request was made (microseconds): this
+        //! request's own time when no other stood for the block, otherwise
+        //! the time carried by the oldest request that stood.
+        int64_t nBlockSince;
         std::unique_ptr<PartiallyDownloadedBlock> partialBlock;  //!< Optional, used for CMPCTBLOCK downloads
     };
     /**
@@ -436,7 +440,10 @@ static const NodeId ANY_PEER = -1;
 
 // Requires cs_main.
 // Returns a bool indicating whether a request for the block was cleared.
-// Also used if a block was /not/ received and timed out
+// Also used, through EndBlockRequestUnanswered, when a request ends with no
+// block received: a reply that does not complete it, or a second or third
+// request at the end of its window. A peer dropped for its download timeout
+// is not passed through here: FinalizeNode removes its requests.
 // With from_peer other than ANY_PEER the request is cleared only when that
 // peer holds it, so what one peer sends leaves another peer's download as it was.
 // With ANY_PEER every request for the block is cleared.
@@ -469,6 +476,20 @@ bool MarkBlockAsReceived(const uint256& hash, NodeId from_peer) {
 }
 
 // Requires cs_main.
+// Ends the peer's request for a block when nothing that completes the block
+// came for it. The peer's download and stalling timers stay as they were:
+// MarkBlockAsReceived moves both as for a block that arrived.
+void EndBlockRequestUnanswered(const uint256& hash, NodeId nodeid) {
+    CNodeState *state = State(nodeid);
+    assert(state != NULL);
+    const int64_t nDownloadingSince = state->nDownloadingSince;
+    const int64_t nStallingSince = state->nStallingSince;
+    MarkBlockAsReceived(hash, nodeid);
+    state->nDownloadingSince = nDownloadingSince;
+    state->nStallingSince = nStallingSince;
+}
+
+// Requires cs_main.
 // returns false, still setting pit, if the block was already in flight from the same peer
 // pit will only be valid as long as the same cs_main lock is being held
 // A request another peer holds for the block stands: the caller decides
@@ -490,9 +511,14 @@ bool MarkBlockAsInFlight(NodeId nodeid, const uint256& hash, const Consensus::Pa
     // and the peers holding one block's requests would lengthen the time
     // they can hold it.
     const bool fCounted = pindex != NULL && mapBlocksInFlight.count(hash) == 0;
+    // A request made while another stands carries the time of the block's
+    // first request: SendMessages ends it one download window after that.
+    BlocksInFlightMap::iterator itOldest = mapBlocksInFlight.lower_bound(hash);
+    const int64_t nBlockSince = (itOldest != mapBlocksInFlight.end() && itOldest->first == hash) ?
+        itOldest->second.second->nBlockSince : GetTimeMicros();
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {hash, pindex, fCounted, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool) : NULL)});
+            {hash, pindex, fCounted, nBlockSince, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool) : NULL)});
     state->nBlocksInFlight++;
     state->nBlocksInFlightValidHeaders += it->fValidatedHeaders;
     if (state->nBlocksInFlight == 1) {
@@ -2846,11 +2872,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                     // a collision is an honest outcome. This peer is not
                     // asked for the full block; the older requests stand.
                     // The reply completed nothing, so the window of this
-                    // peer's other downloads keeps its start.
-                    CNodeState* nodestate = State(pfrom->GetId());
-                    const int64_t nDownloadingSince = nodestate->nDownloadingSince;
-                    MarkBlockAsReceived(resp.blockhash, pfrom->GetId());
-                    nodestate->nDownloadingSince = nDownloadingSince;
+                    // peer's other downloads keeps its start, and a stall
+                    // the peer is timed for goes on.
+                    EndBlockRequestUnanswered(resp.blockhash, pfrom->GetId());
                     LogPrint("net", "Peer %d sent us block transactions that do not complete a block in flight from another peer\n", pfrom->id);
                     return true;
                 }
@@ -2899,8 +2923,8 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             // have nothing left to fetch, and their timers no longer cover
             // it. No peer is scored for a request that ends this way, and a
             // reply that comes afterwards finds no request and is dropped.
-            // A block that failed its checks is not stored, and their
-            // requests stand.
+            // A block refused before it is stored leaves their requests
+            // standing.
             LOCK(cs_main);
             BlockMap::iterator mi = mapBlockIndex.find(resp.blockhash);
             if (mi != mapBlockIndex.end() && (mi->second->nStatus & BLOCK_HAVE_DATA))
@@ -4009,6 +4033,31 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
             pto->fDisconnect = true;
             return true;
         }
+        // A request made while another peer's request for the block stood
+        // (a second or a third; these are the requests not counted) ends
+        // when this peer's download window has passed since the block's
+        // first request. No score, and the peer stays. Otherwise each such
+        // request would hold the block for a window of its own: requests
+        // made one after another, by peers that do not answer, would keep
+        // it from the ordinary fetch for as many windows as there are
+        // requests. The peer is passed over by the block fetch below in this
+        // turn, so that the block is not asked of it at once ahead of the
+        // other peers.
+        bool fEndedLaterRequest = false;
+        {
+            const int nOtherPeersWithValidatedDownloads = nPeersWithValidatedDownloads - (state.nBlocksInFlightValidHeaders > 0);
+            const int64_t nDlWindow = std::max(consensusParams.nPowTargetSpacing, MIN_BLOCK_DOWNLOAD_MULTIPLIER) *
+                (BLOCK_DOWNLOAD_TIMEOUT_BASE + BLOCK_DOWNLOAD_TIMEOUT_PER_PEER * nOtherPeersWithValidatedDownloads);
+            for (std::list<QueuedBlock>::iterator it = state.vBlocksInFlight.begin(); it != state.vBlocksInFlight.end();) {
+                const QueuedBlock& queuedBlock = *it++;
+                if (queuedBlock.fValidatedHeaders || nNow <= queuedBlock.nBlockSince + nDlWindow)
+                    continue;
+                const uint256 hash = queuedBlock.hash;
+                LogPrint("net", "Request for block %s from peer=%d ends: one download window has passed since the block's first request\n", hash.ToString(), pto->id);
+                EndBlockRequestUnanswered(hash, pto->GetId());
+                fEndedLaterRequest = true;
+            }
+        }
         // In case there is a block that has been in flight from this peer for 2 + 0.5 * N times the block interval
         // (with N the number of peers from which we're downloading validated blocks), disconnect due to timeout.
         // We compensate for other peers to prevent killing off peers due to our own downstream link
@@ -4067,7 +4116,7 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         // Never sync deep history from a limited peer: during IBD it cannot
         // serve what we need (only the window below its tip); once synced,
         // anything we fetch is recent and within its window.
-        if (!pto->fClient && ((fFetch && !state.fLimitedNode) || !IsInitialBlockDownload()) && state.nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
+        if (!pto->fClient && ((fFetch && !state.fLimitedNode) || !IsInitialBlockDownload()) && state.nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER && !fEndedLaterRequest) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;
             FindNextBlocksToDownload(pto->GetId(), MAX_BLOCKS_IN_TRANSIT_PER_PEER - state.nBlocksInFlight, vToDownload, staller, consensusParams);
