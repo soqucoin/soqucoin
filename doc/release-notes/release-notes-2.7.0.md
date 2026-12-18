@@ -370,10 +370,12 @@ such a copy apart before it changes any download.
   failing copy of it is now scored to the copy's sender.
 
 The node now asks up to three peers for one block. Before, it asked one. The
-first peer to announce a block held its request. Other peers' announcements
-fetched nothing while that request stood. A peer that didn't answer held the
-block until its download timer ended. The timer is five block intervals. On
-mainnet it is 300 seconds.
+first peer to announce a block held its request. While that request stood,
+other peers' announcements fetched nothing, apart from the two cases given
+below. A peer that didn't answer held the block until its download timer
+ended. The timer is at least five block intervals. Each other peer that holds
+a block's opening request adds two and a half. On mainnet it is 300 seconds or
+more.
 
 - A block's opening request is made as before. Any peer takes it with any
   announcement.
@@ -392,8 +394,12 @@ mainnet it is 300 seconds.
   does so only when that sender holds a request for the block. Before, a block
   in flight from another peer drew such a request in two cases. The block had
   no more work than the tip. Or it was more than two blocks ahead of the tip.
-- A second or third request adds no time to any peer's download timer. Three
-  unanswered requests for one block end after one timer.
+- A second or third request adds no time to any peer's download timer. It
+  ends when one timer has run since the block's opening request. The peer
+  isn't scored. It stays connected. The peer holding the opening request is
+  dropped at its own timer, as before. Peers that take a block's requests one
+  after another and don't answer hold it for one timer, as one peer could
+  before. The node then fetches the block as it fetches any other.
 - A new inbound announcer doesn't take the seat of the last outbound one. It
   takes an inbound peer's seat.
 - A malformed compact block scores 100 from any peer. Before, the node ignored
