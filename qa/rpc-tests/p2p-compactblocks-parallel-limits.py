@@ -50,23 +50,34 @@
 #    block 44 seconds after its first, and the peer holding the first leaves.
 #    That late request ends one window after the block's first request, and
 #    h is asked for the block.
-# 10. A compact block that reads whole, from a peer holding no request, ends
+# 10. A peer holds second requests for two blocks, the later one made 8
+#    seconds after the earlier, and the peers holding the first requests
+#    leave. The earlier request ends one window after its block's first
+#    request. The peer is not dropped then: its timer for the later request
+#    starts when that request was made. The later request ends at its own
+#    block's window, and the node asks the peer for both blocks in full.
+# 11. A peer holds the first request for one block, the second for another
+#    and the first for a third. It completes the first 10 seconds in. The
+#    second request ends at its block's window, and the timer for the third
+#    still starts at the 10 seconds: the peer is dropped 50 seconds after
+#    them.
+# 12. A compact block that reads whole, from a peer holding no request, ends
 #    the request another peer holds for the block.
-# 11. A blocktxn reply with one transaction too many from the peer holding a
+# 13. A blocktxn reply with one transaction too many from the peer holding a
 #    block's second request is scored 100: the node drops the peer, and the
 #    first request stands.
-# 12. A block the node refuses before storing it (a transaction spends one
+# 14. A block the node refuses before storing it (a transaction spends one
 #    output twice), completed by the peer holding the second request: that
 #    request ends, the first stands, no peer is scored.
-# 13. A peer with sixteen blocks in flight takes no second request.
-# 14. The stalling timer. The node is 1,025 blocks behind and has every block
+# 15. A peer with sixteen blocks in flight takes no second request.
+# 16. The stalling timer. The node is 1,025 blocks behind and has every block
 #    of its download window but the first two. One peer holds the first
 #    request for the first of them and the second request for the next; a
 #    second peer holds the second request for the first. The node times the
 #    peer with the oldest request, and a reply from it that does not match,
 #    1.4 seconds into the 2 seconds, starts no new 2 seconds: the peer is
 #    dropped on time and the second peer is still connected then.
-# 15. When the last peer has left, the node is up: it checks its download
+# 17. When the last peer has left, the node is up: it checks its download
 #    counters at that point.
 #
 
@@ -89,11 +100,15 @@ from test_framework.blocktools import add_witness_commitment, create_block, crea
 from test_framework.script import CScript, OP_12
 
 COINBASE_MATURITY = 60
-BLOCKS_UNDER_TEST = 26
+BLOCKS_UNDER_TEST = 31
 # max(the block spacing, 10 seconds) times 5 (net_processing.cpp, SendMessages).
 DOWNLOAD_WINDOW = 50
 # How long after a block's first request a late request for it is made.
 LATE_REQUEST = DOWNLOAD_WINDOW - 6
+# How long after its second request for one block a peer takes one for the
+# next, and how long after its requests a peer completes its first block.
+LATER_BLOCK = 8
+FIRST_RECEIVED = 10
 # MAX_BLOCKS_IN_TRANSIT_PER_PEER and BLOCK_DOWNLOAD_WINDOW (validation.h).
 BLOCKS_IN_TRANSIT_PER_PEER = 16
 BLOCK_DOWNLOAD_WINDOW = 1024
@@ -211,7 +226,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.inbound = [Peer("i%d" % n) for n in range(1, 6)]
         # For each order of leaving: an outbound peer and two inbound.
         self.leaving = [(Peer("so%d" % n), Peer("sf%d" % n), Peer("st%d" % n)) for n in range(len(ORDERS))]
-        self.extra = [Peer("e%d" % n) for n in range(1, 9)]
+        self.extra = [Peer("e%d" % n) for n in range(1, 11)]
         outbound = [self.h, self.o1] + [trio[0] for trio in self.leaving]
         inbound = self.inbound + [peer for trio in self.leaving for peer in trio[1:]] + self.extra
         self.peers = outbound + inbound
@@ -592,8 +607,77 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.now_the_tip(below)
         self.check_in_flight({})
 
-        # 10. A compact block that reads whole ends another peer's request.
-        e1, e2, e3, e4, e5, e6, e7, e8 = self.extra
+        # 10. Second requests for two blocks, one after the other. i2 holds
+        # both; e9 and o1, which hold the first requests, leave.
+        e1, e2, e3, e4, e5, e6, e7, e8, e9, e10 = self.extra
+        self.deliver(i2)
+        below, announce_below, answer_below = self.block_under_test()
+        tx = self.spend()
+        above = self.build_block([tx], prev=below.sha256, height=self.height + 1)
+        announce_above = self.announcement(above)
+        started = time.time()
+        assert self.asked(e9, below, announce_below)
+        assert self.asked(i2, below, announce_below)
+        self.leaves(e9)
+        time.sleep(max(0, started + LATER_BLOCK - time.time()))
+        later = time.time()
+        assert self.asked(o1, above, announce_above)
+        assert self.asked(i2, above, announce_above)
+        self.check_in_flight({i2: [1, 2], o1: [2]})
+        self.leaves(o1)
+        # The request for the lower block ends at 50 seconds, that for the
+        # upper at 58. Measured from the lower request, i2's timer would drop
+        # it at 50, with the upper request 42 seconds old. When a request
+        # has ended the node asks i2, the one peer left that announced the
+        # blocks, for the block in full.
+        latest = later + DOWNLOAD_WINDOW + 15
+        while not i2.closed and not self.asked_in_full([i2], above) and time.time() < latest:
+            time.sleep(0.05)
+        assert not i2.closed, "a peer holding two second requests was dropped at the timer of the earlier one"
+        assert self.asked_in_full([i2], above), "the later of two second requests did not end at its block's window"
+        assert time.time() - later > DOWNLOAD_WINDOW - 2, "the later request ended before its block's window"
+        assert_equal(self.asked_in_full([i2], below), [i2])
+        self.check_not_scored([i2])
+        i2.send_and_ping(msg_witness_block(below))
+        self.now_the_tip(below)
+        i2.send_and_ping(msg_witness_block(above))
+        self.now_the_tip(above)
+        self.check_in_flight({})
+
+        # 11. The timer for the next request does not move back. i2 holds
+        # the first request for one block, the second for another at its
+        # height and the first for a block on that one.
+        side, announce_side, answer_side = self.block_under_test()
+        below, announce_below, answer_below = self.block_under_test()
+        tx = self.spend()
+        above = self.build_block([tx], prev=below.sha256, height=self.height + 1)
+        started = time.time()
+        assert self.asked(i2, side, announce_side)
+        assert self.asked(e10, below, announce_below)
+        assert self.asked(i2, below, announce_below)
+        assert self.asked(i2, above, self.announcement(above))
+        self.check_in_flight({i2: [1, 1, 2], e10: [1]})
+        self.leaves(e10)
+        time.sleep(max(0, started + FIRST_RECEIVED - time.time()))
+        i2.send_and_ping(answer_side)
+        received = time.time()
+        self.now_the_tip(side)
+        self.check_in_flight({i2: [0, 1]})
+        # The second request ends 50 seconds after its block's first. The
+        # request for the block above it was made at the start, and its timer
+        # runs from the first block's arrival: i2 is dropped at 60 seconds.
+        # From that request's own time it would be dropped at 50.
+        latest = received + DOWNLOAD_WINDOW + 10
+        while not i2.closed and time.time() < latest:
+            time.sleep(0.05)
+        assert i2.closed, "a request that ended with nothing received gave the peer's next request a new window"
+        assert time.time() - received > DOWNLOAD_WINDOW - 2, \
+            "a request that ended with nothing received moved the timer of the peer's next request back"
+        self.peers.remove(i2)
+        assert wait_until(lambda: len(node.getpeerinfo()) == len(self.peers), timeout=10)
+        self.check_in_flight({})
+
+        # 12. A compact block that reads whole ends another peer's request.
         block, announce, answer = self.block_under_test()
         assert self.asked(e1, block, announce)
         whole = HeaderAndShortIDs()
@@ -603,7 +687,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.check_in_flight({})
         self.check_not_scored([e1, e2])
 
-        # 11. One transaction too many from the second requester. e2 took a
+        # 13. One transaction too many from the second requester. e2 took a
         # seat with the block above.
         block, announce, answer = self.block_under_test()
         assert self.asked(e1, block, announce)
@@ -619,7 +703,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.now_the_tip(block)
         self.check_in_flight({})
 
-        # 12. A block refused before it is stored, completed by the second
+        # 14. A block refused before it is stored, completed by the second
         # requester. Its transaction spends one output twice.
         self.deliver(e3)
         spendable = self.spendable.pop()
@@ -642,7 +726,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.leaves(e3)
         self.leaves(e4)
 
-        # 13. Sixteen blocks in flight from e5, an announcer; it then
+        # 15. Sixteen blocks in flight from e5, an announcer; it then
         # announces a block e6 holds the first request for.
         self.deliver(e5)
         block, announce, answer = self.block_under_test()
@@ -667,7 +751,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
             self.now_the_tip(b)
         self.check_in_flight({})
 
-        # 14. The stalling timer. e6 and e7 take seats; e8 will serve the
+        # 16. The stalling timer. e6 and e7 take seats; e8 will serve the
         # window; e1 will know a block past it.
         self.deliver(e6)
         self.deliver(e7)
@@ -720,7 +804,7 @@ class ParallelCompactBlocksLimitsTest(BitcoinTestFramework):
         self.leaves(e8)
         assert_equal(node.getblockcount(), self.height)
 
-        # 15. The last peer leaves and the node is up.
+        # 17. The last peer leaves and the node is up.
         self.check_not_scored(self.peers)
         for peer in list(self.peers):
             self.leaves(peer)
