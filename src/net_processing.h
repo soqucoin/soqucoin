@@ -28,6 +28,10 @@ static const int MAX_UNSCORED_SCRIPT_REFUSALS = 10;
 static const size_t MAX_SCRIPT_REFUSALS_RECORDED = 10000;
 /** Default number of orphan+recently-replaced txn to keep around for block reconstruction */
 static const unsigned int DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN = 100;
+/** The most peers asked for one block at a time. The first request is made
+ *  for any announcement; a second and a third only for a cmpctblock from a
+ *  peer the node asked to announce that way. */
+static const unsigned int MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK = 3;
 /** Headers download timeout expressed in microseconds
  *  Timeout = base + per_header * (expected number of headers) */
 static constexpr int64_t HEADERS_DOWNLOAD_TIMEOUT_BASE = 15 * 60 * 1000000; // 15 minutes
