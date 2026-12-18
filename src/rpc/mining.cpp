@@ -43,6 +43,16 @@ using namespace std;
 // SECURITY NOTE: Pre-mainnet critical fix. See PRE-MAINNET-MINING-FIXES.md
 static CCriticalSection cs_blocktemplate;
 
+// SOQ-INFRA-001b: Mutex to serialize submitblock calls (see submitblock below).
+//
+// Lock order: getblocktemplate takes cs_main and then cs_blocktemplate.
+// submitblock takes cs_submitblock and then, inside ProcessNewBlock, cs_main.
+// submitblock must not take cs_blocktemplate: holding it while ProcessNewBlock
+// waits for cs_main, against a getblocktemplate call that holds cs_main and
+// waits for cs_blocktemplate, deadlocks the node. No code takes cs_submitblock
+// while holding cs_main or cs_blocktemplate.
+static CCriticalSection cs_submitblock;
+
 // See the contract in rpc/mining.h. Read-only introspection (getmininginfo,
 // getnetworkhashps, prioritisetransaction) stays available regardless.
 void EnsureMiningRPCsEnabled()
@@ -853,7 +863,9 @@ UniValue submitblock(const JSONRPCRequest& request)
     // DisconnectBlock/ConnectBlock races that corrupt the UTXO cache.
     // Without this, two submitblock calls can trigger parallel chain
     // reorganizations, causing null dereference in CCoins::IsPruned().
-    LOCK(cs_blocktemplate);
+    // This uses its own mutex: cs_blocktemplate is taken by getblocktemplate
+    // after cs_main, and taking it here before cs_main inverts that order.
+    LOCK(cs_submitblock);
     bool fAccepted = ProcessNewBlock(Params(), blockptr, true, NULL);
     // Wait for all validation interface callbacks to complete
     SyncWithValidationInterfaceQueue();
