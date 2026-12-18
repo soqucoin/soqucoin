@@ -154,8 +154,17 @@ jobs:
             wallet-encryption.py pq-address-rpcs.py pq-wallet-key-handling.py \
             block1-time-gate.py chainid-required-height.py block-version-mark.py p2p-witness-stripped-copy.py \
             activation-heights.py v6-trailer-relay.py v6-replacement.py maxreorgdepth.py \
-            fixed-seed-fallback.py maxconnections-addnode.py \
-            p2p-socket-exception.py p2p-block-without-witness.py wallet_lane_bound.py
+            fixed-seed-fallback.py maxconnections-addnode.py bip65-cltv-p2p.py invalidtxrequest.py \
+            p2p-socket-exception.py p2p-self-connection-log.py p2p-unscored-log-lines.py p2p-block-without-witness.py wallet_lane_bound.py \
+            invalidblockrequest.py p2p-acceptblock.py getblockstats.py p2p-fullblocktest.py \
+            getblocktemplate_proposals.py submitblock-gbt-concurrency.py feelimit.py sendheaders.py \
+            unscored-refusal-budget.py refused-copy-record.py privacy-rpc-deployment-gate.py \
+            block_lane_options.py v6-height-relay-score.py lane_bulk_rate_relay.py \
+            bip68-112-113-p2p.py v2-output-mempool.py p2p-orphan-copy-reannounce.py p2p-orphan-stripped-copy.py \
+            v6-time-lock-refunds.py estimate_fee_floor.py \
+            p2p-headers-work-bound.py "p2p-headers-work-bound.py --horizon" \
+            p2p-mutated-blocks.py p2p-blocktxn-witness.py \
+            p2p-compactblocks-parallel.py p2p-compactblocks-parallel-limits.py
 
   # ============================================
   # Linux ARM64 (cross-compile)

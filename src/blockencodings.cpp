@@ -189,7 +189,7 @@ bool PartiallyDownloadedBlock::IsTxAvailable(size_t index) const {
     return txn_available[index] ? true : false;
 }
 
-ReadStatus PartiallyDownloadedBlock::FillBlock(CBlock& block, const std::vector<CTransactionRef>& vtx_missing) {
+ReadStatus PartiallyDownloadedBlock::FillBlock(CBlock& block, const std::vector<CTransactionRef>& vtx_missing, bool fExpectWitnessCommitment) {
     if (header.IsNull()) {
         return READ_STATUS_INVALID;
     }
@@ -214,6 +214,14 @@ ReadStatus PartiallyDownloadedBlock::FillBlock(CBlock& block, const std::vector<
 
     if (vtx_missing.size() != tx_missing_offset)
         return READ_STATUS_INVALID;
+
+    // The transactions, witnesses included, must be the ones the header
+    // commits to. This runs ahead of CheckBlock, whose transaction checks read
+    // witness data and would report a changed witness as a block that was
+    // read and failed its checks: the caller releases the download for that.
+    CValidationState stateMutation;
+    if (IsBlockMutated(block, fExpectWitnessCommitment, stateMutation))
+        return READ_STATUS_FAILED; // Possible Short ID collision
 
     CValidationState state;
     // TODO: Make sure lack of block height doesn't cause verification problems

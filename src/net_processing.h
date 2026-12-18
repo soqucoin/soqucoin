@@ -10,14 +10,28 @@
 #include "net.h"
 #include "validationinterface.h"
 
+class CValidationState;
+
 /** Default for -maxorphantx, maximum number of orphan transactions kept in memory */
 static const unsigned int DEFAULT_MAX_ORPHAN_TRANSACTIONS = 100;
 /** Expiration time for orphan transactions in seconds */
 static const int64_t ORPHAN_TX_EXPIRE_TIME = 20 * 60;
 /** Minimum time between orphan transactions expire time checks in seconds */
 static const int64_t ORPHAN_TX_EXPIRE_INTERVAL = 5 * 60;
+/** The number of transactions a peer may send at one tip that the scripts
+ *  refuse with no score. After the next one the node takes no transaction from
+ *  the peer until the tip changes and keeps its link, with no ban, unless the
+ *  peer is whitelisted or added with -addnode. */
+static const int MAX_UNSCORED_SCRIPT_REFUSALS = 10;
+/** The most wtxids of such refusals kept until the tip changes; the oldest go
+ *  first. */
+static const size_t MAX_SCRIPT_REFUSALS_RECORDED = 10000;
 /** Default number of orphan+recently-replaced txn to keep around for block reconstruction */
 static const unsigned int DEFAULT_BLOCK_RECONSTRUCTION_EXTRA_TXN = 100;
+/** The most peers asked for one block at a time. The first request is made
+ *  for any announcement; a second and a third only for a cmpctblock from a
+ *  peer the node asked to announce that way. */
+static const unsigned int MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK = 3;
 /** Headers download timeout expressed in microseconds
  *  Timeout = base + per_header * (expected number of headers) */
 static constexpr int64_t HEADERS_DOWNLOAD_TIMEOUT_BASE = 15 * 60 * 1000000; // 15 minutes
@@ -60,12 +74,23 @@ struct CNodeStateStats {
     int nSyncHeight;
     int nCommonHeight;
     std::vector<int> vHeightInFlight;
+    //! Headers of this peer that DeclineHeadersBelowTipWork declined.
+    uint64_t nHeadersDeclined;
 };
 
 /** Get statistics from node state */
 bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats);
 /** Increase a node's misbehavior score. */
 void Misbehaving(NodeId nodeid, int howmuch);
+/** Whether a refusal is one the scripts gave with no score. */
+bool IsUnscoredScriptRefusal(const CValidationState& state);
+/** Count a refusal the scripts gave with no score against a peer at this tip,
+ *  and past MAX_UNSCORED_SCRIPT_REFUSALS pause its transactions until the tip
+ *  changes. Requires cs_main. */
+void CountUnscoredScriptRefusal(CNode* pnode);
+
+/** The number of entries in the map of block sources. Requires cs_main. */
+size_t BlockSourceCountForTests();
 
 /** Process protocol messages received from a given node */
 bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& interrupt);

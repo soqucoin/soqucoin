@@ -71,9 +71,13 @@ def create_coinbase(height, pubkey = None):
     coinbase.vin.append(CTxIn(COutPoint(0, 0xffffffff), 
                 ser_string(serialize_script_num(height)), 0xffffffff))
     coinbaseoutput = CTxOut()
-    coinbaseoutput.nValue = 500000 * COIN
+    # The regtest subsidy (GetSoqucoinBlockSubsidy): 500,000 SOQ halved every
+    # 150 blocks for four intervals, then 2,500 SOQ a block from block 600.
     halvings = int(height/150) # regtest
-    coinbaseoutput.nValue >>= halvings
+    if halvings < 4:
+        coinbaseoutput.nValue = (500000 * COIN) >> halvings
+    else:
+        coinbaseoutput.nValue = 2500 * COIN
     if (pubkey != None):
         coinbaseoutput.scriptPubKey = CScript([pubkey, OP_CHECKSIG])
     else:

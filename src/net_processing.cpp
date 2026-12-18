@@ -33,6 +33,9 @@
 #include "validationinterface.h"
 
 #include <array>
+#include <deque>
+#include <iterator>
+#include <unordered_set>
 #include <boost/thread.hpp>
 
 #if defined(NDEBUG)
@@ -56,11 +59,14 @@ static constexpr int32_t MAX_PEER_TX_IN_FLIGHT = 100;
  * Maximum number of transactions to consider for requesting, per peer.
  *
  * It provides a reasonable DoS limit to per-peer memory usage spent on
- * announcements, while covering peers continuously sending INVs at the maximum
- * rate for several minutes (see INVENTORY_BROADCAST_MAX), while not receiving
- * the actual transaction (from any peer) in response to requests for them.
+ * announcements, while covering peers continuously sending INVs at the base
+ * rate (by our own policy, see INVENTORY_BROADCAST_PER_SECOND) for several
+ * minutes, while not receiving the actual transaction (from any peer) in
+ * response to requests for them.
  */
 static constexpr int32_t MAX_PEER_TX_ANNOUNCEMENTS = 5000;
+static_assert(INVENTORY_BROADCAST_MAX >= INVENTORY_BROADCAST_TARGET, "INVENTORY_BROADCAST_MAX too low");
+static_assert(INVENTORY_BROADCAST_MAX <= MAX_PEER_TX_ANNOUNCEMENTS, "INVENTORY_BROADCAST_MAX too high");
 /** How many microseconds to delay requesting transactions from inbound peers */
 static constexpr int64_t NONPREF_PEER_TX_DELAY = 2 * 1000000; // 2 seconds
 /** How many microseconds to delay requesting transactions from overloaded peers */
@@ -75,10 +81,18 @@ struct COrphanTx {
     CTransactionRef tx;
     NodeId fromPeer;
     int64_t nTimeExpire;
+    // The peers other than fromPeer that announced the txid in a transaction
+    // inv while the orphan was held, whose announcement its arrival cleared
+    // before it was requested, or whose transaction with the txid was dropped
+    // while the orphan was held. Each is asked for the txid again if the
+    // orphan leaves the pool without entering the mempool or a block
+    // (EraseOrphanTx): one request for each such inv or transaction.
+    std::set<NodeId> announcers;
 };
 std::map<uint256, COrphanTx> mapOrphanTransactions GUARDED_BY(cs_main);
 std::map<COutPoint, std::set<std::map<uint256, COrphanTx>::iterator, IteratorComparator>> mapOrphanTransactionsByPrev GUARDED_BY(cs_main);
 void EraseOrphansFor(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+static void EraseOrphanAnnouncer(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 static size_t vExtraTxnForCompactIt = 0;
 static std::vector<std::pair<uint256, CTransactionRef>> vExtraTxnForCompact GUARDED_BY(cs_main);
@@ -124,14 +138,47 @@ namespace {
     std::unique_ptr<CRollingBloomFilter> recentRejects;
     uint256 hashRecentRejectsChainTip;
 
+    /**
+     * The wtxids of transactions with a witness that the scripts refused with
+     * no score (IsUnscoredScriptRefusal) at the tip hashScriptRefusalsChainTip,
+     * the oldest first in vScriptRefusalsOrder. recentRejects takes no
+     * transaction with a witness and a transaction is announced by its txid,
+     * so without this record the same bytes are fetched and run again from
+     * each peer that announced them, and counted against each. Exact, so only
+     * the bytes refused are dropped. The verdict of the scripts on a copy
+     * depends on its bytes, the outputs it spends and the flags, and the
+     * flags depend on the tip: reset when the tip changes. At most
+     * MAX_SCRIPT_REFUSALS_RECORDED entries, about 1 MB. Protected by cs_main.
+     */
+    std::unordered_set<uint256, SaltedTxidHasher> setScriptRefusals;
+    std::deque<uint256> vScriptRefusalsOrder;
+    uint256 hashScriptRefusalsChainTip;
+
     /** Blocks that are in flight, and that are in the queue to be downloaded. Protected by cs_main. */
     struct QueuedBlock {
         uint256 hash;
         const CBlockIndex* pindex;                               //!< Optional.
-        bool fValidatedHeaders;                                  //!< Whether this block has validated headers at the time of request.
+        //! Whether this request is counted in nBlocksInFlightValidHeaders: the
+        //! block had a validated header at the time of request and no other
+        //! peer held a request for it.
+        bool fValidatedHeaders;
+        //! When the block's first request was made (microseconds): this
+        //! request's own time when no other stood for the block, otherwise
+        //! the time carried by the oldest request that stood.
+        int64_t nBlockSince;
+        //! When this request was made (microseconds).
+        int64_t nSince;
         std::unique_ptr<PartiallyDownloadedBlock> partialBlock;  //!< Optional, used for CMPCTBLOCK downloads
     };
-    std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> > mapBlocksInFlight;
+    /**
+     * The requests for each block: at most MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK,
+     * one a peer. Entries with one hash stay in the order they were made, so
+     * the first of a hash's range is the oldest request that still stands.
+     * A request made while the block had none is a full-block request or a
+     * cmpctblock round; one made after it always carries a partial block.
+     */
+    typedef std::multimap<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> > BlocksInFlightMap;
+    BlocksInFlightMap mapBlocksInFlight;
 
     /** Stack of nodes which we have set to announce using compact blocks */
     std::list<NodeId> lNodesAnnouncingHeaderAndIDs;
@@ -175,10 +222,22 @@ struct CNodeState {
     bool fCurrentlyConnected;
     //! Accumulated misbehaviour score for this peer.
     int nMisbehavior;
-    //! Whether this peer should be disconnected and banned (unless whitelisted).
-    bool fShouldBan;
+    //! Whether this peer should be disconnected and discouraged (unless whitelisted).
+    bool fShouldDiscourage;
+    //! Transactions from this peer that the scripts refused with no score at
+    //! the tip hashUnscoredScriptRefusalsTip, held at
+    //! MAX_UNSCORED_SCRIPT_REFUSALS + 1 once past it; set to zero when the tip
+    //! changes.
+    int nUnscoredScriptRefusals;
+    uint256 hashUnscoredScriptRefusalsTip;
+    //! Txids this peer announced or sent while an orphan held them, whose
+    //! orphan left the pool without entering the mempool or a block.
+    //! SendMessages tracks each as this peer's announcement again.
+    std::vector<uint256> vOrphanTxidsToAsk;
     //! String name of this peer (debugging/logging purposes).
     const std::string name;
+    //! Whether the peer opened the connection (CNode::fInbound), whitelisted or not.
+    const bool fInbound;
     //! List of asynchronously-determined block rejections to notify this peer about.
     std::vector<CBlockReject> rejects;
     //! The best known block we know this peer has announced.
@@ -191,6 +250,10 @@ struct CNodeState {
     const CBlockIndex *pindexBestHeaderSent;
     //! Length of current-streak of unconnecting headers announcements
     int nUnconnectingHeaders;
+    //! Headers of this peer that DeclineHeadersBelowTipWork declined.
+    uint64_t nHeadersDeclined;
+    //! When the last line about them was logged, for one line a minute.
+    int64_t nHeadersDeclinedLogTime;
     //! Whether we've started headers synchronization with this peer.
     bool fSyncStarted;
     //! When to potentially disconnect peer for stalling headers download
@@ -227,15 +290,18 @@ struct CNodeState {
      */
     bool fSupportsDesiredCmpctVersion;
 
-    CNodeState(CAddress addrIn, std::string addrNameIn) : address(addrIn), name(addrNameIn) {
+    CNodeState(CAddress addrIn, std::string addrNameIn, bool fInboundIn) : address(addrIn), name(addrNameIn), fInbound(fInboundIn) {
         fCurrentlyConnected = false;
         nMisbehavior = 0;
-        fShouldBan = false;
+        fShouldDiscourage = false;
+        nUnscoredScriptRefusals = 0;
         pindexBestKnownBlock = NULL;
         hashLastUnknownBlock.SetNull();
         pindexLastCommonBlock = NULL;
         pindexBestHeaderSent = NULL;
         nUnconnectingHeaders = 0;
+        nHeadersDeclined = 0;
+        nHeadersDeclinedLogTime = 0;
         fSyncStarted = false;
         nHeadersSyncTimeout = 0;
         nStallingSince = 0;
@@ -263,6 +329,31 @@ CNodeState *State(NodeId pnode) {
     if (it == mapNodeState.end())
         return NULL;
     return &it->second;
+}
+
+// Requires cs_main.
+// The request the peer holds for the block, or mapBlocksInFlight.end().
+BlocksInFlightMap::iterator FindBlockInFlight(const uint256& hash, NodeId nodeid)
+{
+    std::pair<BlocksInFlightMap::iterator, BlocksInFlightMap::iterator> range = mapBlocksInFlight.equal_range(hash);
+    for (BlocksInFlightMap::iterator it = range.first; it != range.second; ++it) {
+        if (it->second.first == nodeid)
+            return it;
+    }
+    return mapBlocksInFlight.end();
+}
+
+// Requires cs_main.
+// Whether a peer the node opened the connection to holds a request for the block.
+bool IsBlockRequestedFromOutbound(const uint256& hash)
+{
+    std::pair<BlocksInFlightMap::iterator, BlocksInFlightMap::iterator> range = mapBlocksInFlight.equal_range(hash);
+    for (BlocksInFlightMap::iterator it = range.first; it != range.second; ++it) {
+        const CNodeState* state = State(it->second.first);
+        if (state != NULL && !state->fInbound)
+            return true;
+    }
+    return false;
 }
 
 void UpdatePreferredDownload(CNode* node, CNodeState* state)
@@ -301,7 +392,7 @@ void InitializeNode(CNode *pnode, CConnman& connman) {
     NodeId nodeid = pnode->GetId();
     {
         LOCK(cs_main);
-        mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(addr, std::move(addrName)));
+        mapNodeState.emplace_hint(mapNodeState.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(addr, std::move(addrName), pnode->fInbound));
         assert(g_txrequest.Count(nodeid) == 0);
     }
     if(!pnode->fInbound)
@@ -320,10 +411,15 @@ void FinalizeNode(NodeId nodeid, bool& fUpdateConnectionTime) {
         fUpdateConnectionTime = true;
     }
 
+    // The leaving peer's requests only: another peer's request for the same
+    // block stands.
     BOOST_FOREACH(const QueuedBlock& entry, state->vBlocksInFlight) {
-        mapBlocksInFlight.erase(entry.hash);
+        BlocksInFlightMap::iterator itInFlight = FindBlockInFlight(entry.hash, nodeid);
+        if (itInFlight != mapBlocksInFlight.end())
+            mapBlocksInFlight.erase(itInFlight);
     }
     EraseOrphansFor(nodeid);
+    EraseOrphanAnnouncer(nodeid);
     g_txrequest.DisconnectedPeer(nodeid);
 
     nPreferredDownload -= state->fPreferredDownload;
@@ -341,12 +437,27 @@ void FinalizeNode(NodeId nodeid, bool& fUpdateConnectionTime) {
     }
 }
 
+/** For MarkBlockAsReceived: the request is cleared whichever peer holds it. */
+static const NodeId ANY_PEER = -1;
+
 // Requires cs_main.
-// Returns a bool indicating whether we requested this block.
-// Also used if a block was /not/ received and timed out or started with another peer
-bool MarkBlockAsReceived(const uint256& hash) {
-    std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator itInFlight = mapBlocksInFlight.find(hash);
-    if (itInFlight != mapBlocksInFlight.end()) {
+// Returns a bool indicating whether a request for the block was cleared.
+// Also used, through EndBlockRequestUnanswered, when a request ends with no
+// block received: a reply that does not complete it, or a second or third
+// request at the end of its window. A peer dropped for its download timeout
+// is not passed through here: FinalizeNode removes its requests.
+// With from_peer other than ANY_PEER the request is cleared only when that
+// peer holds it, so what one peer sends leaves another peer's download as it was.
+// With ANY_PEER every request for the block is cleared.
+bool MarkBlockAsReceived(const uint256& hash, NodeId from_peer) {
+    bool fCleared = false;
+    std::pair<BlocksInFlightMap::iterator, BlocksInFlightMap::iterator> range = mapBlocksInFlight.equal_range(hash);
+    while (range.first != range.second) {
+        BlocksInFlightMap::iterator itInFlight = range.first++;
+        if (from_peer != ANY_PEER && itInFlight->second.first != from_peer) {
+            // This request is another peer's.
+            continue;
+        }
         CNodeState *state = State(itInFlight->second.first);
         state->nBlocksInFlightValidHeaders -= itInFlight->second.second->fValidatedHeaders;
         if (state->nBlocksInFlightValidHeaders == 0 && itInFlight->second.second->fValidatedHeaders) {
@@ -361,40 +472,72 @@ bool MarkBlockAsReceived(const uint256& hash) {
         state->nBlocksInFlight--;
         state->nStallingSince = 0;
         mapBlocksInFlight.erase(itInFlight);
-        return true;
+        fCleared = true;
     }
-    return false;
+    return fCleared;
+}
+
+// Requires cs_main.
+// Ends the peer's request for a block when nothing that completes the block
+// came for it. The peer's download and stalling timers stay as they were:
+// MarkBlockAsReceived moves both as for a block that arrived. One case moves
+// the download timer: the request now first on the peer's queue was made
+// after the timer's start. The timer then starts when that request was made,
+// so that no request is timed from before it existed.
+void EndBlockRequestUnanswered(const uint256& hash, NodeId nodeid) {
+    CNodeState *state = State(nodeid);
+    assert(state != NULL);
+    const int64_t nDownloadingSince = state->nDownloadingSince;
+    const int64_t nStallingSince = state->nStallingSince;
+    MarkBlockAsReceived(hash, nodeid);
+    state->nDownloadingSince = nDownloadingSince;
+    if (!state->vBlocksInFlight.empty())
+        state->nDownloadingSince = std::max(state->nDownloadingSince, state->vBlocksInFlight.front().nSince);
+    state->nStallingSince = nStallingSince;
 }
 
 // Requires cs_main.
 // returns false, still setting pit, if the block was already in flight from the same peer
 // pit will only be valid as long as the same cs_main lock is being held
+// A request another peer holds for the block stands: the caller decides
+// whether this peer may hold one beside it.
 bool MarkBlockAsInFlight(NodeId nodeid, const uint256& hash, const Consensus::Params& consensusParams, const CBlockIndex* pindex = NULL, std::list<QueuedBlock>::iterator** pit = NULL) {
     CNodeState *state = State(nodeid);
     assert(state != NULL);
 
     // Short-circuit most stuff in case its from the same node
-    std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator itInFlight = mapBlocksInFlight.find(hash);
-    if (itInFlight != mapBlocksInFlight.end() && itInFlight->second.first == nodeid) {
+    BlocksInFlightMap::iterator itInFlight = FindBlockInFlight(hash, nodeid);
+    if (itInFlight != mapBlocksInFlight.end()) {
         *pit = &itInFlight->second.second;
         return false;
     }
 
-    // Make sure it's not listed somewhere already.
-    MarkBlockAsReceived(hash);
+    // Only the first request for a block is counted toward the download
+    // windows. A second or a third is a getblocktxn round: counted, each
+    // would add BLOCK_DOWNLOAD_TIMEOUT_PER_PEER to every other peer's window,
+    // and the peers holding one block's requests would lengthen the time
+    // they can hold it.
+    const bool fCounted = pindex != NULL && mapBlocksInFlight.count(hash) == 0;
+    // A request made while another stands carries the time of the block's
+    // first request: SendMessages ends it one download window after that.
+    BlocksInFlightMap::iterator itOldest = mapBlocksInFlight.lower_bound(hash);
+    const int64_t nSince = GetTimeMicros();
+    const int64_t nBlockSince = (itOldest != mapBlocksInFlight.end() && itOldest->first == hash) ?
+        itOldest->second.second->nBlockSince : nSince;
 
     std::list<QueuedBlock>::iterator it = state->vBlocksInFlight.insert(state->vBlocksInFlight.end(),
-            {hash, pindex, pindex != NULL, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool) : NULL)});
+            {hash, pindex, fCounted, nBlockSince, nSince, std::unique_ptr<PartiallyDownloadedBlock>(pit ? new PartiallyDownloadedBlock(&mempool) : NULL)});
     state->nBlocksInFlight++;
     state->nBlocksInFlightValidHeaders += it->fValidatedHeaders;
     if (state->nBlocksInFlight == 1) {
         // We're starting a block download (batch) from this peer.
         state->nDownloadingSince = GetTimeMicros();
     }
-    if (state->nBlocksInFlightValidHeaders == 1 && pindex != NULL) {
+    if (state->nBlocksInFlightValidHeaders == 1 && it->fValidatedHeaders) {
         nPeersWithValidatedDownloads++;
     }
-    itInFlight = mapBlocksInFlight.insert(std::make_pair(hash, std::make_pair(nodeid, it))).first;
+    // An entry with a hash the map holds goes in after the others with it.
+    itInFlight = mapBlocksInFlight.insert(std::make_pair(hash, std::make_pair(nodeid, it)));
     if (pit)
         *pit = &itInFlight->second.second;
     return true;
@@ -441,12 +584,26 @@ void MaybeSetPeerAsAnnouncingHeaderAndIDs(NodeId nodeid, CConnman& connman) {
         return;
     }
     if (nodestate->fProvidesHeaderAndIDs) {
+        int nOutboundAnnouncers = 0;
         for (std::list<NodeId>::iterator it = lNodesAnnouncingHeaderAndIDs.begin(); it != lNodesAnnouncingHeaderAndIDs.end(); it++) {
             if (*it == nodeid) {
                 lNodesAnnouncingHeaderAndIDs.erase(it);
                 lNodesAnnouncingHeaderAndIDs.push_back(nodeid);
                 return;
             }
+            const CNodeState* announcer = State(*it);
+            if (announcer != NULL && !announcer->fInbound)
+                ++nOutboundAnnouncers;
+        }
+        if (nodestate->fInbound && lNodesAnnouncingHeaderAndIDs.size() >= 3 && nOutboundAnnouncers == 1) {
+            // An inbound peer does not take the seat of the last outbound
+            // announcer: the third request for a block is kept for an
+            // outbound peer, and inbound connections cost nothing to open.
+            // When that announcer is the next to leave, the one after it
+            // leaves in its place.
+            const CNodeState* leaving = State(lNodesAnnouncingHeaderAndIDs.front());
+            if (leaving != NULL && !leaving->fInbound)
+                std::swap(lNodesAnnouncingHeaderAndIDs.front(), *std::next(lNodesAnnouncingHeaderAndIDs.begin()));
         }
         connman.ForNode(nodeid, [&connman](CNode* pfrom){
             bool fAnnounceUsingCMPCTBLOCK = false;
@@ -466,6 +623,13 @@ void MaybeSetPeerAsAnnouncingHeaderAndIDs(NodeId nodeid, CConnman& connman) {
             return true;
         });
     }
+}
+
+// Requires cs_main
+// Whether the node asked this peer to announce blocks by cmpctblock.
+bool IsAnnouncingHeaderAndIDs(NodeId nodeid)
+{
+    return std::find(lNodesAnnouncingHeaderAndIDs.begin(), lNodesAnnouncingHeaderAndIDs.end(), nodeid) != lNodesAnnouncingHeaderAndIDs.end();
 }
 
 // Requires cs_main
@@ -595,7 +759,8 @@ void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vector<con
                 }
             } else if (waitingfor == -1) {
                 // This is the first already-in-flight block.
-                waitingfor = mapBlocksInFlight[pindex->GetBlockHash()].first;
+                // The peer waited for is the one that holds the oldest request.
+                waitingfor = mapBlocksInFlight.lower_bound(pindex->GetBlockHash())->second.first;
             }
         }
     }
@@ -603,10 +768,42 @@ void FindNextBlocksToDownload(NodeId nodeid, unsigned int count, std::vector<con
 
 } // anon namespace
 
+// Sets a peer's count of refusals the scripts gave with no score to zero when
+// the tip has changed since it was last read.
+static void ResetPeerScriptRefusalsAtNewTip(CNodeState* state)
+{
+    AssertLockHeld(cs_main);
+    const uint256& tip = chainActive.Tip()->GetBlockHash();
+    if (state->hashUnscoredScriptRefusalsTip != tip) {
+        state->hashUnscoredScriptRefusalsTip = tip;
+        state->nUnscoredScriptRefusals = 0;
+    }
+}
+
+// Whether the node takes no transaction from this peer: more than
+// MAX_UNSCORED_SCRIPT_REFUSALS of its transactions were refused by their
+// scripts with no score at this tip, and it is neither whitelisted nor added
+// with -addnode. The pause ends when the tip changes.
+static bool IsPausedForScriptRefusals(const CNode* pnode)
+{
+    AssertLockHeld(cs_main);
+    CNodeState* state = State(pnode->GetId());
+    if (state == NULL || pnode->fWhitelisted || pnode->fAddnode)
+        return false;
+    ResetPeerScriptRefusalsAtNewTip(state);
+    return state->nUnscoredScriptRefusals > MAX_UNSCORED_SCRIPT_REFUSALS;
+}
+
 void AddTxAnnouncement(CNode* node, const uint256& txhash, int64_t current_time)
 {
     AssertLockHeld(cs_main); // For g_txrequest
     NodeId nodeid = node->GetId();
+
+    if (IsPausedForScriptRefusals(node)) {
+        LogPrint("net", "inv %s from peer=%d not tracked: its transactions are paused until the next block\n",
+            txhash.ToString(), nodeid);
+        return;
+    }
 
     if (!node->fWhitelisted && g_txrequest.Count(nodeid) >= MAX_PEER_TX_ANNOUNCEMENTS) {
         // Too many queued announcements from this peer
@@ -638,11 +835,35 @@ bool GetNodeStateStats(NodeId nodeid, CNodeStateStats &stats) {
     stats.nMisbehavior = state->nMisbehavior;
     stats.nSyncHeight = state->pindexBestKnownBlock ? state->pindexBestKnownBlock->nHeight : -1;
     stats.nCommonHeight = state->pindexLastCommonBlock ? state->pindexLastCommonBlock->nHeight : -1;
+    stats.nHeadersDeclined = state->nHeadersDeclined;
     BOOST_FOREACH(const QueuedBlock& queue, state->vBlocksInFlight) {
         if (queue.pindex)
             stats.vHeightInFlight.push_back(queue.pindex->nHeight);
     }
     return true;
+}
+
+size_t BlockSourceCountForTests()
+{
+    AssertLockHeld(cs_main);
+    return mapBlockSource.size();
+}
+
+// Counts the headers of a peer's batch that DeclineHeadersBelowTipWork
+// declined. Nothing was stored and nothing is held against the peer. At most
+// one line a minute for each peer, so the log does not grow at the sender's
+// rate. Requires cs_main.
+static void CountHeadersDeclined(CNode* pfrom, unsigned int nDeclined)
+{
+    AssertLockHeld(cs_main);
+    CNodeState* nodestate = State(pfrom->GetId());
+    nodestate->nHeadersDeclined += nDeclined;
+    const int64_t nNow = GetTime();
+    if (nNow - nodestate->nHeadersDeclinedLogTime >= 60) {
+        nodestate->nHeadersDeclinedLogTime = nNow;
+        LogPrint("net", "peer=%d: %u header(s) not stored, chain work below the tip's (%u since it connected)\n",
+            pfrom->id, nDeclined, nodestate->nHeadersDeclined);
+    }
 }
 
 void RegisterNodeSignals(CNodeSignals& nodeSignals)
@@ -710,11 +931,21 @@ bool AddOrphanTx(const CTransactionRef& tx, NodeId peer) EXCLUSIVE_LOCKS_REQUIRE
     return true;
 }
 
-int static EraseOrphanTx(uint256 hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+// fAskAnnouncers: the orphan leaves the pool without entering the mempool or
+// a block, so the peers that announced its txid while it was held are asked
+// for the txid again.
+int static EraseOrphanTx(uint256 hash, bool fAskAnnouncers) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
 {
     std::map<uint256, COrphanTx>::iterator it = mapOrphanTransactions.find(hash);
     if (it == mapOrphanTransactions.end())
         return 0;
+    if (fAskAnnouncers) {
+        for (NodeId peer : it->second.announcers) {
+            CNodeState* state = State(peer);
+            if (state != NULL)
+                state->vOrphanTxidsToAsk.push_back(hash);
+        }
+    }
     BOOST_FOREACH(const CTxIn& txin, it->second.tx->vin)
     {
         auto itPrev = mapOrphanTransactionsByPrev.find(txin.prevout);
@@ -728,6 +959,22 @@ int static EraseOrphanTx(uint256 hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     return 1;
 }
 
+// Records peer as an announcer of txid if an orphan holds txid and peer did
+// not send it.
+static void AddOrphanAnnouncer(const uint256& txid, NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    auto it = mapOrphanTransactions.find(txid);
+    if (it != mapOrphanTransactions.end() && it->second.fromPeer != peer)
+        it->second.announcers.insert(peer);
+}
+
+// Takes peer out of every orphan's announcers: at a disconnect and at the pause.
+static void EraseOrphanAnnouncer(NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+{
+    for (auto& entry : mapOrphanTransactions)
+        entry.second.announcers.erase(peer);
+}
+
 void EraseOrphansFor(NodeId peer)
 {
     int nErased = 0;
@@ -737,7 +984,7 @@ void EraseOrphansFor(NodeId peer)
         std::map<uint256, COrphanTx>::iterator maybeErase = iter++; // increment to avoid iterator becoming invalid
         if (maybeErase->second.fromPeer == peer)
         {
-            nErased += EraseOrphanTx(maybeErase->second.tx->GetHash());
+            nErased += EraseOrphanTx(maybeErase->second.tx->GetHash(), true);
         }
     }
     if (nErased > 0) LogPrint("mempool", "Erased %d orphan tx from peer=%d\n", nErased, peer);
@@ -758,7 +1005,7 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
         {
             std::map<uint256, COrphanTx>::iterator maybeErase = iter++;
             if (maybeErase->second.nTimeExpire <= nNow) {
-                nErased += EraseOrphanTx(maybeErase->second.tx->GetHash());
+                nErased += EraseOrphanTx(maybeErase->second.tx->GetHash(), true);
             } else {
                 nMinExpTime = std::min(maybeErase->second.nTimeExpire, nMinExpTime);
             }
@@ -774,13 +1021,14 @@ unsigned int LimitOrphanTxSize(unsigned int nMaxOrphans) EXCLUSIVE_LOCKS_REQUIRE
         std::map<uint256, COrphanTx>::iterator it = mapOrphanTransactions.lower_bound(randomhash);
         if (it == mapOrphanTransactions.end())
             it = mapOrphanTransactions.begin();
-        EraseOrphanTx(it->first);
+        EraseOrphanTx(it->first, true);
         ++nEvicted;
     }
     return nEvicted;
 }
 
-// Requires cs_main.
+// Requires cs_main. A score that passes -banscore marks the peer to be
+// disconnected and its address discouraged.
 void Misbehaving(NodeId pnode, int howmuch)
 {
     if (howmuch == 0)
@@ -794,10 +1042,106 @@ void Misbehaving(NodeId pnode, int howmuch)
     int banscore = GetArg("-banscore", DEFAULT_BANSCORE_THRESHOLD);
     if (state->nMisbehavior >= banscore && state->nMisbehavior - howmuch < banscore)
     {
-        LogPrintf("%s: %s peer=%d (%d -> %d) BAN THRESHOLD EXCEEDED\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
-        state->fShouldBan = true;
+        LogPrintf("%s: %s peer=%d (%d -> %d) DISCOURAGE THRESHOLD EXCEEDED\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
+        state->fShouldDiscourage = true;
     } else
         LogPrintf("%s: %s peer=%d (%d -> %d)\n", __func__, state->name, pnode, state->nMisbehavior-howmuch, state->nMisbehavior);
+}
+
+// The three refusals that ran the scripts and carry no score:
+// non-mandatory-script-verify-flag, where only a flag of relay refuses the
+// scripts (CheckInputs), mandatory-script-verify-flag-failed at score 0,
+// where only the flags of a witness version's height refuse a spend, and
+// v6-locktime-unchecked, where a spend of a witness v6 output sets a lock
+// time and its script checked none (both AcceptToMemoryPoolWorker). Such a
+// refusal of a transaction with a witness
+// is never recorded in recentRejects, and a changed byte of its witness gives
+// a copy a new wtxid, so a peer can send such a refusal again and again, each
+// copy at the cost of its failed signature checks. Refusals that run no script
+// (fee, conflict, standardness, finality) are not counted: a peer that relays
+// honestly gets them.
+bool IsUnscoredScriptRefusal(const CValidationState& state)
+{
+    int nDoS = 0;
+    if (!state.IsInvalid(nDoS) || nDoS != 0)
+        return false;
+    const std::string& reason = state.GetRejectReason();
+    static const std::string mandatory = "mandatory-script-verify-flag-failed";
+    static const std::string nonMandatory = "non-mandatory-script-verify-flag";
+    static const std::string lockTimeUnchecked = "v6-locktime-unchecked";
+    return reason.compare(0, mandatory.size(), mandatory) == 0 ||
+           reason.compare(0, nonMandatory.size(), nonMandatory) == 0 ||
+           reason == lockTimeUnchecked;
+}
+
+void CountUnscoredScriptRefusal(CNode* pnode)
+{
+    AssertLockHeld(cs_main);
+    CNodeState* state = State(pnode->GetId());
+    if (state == NULL)
+        return;
+    ResetPeerScriptRefusalsAtNewTip(state);
+    if (state->nUnscoredScriptRefusals < MAX_UNSCORED_SCRIPT_REFUSALS) {
+        state->nUnscoredScriptRefusals++;
+        return;
+    }
+    const bool fFirst = state->nUnscoredScriptRefusals == MAX_UNSCORED_SCRIPT_REFUSALS;
+    state->nUnscoredScriptRefusals = MAX_UNSCORED_SCRIPT_REFUSALS + 1;
+    if (pnode->fWhitelisted || pnode->fAddnode) {
+        if (fFirst)
+            LogPrintf("Warning: not pausing %s peer %s: more than %d transactions refused by their scripts with no score\n",
+                pnode->fWhitelisted ? "whitelisted" : "addnoded", pnode->addr.ToString(), MAX_UNSCORED_SCRIPT_REFUSALS);
+        return;
+    }
+    if (fFirst)
+        LogPrintf("Pausing transactions from peer=%d until the next block: more than %d transactions refused by their scripts with no score\n",
+            pnode->GetId(), MAX_UNSCORED_SCRIPT_REFUSALS);
+    // The peer keeps its link. Its announcements would hold download slots,
+    // and its orphans would run their scripts: both go, as at a disconnect,
+    // with its place among orphans' announcers and its txids to ask again.
+    g_txrequest.DisconnectedPeer(pnode->GetId());
+    EraseOrphansFor(pnode->GetId());
+    EraseOrphanAnnouncer(pnode->GetId());
+    state->vOrphanTxidsToAsk.clear();
+}
+
+static void ResetScriptRefusalsAtNewTip()
+{
+    AssertLockHeld(cs_main);
+    const uint256& tip = chainActive.Tip()->GetBlockHash();
+    if (tip != hashScriptRefusalsChainTip) {
+        hashScriptRefusalsChainTip = tip;
+        setScriptRefusals.clear();
+        vScriptRefusalsOrder.clear();
+    }
+}
+
+// Whether the scripts refused these bytes with no score at this tip.
+static bool IsRecordedScriptRefusal(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    if (!tx.HasWitness())
+        return false;
+    ResetScriptRefusalsAtNewTip();
+    return setScriptRefusals.count(tx.GetWitnessHash()) != 0;
+}
+
+// Records a transaction the scripts refused with no score. One with no
+// witness goes to recentRejects by its txid instead.
+static void RecordScriptRefusal(const CTransaction& tx)
+{
+    AssertLockHeld(cs_main);
+    if (!tx.HasWitness())
+        return;
+    ResetScriptRefusalsAtNewTip();
+    const uint256 wtxid = tx.GetWitnessHash();
+    if (!setScriptRefusals.insert(wtxid).second)
+        return;
+    vScriptRefusalsOrder.push_back(wtxid);
+    if (vScriptRefusalsOrder.size() > MAX_SCRIPT_REFUSALS_RECORDED) {
+        setScriptRefusals.erase(vScriptRefusalsOrder.front());
+        vScriptRefusalsOrder.pop_front();
+    }
 }
 
 
@@ -859,7 +1203,7 @@ void PeerLogicValidation::SyncTransaction(const CTransaction& tx, const CBlockIn
     if (vOrphanErase.size()) {
         int nErased = 0;
         BOOST_FOREACH(uint256 &orphanHash, vOrphanErase) {
-            nErased += EraseOrphanTx(orphanHash);
+            nErased += EraseOrphanTx(orphanHash, false);
         }
         LogPrint("mempool", "Erased %d orphan tx included or conflicted by block\n", nErased);
     }
@@ -1112,7 +1456,7 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                             (pindexBestHeader->GetBlockTime() - mi->second->GetBlockTime() < nOneMonth) &&
                             (GetBlockProofEquivalentTime(*pindexBestHeader, *mi->second, *pindexBestHeader, consensusParams) < nOneMonth);
                         if (!send) {
-                            LogPrintf("%s: ignoring request from peer=%i for old block that isn't in the main chain\n", __func__, pfrom->GetId());
+                            LogPrint("net", "%s: ignoring request from peer=%i for old block that isn't in the main chain\n", __func__, pfrom->GetId());
                         }
                     }
                 }
@@ -1307,6 +1651,14 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
 
         if (setMisbehaving.count(fromPeer)) continue;
 
+        // Bytes the scripts refused at this tip: erased before the scripts
+        // run, and the sender is not counted.
+        if (IsRecordedScriptRefusal(orphanTx)) {
+            LogPrint("mempool", "   orphan tx %s dropped: the scripts refused these bytes at this tip\n", orphanHash.ToString());
+            EraseOrphanTx(orphanHash, true);
+            continue;
+        }
+
         if (AcceptToMemoryPool(mempool, stateDummy, porphanTx, true, &fMissingInputs2, &removed_txn)) {
             LogPrint("mempool", "   accepted orphan tx %s\n", orphanHash.ToString());
             RelayTransaction(orphanTx, *connman);
@@ -1320,7 +1672,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 }
             }
 
-            EraseOrphanTx(orphanHash);
+            EraseOrphanTx(orphanHash, false);
             done = true;
 
         } else if (!fMissingInputs2) {
@@ -1331,6 +1683,20 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 Misbehaving(fromPeer, nDos);
                 setMisbehaving.insert(fromPeer);
                 LogPrint("mempool", "   invalid orphan tx %s\n", orphanHash.ToString());
+            } else if (IsUnscoredScriptRefusal(stateDummy)) {
+                RecordScriptRefusal(orphanTx);
+                // The orphan's sender is counted, not the parent's: the
+                // parent's outputs are fixed by its txid, so the refusal is
+                // the orphan's own. ForNode does not find a sender that is
+                // leaving (fDisconnect set, or out of vNodes and not yet
+                // finalized); FinalizeNode would erase its orphans, so they
+                // are erased now, before they run their scripts uncounted.
+                if (!connman->ForNode(fromPeer, [](CNode* pnode) {
+                        CountUnscoredScriptRefusal(pnode);
+                        return true;
+                    })) {
+                    EraseOrphansFor(fromPeer);
+                }
             }
 
             LogPrint("mempool", "    removed orphan tx %s\n", orphanHash.ToString());
@@ -1343,7 +1709,7 @@ void static ProcessOrphanTx(CConnman* connman, std::set<uint256>& orphan_work_se
                 recentRejects->insert(orphanHash);
             }
 
-            EraseOrphanTx(orphanHash);
+            EraseOrphanTx(orphanHash, true);
             done = true;
 
         }
@@ -1466,7 +1832,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // Disconnect if we connected to ourself
         if (pfrom->fInbound && !connman.CheckIncomingNonce(nNonce))
         {
-            LogPrintf("connected to self at %s, disconnecting\n", pfrom->addr.ToString());
+            LogPrint("net", "connected to self at %s, disconnecting\n", pfrom->addr.ToString());
             pfrom->fDisconnect = true;
             return true;
         }
@@ -1792,8 +2158,12 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 pfrom->AddInventoryKnown(inv);
                 if (fBlocksOnly)
                     LogPrint("net", "transaction (%s) inv sent in violation of protocol peer=%d\n", inv.hash.ToString(), pfrom->id);
-                else if (!fAlreadyHave && !fImporting && !fReindex && !IsInitialBlockDownload())
-                    AddTxAnnouncement(pfrom, inv.hash, current_time);
+                else if (!fImporting && !fReindex && !IsInitialBlockDownload()) {
+                    if (!fAlreadyHave)
+                        AddTxAnnouncement(pfrom, inv.hash, current_time);
+                    else if ((inv.type == MSG_TX || inv.type == MSG_WITNESS_TX) && !IsPausedForScriptRefusals(pfrom))
+                        AddOrphanAnnouncer(inv.hash, pfrom->GetId());
+                }
             }
 
         }
@@ -1920,7 +2290,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
 
         BlockMap::iterator it = mapBlockIndex.find(req.blockhash);
         if (it == mapBlockIndex.end() || !(it->second->nStatus & BLOCK_HAVE_DATA)) {
-            LogPrintf("Peer %d sent us a getblocktxn for a block we don't have", pfrom->id);
+            LogPrint("net", "Peer %d sent us a getblocktxn for a block we don't have", pfrom->id);
             return true;
         }
 
@@ -2037,9 +2407,38 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // Mark the tx as received
         g_txrequest.ReceivedResponse(pfrom->GetId(), inv.hash);
 
+        // A peer past the budget of refusals the scripts gave with no score
+        // at this tip: its transaction is dropped before the scripts, with no
+        // count and no reject. The txid is not forgotten: another peer may
+        // deliver it.
+        if (IsPausedForScriptRefusals(pfrom)) {
+            LogPrint("mempool", "%s from peer=%d dropped: its transactions are paused until the next block\n",
+                tx.GetHash().ToString(), pfrom->id);
+            return true;
+        }
+
+        // The same bytes the scripts refused at this tip, from any peer but a
+        // whitelisted one, are dropped before the scripts and not counted. A
+        // whitelisted peer's copy runs, so -whitelistforcerelay acts as it
+        // did. The txid is not forgotten: another peer may hold a valid
+        // witness for it.
+        if (!pfrom->fWhitelisted && IsRecordedScriptRefusal(tx)) {
+            LogPrint("mempool", "%s from peer=%d dropped: the scripts refused these bytes at this tip\n",
+                tx.GetWitnessHash().ToString(), pfrom->id);
+            return true;
+        }
+
+        // A transaction dropped below because an orphan from another peer
+        // holds its txid: its sender is asked again if that orphan leaves the
+        // pool unaccepted.
+        AddOrphanAnnouncer(tx.GetHash(), pfrom->GetId());
+
         std::list<CTransactionRef> lRemovedTxn;
 
-        if (!AlreadyHave(inv) && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
+        // A transaction the node already has (recentRejects, the mempool, an
+        // orphan, the coins) is not validated, so nothing refused it.
+        const bool fAlreadyHave = AlreadyHave(inv);
+        if (!fAlreadyHave && AcceptToMemoryPool(mempool, state, ptx, true, &fMissingInputs, &lRemovedTxn)) {
             mempool.check(pcoinsTip);
 
             // As this version of the transaction was acceptable, we can forget
@@ -2086,7 +2485,15 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                         AddTxAnnouncement(pfrom, _inv.hash, current_time);
                     }
                 }
-                AddOrphanTx(ptx, pfrom->GetId());
+                if (AddOrphanTx(ptx, pfrom->GetId())) {
+                    // The announcements forgotten below that were not yet
+                    // requested are kept on the orphan, to be asked again if
+                    // it leaves unaccepted. A requested one was spent on its
+                    // request; its answer, if it comes while the orphan is
+                    // held, is recorded on arrival.
+                    for (NodeId peer : g_txrequest.GetCandidatePeers(tx.GetHash()))
+                        AddOrphanAnnouncer(tx.GetHash(), peer);
+                }
 
                 // Once added to the orphan pool, a tx is considered
                 // AlreadyHave, and we shouldn't request it anymore.
@@ -2109,9 +2516,14 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // Do not use rejection cache for witness transactions or
                 // witness-stripped transactions, as they can have been malleated.
                 // See https://github.com/bitcoin/bitcoin/issues/8279 for details.
-                assert(recentRejects);
-                recentRejects->insert(tx.GetHash());
-                g_txrequest.ForgetTxHash(tx.GetHash());
+                // A transaction the node already had is not recorded: a copy
+                // with its witness removed would otherwise hide the txid of an
+                // orphan from every announcer until the next block.
+                if (!fAlreadyHave) {
+                    assert(recentRejects);
+                    recentRejects->insert(tx.GetHash());
+                    g_txrequest.ForgetTxHash(tx.GetHash());
+                }
                 if (RecursiveDynamicUsage(*ptx) < 100000) {
                     AddToCompactExtraTransactions(ptx);
                 }
@@ -2127,9 +2539,16 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 //
                 // Never relay transactions that we would assign a non-zero DoS
                 // score for, as we expect peers to do the same with us in that
-                // case.
+                // case. Nor one the scripts refused under a mandatory flag:
+                // such a refusal has no score only where the flags of witness
+                // version 6 alone refuse it after the version's height
+                // (AcceptToMemoryPoolWorker), and a peer of an earlier
+                // release that runs the version's rules scores it.
                 int nDoS = 0;
-                if (!state.IsInvalid(nDoS) || nDoS == 0) {
+                const std::string mandatoryFailure = "mandatory-script-verify-flag-failed";
+                const bool fMandatoryScriptFailure =
+                    state.GetRejectReason().compare(0, mandatoryFailure.size(), mandatoryFailure) == 0;
+                if ((!state.IsInvalid(nDoS) || nDoS == 0) && !fMandatoryScriptFailure) {
                     LogPrintf("Force relaying tx %s from whitelisted peer=%d\n", tx.GetHash().ToString(), pfrom->id);
                     RelayTransaction(tx, connman);
                 } else {
@@ -2152,6 +2571,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                                    state.GetRejectReason().substr(0, MAX_REJECT_MESSAGE_LENGTH), inv.hash));
             if (nDoS > 0) {
                 Misbehaving(pfrom->GetId(), nDoS);
+            } else if (IsUnscoredScriptRefusal(state)) {
+                RecordScriptRefusal(tx);
+                CountUnscoredScriptRefusal(pfrom);
             }
         }
     }
@@ -2175,14 +2597,24 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
 
         const CBlockIndex *pindex = NULL;
         CValidationState state;
-        if (!ProcessNewBlockHeaders({cmpctblock.header}, state, chainparams, &pindex)) {
+        unsigned int nDeclined = 0;
+        if (!ProcessNewBlockHeaders({cmpctblock.header}, state, chainparams, &pindex, &nDeclined)) {
+            if (nDeclined > 0) {
+                LOCK(cs_main);
+                CountHeadersDeclined(pfrom, nDeclined);
+                return true;
+            }
             int nDoS;
             if (state.IsInvalid(nDoS)) {
+                // A refusal that scores keeps its line in the default log;
+                // one with no score writes it under net.
                 if (nDoS > 0) {
                     LOCK(cs_main);
                     Misbehaving(pfrom->GetId(), nDoS);
+                    LogPrintf("Peer %d sent us invalid header via cmpctblock\n", pfrom->id);
+                } else {
+                    LogPrint("net", "Peer %d sent us invalid header via cmpctblock\n", pfrom->id);
                 }
-                LogPrintf("Peer %d sent us invalid header via cmpctblock\n", pfrom->id);
                 return true;
             }
         }
@@ -2210,17 +2642,25 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         assert(pindex);
         UpdateBlockAvailability(pfrom->GetId(), pindex->GetBlockHash());
 
-        std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator blockInFlightIt = mapBlocksInFlight.find(pindex->GetBlockHash());
-        bool fAlreadyInFlight = blockInFlightIt != mapBlocksInFlight.end();
+        // The requests that stand for this block, the oldest first.
+        std::pair<BlocksInFlightMap::iterator, BlocksInFlightMap::iterator> rangeInFlight = mapBlocksInFlight.equal_range(pindex->GetBlockHash());
+        const size_t nAlreadyInFlight = std::distance(rangeInFlight.first, rangeInFlight.second);
+        const bool fAlreadyInFlight = nAlreadyInFlight != 0;
+        // Whether this peer holds one of them, and whether the block has no
+        // request or this peer holds the oldest.
+        const bool fRequestedFromThisPeer = FindBlockInFlight(pindex->GetBlockHash(), pfrom->GetId()) != mapBlocksInFlight.end();
+        const bool fFirstInFlight = !fAlreadyInFlight || rangeInFlight.first->second.first == pfrom->GetId();
 
         if (pindex->nStatus & BLOCK_HAVE_DATA) // Nothing to do here
             return true;
 
         if (pindex->nChainWork <= chainActive.Tip()->nChainWork || // We know something better
                 pindex->nTx != 0) { // We had this block at some point, but pruned it
-            if (fAlreadyInFlight) {
+            if (fRequestedFromThisPeer) {
                 // We requested this block for some reason, but our mempool will probably be useless
                 // so we just grab the block via normal getdata
+                // Only from a peer that holds a request for it: a full block
+                // is never asked of a peer the node did not choose.
                 std::vector<CInv> vInv(1);
                 vInv[0] = CInv(MSG_BLOCK | GetFetchFlags(pfrom, pindex->pprev, chainparams.GetConsensus(pindex->pprev->nHeight)), cmpctblock.header.GetHash());
                 connman.PushMessage(pfrom, msgMaker.Make(NetMsgType::GETDATA, vInv));
@@ -2244,7 +2684,8 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // possibilities in compact block processing...
         if (pindex->nHeight <= chainActive.Height() + 2) {
             if ((!fAlreadyInFlight && nodestate->nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER) ||
-                 (fAlreadyInFlight && blockInFlightIt->second.first == pfrom->GetId())) {
+                 (fRequestedFromThisPeer && fFirstInFlight)) {
+                // The block has no request, or this peer holds the oldest.
                 std::list<QueuedBlock>::iterator* queuedBlockIt = NULL;
                 if (!MarkBlockAsInFlight(pfrom->GetId(), pindex->GetBlockHash(), chainparams.GetConsensus(pindex->nHeight), pindex, &queuedBlockIt)) {
                     if (!(*queuedBlockIt)->partialBlock)
@@ -2259,7 +2700,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 PartiallyDownloadedBlock& partialBlock = *(*queuedBlockIt)->partialBlock;
                 ReadStatus status = partialBlock.InitData(cmpctblock, vExtraTxnForCompact);
                 if (status == READ_STATUS_INVALID) {
-                    MarkBlockAsReceived(pindex->GetBlockHash()); // Reset in-flight state in case of whitelist
+                    MarkBlockAsReceived(pindex->GetBlockHash(), pfrom->GetId()); // Reset in-flight state in case of whitelist
                     Misbehaving(pfrom->GetId(), 100);
                     LogPrintf("Peer %d sent us invalid compact block\n", pfrom->id);
                     return true;
@@ -2286,26 +2727,71 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                     req.blockhash = pindex->GetBlockHash();
                     connman.PushMessage(pfrom, msgMaker.Make(NetMsgType::GETBLOCKTXN, req));
                 }
+            } else if (fRequestedFromThisPeer) {
+                // This peer holds a request that is not the oldest, made for
+                // an earlier cmpctblock: its getblocktxn is out.
+                LogPrint("net", "Peer sent us compact block we were already syncing!\n");
+                return true;
             } else {
                 // This block is either already in flight from a different
                 // peer, or this peer has too many blocks outstanding to
                 // download from.
-                // Optimistically try to reconstruct anyway since we might be
-                // able to without any round trips.
-                PartiallyDownloadedBlock tempBlock(&mempool);
-                ReadStatus status = tempBlock.InitData(cmpctblock, vExtraTxnForCompact);
-                if (status != READ_STATUS_OK) {
-                    // TODO: don't ignore failures
+                // The compact block is read before anything is decided, so
+                // that a peer which is not asked never holds a request:
+                // ending a request resets the peer's stalling timer.
+                std::unique_ptr<PartiallyDownloadedBlock> tempBlock(new PartiallyDownloadedBlock(&mempool));
+                ReadStatus status = tempBlock->InitData(cmpctblock, vExtraTxnForCompact);
+                if (status == READ_STATUS_INVALID) {
+                    // Scored 100: a null header, too many entries or a
+                    // prefilled index out of range is in no message an
+                    // honest node builds, on this path as on the one above.
+                    Misbehaving(pfrom->GetId(), 100);
+                    LogPrintf("Peer %d sent us invalid compact block\n", pfrom->id);
+                    return true;
+                } else if (status == READ_STATUS_FAILED) {
+                    // No score: two transactions with one short id is an
+                    // honest outcome. No request either, and no full block
+                    // is asked of this peer: the peers that hold requests
+                    // are the ones waited for.
                     return true;
                 }
-                std::vector<CTransactionRef> dummy;
-                status = tempBlock.FillBlock(*pblock, dummy);
-                if (status == READ_STATUS_OK) {
-                    fBlockReconstructed = true;
+
+                BlockTransactionsRequest req;
+                for (size_t i = 0; i < cmpctblock.BlockTxCount(); i++) {
+                    if (!tempBlock->IsTxAvailable(i))
+                        req.indexes.push_back(i);
+                }
+                if (req.indexes.empty()) {
+                    // Optimistically try to reconstruct anyway since we might be
+                    // able to without any round trips.
+                    std::vector<CTransactionRef> dummy;
+                    status = tempBlock->FillBlock(*pblock, dummy, IsWitnessCommitmentExpected(pindex->pprev));
+                    if (status == READ_STATUS_OK) {
+                        fBlockReconstructed = true;
+                    }
+                } else if (fAlreadyInFlight && nAlreadyInFlight < MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK &&
+                           nodestate->nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER &&
+                           IsAnnouncingHeaderAndIDs(pfrom->GetId()) &&
+                           (nAlreadyInFlight < MAX_CMPCTBLOCKS_INFLIGHT_PER_BLOCK - 1 ||
+                            !nodestate->fInbound || IsBlockRequestedFromOutbound(pindex->GetBlockHash()))) {
+                    // A second or a third request, so that the peer holding
+                    // the first cannot keep the block from the node by not
+                    // answering. Only for a peer the node asked to announce
+                    // by cmpctblock: its seat was earned with a block that
+                    // became the tip. The third only for an outbound peer,
+                    // or when an outbound peer holds one already: inbound
+                    // peers alone do not fill the three.
+                    // It is asked for the missing transactions and nothing
+                    // else. A peer that is not asked is not scored.
+                    std::list<QueuedBlock>::iterator* queuedBlockIt = NULL;
+                    MarkBlockAsInFlight(pfrom->GetId(), pindex->GetBlockHash(), chainparams.GetConsensus(pindex->nHeight), pindex, &queuedBlockIt);
+                    (*queuedBlockIt)->partialBlock = std::move(tempBlock);
+                    req.blockhash = pindex->GetBlockHash();
+                    connman.PushMessage(pfrom, msgMaker.Make(NetMsgType::GETBLOCKTXN, req));
                 }
             }
         } else {
-            if (fAlreadyInFlight) {
+            if (fRequestedFromThisPeer) {
                 // We requested this block, but its far into the future, so our
                 // mempool will probably be useless - request the block normally
                 std::vector<CInv> vInv(1);
@@ -2347,7 +2833,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // process from some other peer.  We do this after calling
                 // ProcessNewBlock so that a malleated cmpctblock announcement
                 // can't be used to interfere with block relay.
-                MarkBlockAsReceived(pblock->GetHash());
+                MarkBlockAsReceived(pblock->GetHash(), ANY_PEER);
             }
         }
 
@@ -2363,22 +2849,45 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         {
             LOCK(cs_main);
 
-            std::map<uint256, std::pair<NodeId, std::list<QueuedBlock>::iterator> >::iterator it = mapBlocksInFlight.find(resp.blockhash);
-            if (it == mapBlocksInFlight.end() || !it->second.second->partialBlock ||
-                    it->second.first != pfrom->GetId()) {
+            // This peer's request for the block, if it holds one.
+            BlocksInFlightMap::iterator it = FindBlockInFlight(resp.blockhash, pfrom->GetId());
+            if (it == mapBlocksInFlight.end() || !it->second.second->partialBlock) {
                 LogPrint("net", "Peer %d sent us block transactions for block we weren't expecting\n", pfrom->id);
                 return true;
             }
+            // Whether it is the oldest request that stands for the block.
+            const bool fFirstInFlight = it == mapBlocksInFlight.lower_bound(resp.blockhash);
 
             PartiallyDownloadedBlock& partialBlock = *it->second.second->partialBlock;
-            ReadStatus status = partialBlock.FillBlock(*pblock, resp.txn);
+            // A block is in flight with a partial block only once its header
+            // is in the index, and the request carries that index entry.
+            const CBlockIndex* pindexBlock = it->second.second->pindex;
+            ReadStatus status = partialBlock.FillBlock(*pblock, resp.txn, IsWitnessCommitmentExpected(pindexBlock ? pindexBlock->pprev : NULL));
             if (status == READ_STATUS_INVALID) {
-                MarkBlockAsReceived(resp.blockhash); // Reset in-flight state in case of whitelist
+                // Scored 100, whichever of the block's requests this peer
+                // holds: the reply has the wrong number of transactions, or
+                // follows one that did not match. Its request ends; the
+                // other peers' stand.
+                MarkBlockAsReceived(resp.blockhash, pfrom->GetId()); // Reset in-flight state in case of whitelist
                 Misbehaving(pfrom->GetId(), 100);
                 LogPrintf("Peer %d sent us invalid compact block/non-matching block transactions\n", pfrom->id);
                 return true;
             } else if (status == READ_STATUS_FAILED) {
+                // The transactions are not the ones the header commits to,
+                // witnesses included, whether by a collision or by the reply.
+                if (!fFirstInFlight) {
+                    // A second or a third request ends here, with no score:
+                    // a collision is an honest outcome. This peer is not
+                    // asked for the full block; the older requests stand.
+                    // The reply completed nothing, so the window of this
+                    // peer's other downloads keeps its start, and a stall
+                    // the peer is timed for goes on.
+                    EndBlockRequestUnanswered(resp.blockhash, pfrom->GetId());
+                    LogPrint("net", "Peer %d sent us block transactions that do not complete a block in flight from another peer\n", pfrom->id);
+                    return true;
+                }
                 // Might have collided, fall back to getdata now :(
+                // The request stays with this peer on its first timer.
                 std::vector<CInv> invs;
                 invs.push_back(CInv(MSG_BLOCK | GetFetchFlags(pfrom, chainActive.Tip(), chainparams.GetConsensus(chainActive.Height())), resp.blockhash));
                 connman.PushMessage(pfrom, msgMaker.Make(NetMsgType::GETDATA, invs));
@@ -2388,9 +2897,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // Note that CheckBlock can only fail for one of a few reasons:
                 // 1. bad-proof-of-work (impossible here, because we've already
                 //    accepted the header)
-                // 2. merkleroot doesn't match the transactions given (already
-                //    caught in FillBlock with READ_STATUS_FAILED, so
-                //    impossible here)
+                // 2. merkleroot or witness commitment doesn't match the
+                //    transactions given (already caught in FillBlock with
+                //    READ_STATUS_FAILED, so impossible here)
                 // 3. the block is otherwise invalid (eg invalid coinbase,
                 //    block is too big, too many legacy sigops, etc).
                 // So if CheckBlock failed, #3 is the only possibility.
@@ -2400,7 +2909,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 // though the block was successfully read, and rely on the
                 // handling in ProcessNewBlock to ensure the block index is
                 // updated, reject messages go out, etc.
-                MarkBlockAsReceived(resp.blockhash); // it is now an empty pointer
+                MarkBlockAsReceived(resp.blockhash, pfrom->GetId()); // it is now an empty pointer
                 fBlockRead = true;
                 // mapBlockSource is only used for sending reject messages and DoS scores,
                 // so the race between here and cs_main in ProcessNewBlock is fine.
@@ -2417,6 +2926,17 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             ProcessNewBlock(chainparams, pblock, true, &fNewBlock);
             if (fNewBlock)
                 pfrom->nLastBlockTime = GetTime();
+
+            // Once the block is stored, the requests other peers hold for it
+            // have nothing left to fetch, and their timers no longer cover
+            // it. No peer is scored for a request that ends this way, and a
+            // reply that comes afterwards finds no request and is dropped.
+            // A block refused before it is stored leaves their requests
+            // standing.
+            LOCK(cs_main);
+            BlockMap::iterator mi = mapBlockIndex.find(resp.blockhash);
+            if (mi != mapBlockIndex.end() && (mi->second->nStatus & BLOCK_HAVE_DATA))
+                MarkBlockAsReceived(resp.blockhash, ANY_PEER);
         }
     }
 
@@ -2451,15 +2971,17 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         LOCK(cs_main);
         CNodeState *nodestate = State(pfrom->GetId());
 
-        // If this looks like it could be a block announcement (nCount <
-        // MAX_BLOCKS_TO_ANNOUNCE), use special logic for handling headers that
-        // don't connect:
+        // If this looks like it could be a block announcement (nCount <=
+        // MAX_BLOCKS_TO_ANNOUNCE, the most SendMessages announces by headers),
+        // use special logic for handling headers that don't connect. A peer
+        // whose earlier headers were declined for their work announces on
+        // them, so an announcement of the full eight must reach this path too:
         // - Send a getheaders message in response to try to connect the chain.
         // - The peer can send up to MAX_UNCONNECTING_HEADERS in a row that
         //   don't connect before giving DoS points
         // - Once a headers message is received that is valid and does connect,
         //   nUnconnectingHeaders gets reset back to 0.
-        if (mapBlockIndex.find(headers[0].hashPrevBlock) == mapBlockIndex.end() && nCount < MAX_BLOCKS_TO_ANNOUNCE) {
+        if (mapBlockIndex.find(headers[0].hashPrevBlock) == mapBlockIndex.end() && nCount <= MAX_BLOCKS_TO_ANNOUNCE) {
             nodestate->nUnconnectingHeaders++;
             // Soqucoin: allow a single getheaders query before triggering DoS
             RequestHeadersFrom(pfrom, connman, pindexBestHeader, uint256(), true);
@@ -2490,14 +3012,28 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         }
 
         CValidationState state;
-        if (!ProcessNewBlockHeaders(headers, state, chainparams, &pindexLast)) {
+        unsigned int nDeclined = 0;
+        if (!ProcessNewBlockHeaders(headers, state, chainparams, &pindexLast, &nDeclined)) {
+            if (nDeclined > 0) {
+                // The batch connected, so it ends a run of announcements
+                // that did not, as a stored batch does below: a peer on a
+                // branch below the tip sends one of each for every block.
+                LOCK(cs_main);
+                State(pfrom->GetId())->nUnconnectingHeaders = 0;
+                CountHeadersDeclined(pfrom, nDeclined);
+                return true;
+            }
             int nDoS;
             if (state.IsInvalid(nDoS)) {
+                // As for a compact block: the line is in the default log
+                // only for a refusal that scores.
                 if (nDoS > 0) {
                     LOCK(cs_main);
                     Misbehaving(pfrom->GetId(), nDoS);
+                    return error("invalid header received");
                 }
-                return error("invalid header received");
+                LogPrint("net", "ERROR: invalid header received\n");
+                return false;
             }
         }
 
@@ -2591,19 +3127,106 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         // conditions in AcceptBlock().
         bool forceProcessing = pfrom->fWhitelisted && !IsInitialBlockDownload();
         const uint256 hash(pblock->GetHash());
+
+        // The hash covers the header alone. A block whose transactions or
+        // witnesses are not the ones the header commits to is refused here,
+        // before any download state is read or cleared and before validation:
+        // the sender is answered with the check's reason and scored 100, and
+        // loses only its own request. This holds for a copy of a block the
+        // node already has, which ProcessNewBlock would pass over. The witness
+        // rule is read from the previous block, so the check waits for a
+        // block that connects.
+        bool fPrevKnown = false;
+        bool fExpectWitnessCommitment = false;
+        {
+            LOCK(cs_main);
+            BlockMap::iterator miPrev = mapBlockIndex.find(pblock->hashPrevBlock);
+            if (miPrev != mapBlockIndex.end()) {
+                fPrevKnown = true;
+                fExpectWitnessCommitment = IsWitnessCommitmentExpected(miPrev->second);
+            }
+        }
+        CValidationState stateMutation;
+        if (fPrevKnown && IsBlockMutated(*pblock, fExpectWitnessCommitment, stateMutation)) {
+            LOCK(cs_main);
+            LogPrintf("Peer %d sent us a mutated block %s: %s\n", pfrom->id, hash.ToString(), FormatStateMessage(stateMutation));
+            MarkBlockAsReceived(hash, pfrom->GetId());
+            CBlockReject reject = {(unsigned char)stateMutation.GetRejectCode(), stateMutation.GetRejectReason().substr(0, MAX_REJECT_MESSAGE_LENGTH), hash};
+            State(pfrom->GetId())->rejects.push_back(reject);
+            int nDoS = 0;
+            if (stateMutation.IsInvalid(nDoS) && nDoS > 0)
+                Misbehaving(pfrom->GetId(), nDoS);
+            return true;
+        }
+
+        bool fHadSource = false;
+        std::pair<NodeId, bool> sourceBefore;
         {
             LOCK(cs_main);
             // Also always process if we requested the block explicitly, as we may
             // need it even though it is not a candidate for a new best tip.
-            forceProcessing |= MarkBlockAsReceived(hash);
+            // A request held by another peer counts and stays: the AuxPoW
+            // proof travels beside the header and the check above does not
+            // read it, so this block may yet fail.
+            forceProcessing |= mapBlocksInFlight.count(hash) != 0;
+            MarkBlockAsReceived(hash, pfrom->GetId());
+            // A block nobody asked for meets the bound on stored headers
+            // here, before its source is recorded: a declined block leaves
+            // no entry in mapBlockSource.
+            unsigned int nDeclined = 0;
+            if (!forceProcessing && DeclineHeadersBelowTipWork({pblock->GetBlockHeader()}, nDeclined)) {
+                CountHeadersDeclined(pfrom, nDeclined);
+                return true;
+            }
             // mapBlockSource is only used for sending reject messages and DoS scores,
             // so the race between here and cs_main in ProcessNewBlock is fine.
-            mapBlockSource.emplace(hash, std::make_pair(pfrom->GetId(), true));
+            // The record names the sender of this copy, whatever record the
+            // hash had: a block that is stored and not connected keeps the
+            // record of the peer it came from, and ProcessNewBlock judges the
+            // copy at hand, whose AuxPoW proof may be another. The record the
+            // hash had is put back below.
+            std::map<uint256, std::pair<NodeId, bool>>::iterator itSource = mapBlockSource.find(hash);
+            if (itSource != mapBlockSource.end()) {
+                fHadSource = true;
+                sourceBefore = itSource->second;
+            }
+            mapBlockSource[hash] = std::make_pair(pfrom->GetId(), true);
         }
         bool fNewBlock = false;
         ProcessNewBlock(chainparams, pblock, forceProcessing, &fNewBlock);
         if (fNewBlock)
             pfrom->nLastBlockTime = GetTime();
+        else {
+            // AcceptBlock sets fNewBlock once it has decided to check and
+            // store the block. Left unset, either a check ahead of that
+            // refused the block and BlockChecked erased the record of its
+            // source, or the block was passed over (the node holds it, or did
+            // not ask for it and has no use for it) and BlockChecked did not
+            // run. This peer's record goes in both cases: kept, it would
+            // charge this peer for a later copy of the block from another
+            // peer. A block that is stored and has not been connected yet
+            // gets back the record it had: the peer it came from answers for
+            // it when it is connected.
+            LOCK(cs_main);
+            BlockMap::iterator mi = mapBlockIndex.find(hash);
+            const bool fAwaitsConnect = mi != mapBlockIndex.end() &&
+                                        (mi->second->nStatus & BLOCK_HAVE_DATA) &&
+                                        !(mi->second->nStatus & BLOCK_FAILED_MASK) &&
+                                        !mi->second->IsValid(BLOCK_VALID_SCRIPTS);
+            if (fHadSource && fAwaitsConnect)
+                mapBlockSource[hash] = sourceBefore;
+            else
+                mapBlockSource.erase(hash);
+        }
+        {
+            // Once the block is stored, a request for it held by another
+            // peer has nothing left to fetch. fNewBlock does not say so: it
+            // is set before the block is checked.
+            LOCK(cs_main);
+            BlockMap::iterator mi = mapBlockIndex.find(hash);
+            if (mi != mapBlockIndex.end() && (mi->second->nStatus & BLOCK_HAVE_DATA))
+                MarkBlockAsReceived(hash, ANY_PEER);
+        }
     }
 
 
@@ -2830,7 +3453,7 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
     return true;
 }
 
-static bool SendRejectsAndCheckIfBanned(CNode* pnode, CConnman& connman)
+static bool SendRejectsAndMaybeDiscourage(CNode* pnode, CConnman& connman)
 {
     AssertLockHeld(cs_main);
     CNodeState &state = *State(pnode->GetId());
@@ -2840,8 +3463,8 @@ static bool SendRejectsAndCheckIfBanned(CNode* pnode, CConnman& connman)
     }
     state.rejects.clear();
 
-    if (state.fShouldBan) {
-        state.fShouldBan = false;
+    if (state.fShouldDiscourage) {
+        state.fShouldDiscourage = false;
         if (pnode->fWhitelisted)
             LogPrintf("Warning: not punishing whitelisted peer %s!\n", pnode->addr.ToString());
         else if (pnode->fAddnode)
@@ -2849,10 +3472,12 @@ static bool SendRejectsAndCheckIfBanned(CNode* pnode, CConnman& connman)
         else {
             pnode->fDisconnect = true;
             if (pnode->addr.IsLocal())
-                LogPrintf("Warning: not banning local peer %s!\n", pnode->addr.ToString());
+                LogPrintf("Warning: disconnecting but not discouraging local peer %s!\n", pnode->addr.ToString());
             else
             {
-                connman.Ban(pnode->addr, BanReasonNodeMisbehaving);
+                // Disconnect and discourage every peer at the address.
+                LogPrint("net", "Disconnecting and discouraging peer %s!\n", pnode->addr.ToString());
+                connman.Discourage(pnode->addr);
             }
         }
         return true;
@@ -2921,7 +3546,7 @@ bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& i
         CMessageHeader& hdr = msg.hdr;
         if (!hdr.IsValid(chainparams.MessageStart()))
         {
-            LogPrintf("PROCESSMESSAGE: ERRORS IN HEADER %s peer=%d\n", SanitizeString(hdr.GetCommand()), pfrom->id);
+            LogPrint("net", "PROCESSMESSAGE: ERRORS IN HEADER %s peer=%d\n", SanitizeString(hdr.GetCommand()), pfrom->id);
             return fMoreWork;
         }
         std::string strCommand = hdr.GetCommand();
@@ -2934,7 +3559,7 @@ bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& i
         const uint256& hash = msg.GetMessageHash();
         if (memcmp(hash.begin(), hdr.pchChecksum, CMessageHeader::CHECKSUM_SIZE) != 0)
         {
-            LogPrintf("%s(%s, %u bytes): CHECKSUM ERROR expected %s was %s\n", __func__,
+            LogPrint("net", "%s(%s, %u bytes): CHECKSUM ERROR expected %s was %s\n", __func__,
                SanitizeString(strCommand), nMessageSize,
                HexStr(hash.begin(), hash.begin()+CMessageHeader::CHECKSUM_SIZE),
                HexStr(hdr.pchChecksum, hdr.pchChecksum+CMessageHeader::CHECKSUM_SIZE));
@@ -2957,21 +3582,22 @@ bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& i
             if (strstr(e.what(), "end of data"))
             {
                 // Allow exceptions from under-length message on vRecv
-                LogPrintf("%s(%s, %u bytes): Exception '%s' caught, normally caused by a message being shorter than its stated length\n", __func__, SanitizeString(strCommand), nMessageSize, e.what());
+                LogPrint("net", "%s(%s, %u bytes): Exception '%s' caught, normally caused by a message being shorter than its stated length\n", __func__, SanitizeString(strCommand), nMessageSize, e.what());
             }
             else if (strstr(e.what(), "size too large"))
             {
                 // Allow exceptions from over-long size
-                LogPrintf("%s(%s, %u bytes): Exception '%s' caught\n", __func__, SanitizeString(strCommand), nMessageSize, e.what());
+                LogPrint("net", "%s(%s, %u bytes): Exception '%s' caught\n", __func__, SanitizeString(strCommand), nMessageSize, e.what());
             }
             else if (strstr(e.what(), "non-canonical ReadCompactSize()"))
             {
                 // Allow exceptions from non-canonical encoding
-                LogPrintf("%s(%s, %u bytes): Exception '%s' caught\n", __func__, SanitizeString(strCommand), nMessageSize, e.what());
+                LogPrint("net", "%s(%s, %u bytes): Exception '%s' caught\n", __func__, SanitizeString(strCommand), nMessageSize, e.what());
             }
             else
             {
-                PrintExceptionContinue(&e, "ProcessMessages()");
+                // Any other failure to parse a peer's message
+                LogPrint("net", "%s(%s, %u bytes): Exception '%s' caught\n", __func__, SanitizeString(strCommand), nMessageSize, e.what());
             }
         }
         catch (const std::exception& e) {
@@ -2981,11 +3607,11 @@ bool ProcessMessages(CNode* pfrom, CConnman& connman, const std::atomic<bool>& i
         }
 
         if (!fRet) {
-            LogPrintf("%s(%s, %u bytes) FAILED peer=%d\n", __func__, SanitizeString(strCommand), nMessageSize, pfrom->id);
+            LogPrint("net", "%s(%s, %u bytes) FAILED peer=%d\n", __func__, SanitizeString(strCommand), nMessageSize, pfrom->id);
         }
 
         LOCK(cs_main);
-        SendRejectsAndCheckIfBanned(pfrom, connman);
+        SendRejectsAndMaybeDiscourage(pfrom, connman);
 
     return fMoreWork;
 }
@@ -3051,7 +3677,7 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         if (!lockMain)
             return true;
 
-        if (SendRejectsAndCheckIfBanned(pto, connman))
+        if (SendRejectsAndMaybeDiscourage(pto, connman))
             return true;
         CNodeState &state = *State(pto->GetId());
 
@@ -3276,7 +3902,7 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         std::vector<CInv> vInv;
         {
             LOCK(pto->cs_inventory);
-            vInv.reserve(std::max<size_t>(pto->vInventoryBlockToSend.size(), INVENTORY_BROADCAST_MAX));
+            vInv.reserve(std::max<size_t>(pto->vInventoryBlockToSend.size(), INVENTORY_BROADCAST_TARGET));
 
             // Add blocks
             BOOST_FOREACH(const uint256& hash, pto->vInventoryBlockToSend) {
@@ -3356,7 +3982,9 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
                 // especially since we have many peers and some will draw much shorter delays.
                 unsigned int nRelayedTransactions = 0;
                 LOCK(pto->cs_filter);
-                while (!vInvTx.empty() && nRelayedTransactions < INVENTORY_BROADCAST_MAX) {
+                size_t broadcast_max{INVENTORY_BROADCAST_TARGET + (pto->setInventoryTxToSend.size()/1000)*5};
+                broadcast_max = std::min<size_t>(INVENTORY_BROADCAST_MAX, broadcast_max);
+                while (!vInvTx.empty() && nRelayedTransactions < broadcast_max) {
                     // Fetch the top element from the heap
                     std::pop_heap(vInvTx.begin(), vInvTx.end(), compareInvMempoolOrder);
                     std::set<uint256>::iterator it = vInvTx.back();
@@ -3412,6 +4040,31 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
             LogPrintf("Peer=%d is stalling block download, disconnecting\n", pto->id);
             pto->fDisconnect = true;
             return true;
+        }
+        // A request made while another peer's request for the block stood
+        // (a second or a third; these are the requests not counted) ends
+        // when this peer's download window has passed since the block's
+        // first request. No score, and the peer stays. Otherwise each such
+        // request would hold the block for a window of its own: requests
+        // made one after another, by peers that do not answer, would keep
+        // it from the ordinary fetch for as many windows as there are
+        // requests. The peer is passed over by the block fetch below in this
+        // turn, so that the block is not asked of it at once ahead of the
+        // other peers.
+        bool fEndedLaterRequest = false;
+        {
+            const int nOtherPeersWithValidatedDownloads = nPeersWithValidatedDownloads - (state.nBlocksInFlightValidHeaders > 0);
+            const int64_t nDlWindow = std::max(consensusParams.nPowTargetSpacing, MIN_BLOCK_DOWNLOAD_MULTIPLIER) *
+                (BLOCK_DOWNLOAD_TIMEOUT_BASE + BLOCK_DOWNLOAD_TIMEOUT_PER_PEER * nOtherPeersWithValidatedDownloads);
+            for (std::list<QueuedBlock>::iterator it = state.vBlocksInFlight.begin(); it != state.vBlocksInFlight.end();) {
+                const QueuedBlock& queuedBlock = *it++;
+                if (queuedBlock.fValidatedHeaders || nNow <= queuedBlock.nBlockSince + nDlWindow)
+                    continue;
+                const uint256 hash = queuedBlock.hash;
+                LogPrint("net", "Request for block %s from peer=%d ends: one download window has passed since the block's first request\n", hash.ToString(), pto->id);
+                EndBlockRequestUnanswered(hash, pto->GetId());
+                fEndedLaterRequest = true;
+            }
         }
         // In case there is a block that has been in flight from this peer for 2 + 0.5 * N times the block interval
         // (with N the number of peers from which we're downloading validated blocks), disconnect due to timeout.
@@ -3471,7 +4124,7 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         // Never sync deep history from a limited peer: during IBD it cannot
         // serve what we need (only the window below its tip); once synced,
         // anything we fetch is recent and within its window.
-        if (!pto->fClient && ((fFetch && !state.fLimitedNode) || !IsInitialBlockDownload()) && state.nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
+        if (!pto->fClient && ((fFetch && !state.fLimitedNode) || !IsInitialBlockDownload()) && state.nBlocksInFlight < MAX_BLOCKS_IN_TRANSIT_PER_PEER && !fEndedLaterRequest) {
             std::vector<const CBlockIndex*> vToDownload;
             NodeId staller = -1;
             FindNextBlocksToDownload(pto->GetId(), MAX_BLOCKS_IN_TRANSIT_PER_PEER - state.nBlocksInFlight, vToDownload, staller, consensusParams);
@@ -3493,6 +4146,16 @@ bool SendMessages(CNode* pto, CConnman& connman, const std::atomic<bool>& interr
         //
         // Message: getdata (non-blocks)
         //
+        // A txid an orphan holds again is recorded on it: tracked now, its
+        // request would be forgotten when it came due.
+        for (const uint256& txid : state.vOrphanTxidsToAsk) {
+            if (mapOrphanTransactions.count(txid))
+                AddOrphanAnnouncer(txid, pto->GetId());
+            else
+                AddTxAnnouncement(pto, txid, current_time);
+        }
+        state.vOrphanTxidsToAsk.clear();
+
         std::vector<std::pair<NodeId, uint256>> expired;
         auto requestable = g_txrequest.GetRequestable(pto->GetId(), current_time, &expired);
         for (const auto& entry : expired) {

@@ -98,12 +98,14 @@ BITCOIN_TESTS =\
   test/addrman_tests.cpp \
   test/amount_tests.cpp \
   test/allocator_tests.cpp \
+  test/asset_sum_overflow_tests.cpp \
   test/auxcache_tests.cpp \
   test/auxpow_tests.cpp \
   test/base32_tests.cpp \
   test/base58_tests.cpp \
   test/base64_tests.cpp \
   test/bip32_tests.cpp \
+  test/block_fee_sum_tests.cpp \
   test/block_version_mark_tests.cpp \
   test/blockencodings_tests.cpp \
   test/bloom_tests.cpp \
@@ -118,6 +120,7 @@ BITCOIN_TESTS =\
   test/DoS_tests.cpp \
   test/soqucoin_tests.cpp \
   test/getarg_tests.cpp \
+  test/headers_work_bound_tests.cpp \
   test/genesis_chainparams_tests.cpp \
   test/genesis_remine_tests.cpp \
   test/hash_tests.cpp \
@@ -131,6 +134,7 @@ BITCOIN_TESTS =\
   test/migration_arming_tests.cpp \
   test/migration_rule_tests.cpp \
   test/miner_lane_tests.cpp \
+  test/mutated_block_tests.cpp \
   test/miner_tests.cpp \
   test/net_tests.cpp \
   test/netbase_tests.cpp \
@@ -139,6 +143,7 @@ BITCOIN_TESTS =\
   test/pat_commitment_rule_tests.cpp \
   test/pat_v2_unfundable_tests.cpp \
   test/pmt_tests.cpp \
+  test/policy_fee_sum_tests.cpp \
   test/policyestimator_tests.cpp \
   test/pow_tests.cpp \
   test/prevector_tests.cpp \
@@ -202,6 +207,7 @@ BITCOIN_TESTS =\
   test/v6_asset_opcode_ban_tests.cpp \
   test/v6_witness_script_opcode_set_tests.cpp \
   test/relay_dormant_witness_version_tests.cpp \
+  test/privacy_rpc_gate_tests.cpp \
   test/relay_witness_input_rules_tests.cpp \
   test/witness_v6_narrowing_tests.cpp \
   test/witness_v6_history_data.h \
@@ -246,7 +252,8 @@ BITCOIN_TESTS += \
   wallet/test/wallet_lane_bound_tests.cpp \
   wallet/test/crypto_tests.cpp \
   wallet/test/pqderive_seed_tests.cpp \
-  wallet/test/pqwallet_rpc_tests.cpp
+  wallet/test/pqwallet_rpc_tests.cpp \
+  wallet/test/key_record_tests.cpp
 endif
 
 test_test_soqucoin_SOURCES = $(BITCOIN_TESTS) $(JSON_TEST_FILES) $(RAW_TEST_FILES)

@@ -56,8 +56,9 @@ b. Announce 3 new blocks via 1 headers message.
    Expect: one getdata request for all 3 blocks.
    (Send blocks.)
 c. Announce 1 header that forks off the last two blocks.
-   Expect: no response.
+   Expect: no response, and the header is not stored (less work than tip).
 d. Announce 1 more header that builds on that fork.
+   Expect: a getheaders message. Send both headers.
    Expect: one getdata request for two blocks.
 e. Announce 16 more headers that build on that fork.
    Expect: getdata request for 14 more blocks.
@@ -267,10 +268,14 @@ class SendHeadersTest(BitcoinTestFramework):
         self.p2p_connections = [inv_node, test_node]
 
         connections = []
-        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], inv_node))
-        # Set nServices to 0 for test_node, so no block download will occur outside of
-        # direct fetching
-        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node, services=0))
+        # Regtest has SegWit active from genesis, so the node fetches blocks
+        # only from peers that offer NODE_WITNESS.
+        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], inv_node,
+                                    services=NODE_NETWORK | NODE_WITNESS))
+        # Leave NODE_NETWORK unset for test_node, so no block download will occur
+        # outside of direct fetching
+        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node,
+                                    services=NODE_WITNESS))
         inv_node.add_connection(connections[0])
         test_node.add_connection(connections[1])
 
@@ -498,16 +503,21 @@ class SendHeadersTest(BitcoinTestFramework):
             height += 1
 
         # Announcing one block on fork should not trigger direct fetch
-        # (less work than tip)
+        # (less work than tip), and the header is not stored
         test_node.last_getdata = None
         test_node.send_header_for_blocks(blocks[0:1])
         test_node.sync_with_ping()
         with mininode_lock:
             assert_equal(test_node.last_getdata, None)
+        assert_raises(JSONRPCException, self.nodes[0].getblockheader, blocks[0].hash)
 
-        # Announcing one more block on fork should trigger direct fetch for
-        # both blocks (same work as tip)
+        # One more block on fork does not connect, since the first was not
+        # stored: the node asks for headers. Both headers in one message
+        # (same work as tip) trigger direct fetch for both blocks
+        test_node.last_getheaders = None
         test_node.send_header_for_blocks(blocks[1:2])
+        test_node.wait_for_getheaders(timeout=5)
+        test_node.send_header_for_blocks(blocks[0:2])
         test_node.sync_with_ping()
         test_node.wait_for_getdata([x.sha256 for x in blocks[0:2]], timeout=direct_fetch_response_time)
 

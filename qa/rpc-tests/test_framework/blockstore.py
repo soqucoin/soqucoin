@@ -80,7 +80,12 @@ class BlockStore(object):
     def add_block(self, block):
         block.calc_sha256()
         try:
-            self.blockDB[repr(block.sha256)] = bytes(block.serialize())
+            # Only a block that carries a witness is asked for the witness
+            # serialization, so a subclass with its own serialize() still works.
+            if any(not tx.wit.is_null() for tx in block.vtx):
+                self.blockDB[repr(block.sha256)] = bytes(block.serialize(with_witness=True))
+            else:
+                self.blockDB[repr(block.sha256)] = bytes(block.serialize())
         except TypeError as e:
             print("Unexpected error: ", sys.exc_info()[0], e.args)
         self.currentBlock = block.sha256
@@ -94,10 +99,15 @@ class BlockStore(object):
     def get_blocks(self, inv):
         responses = []
         for i in inv:
-            if (i.type == 2): # MSG_BLOCK
+            # Blocks and transactions are stored with their witness; a request
+            # without the witness flag is answered without it.
+            if (i.type & ~MSG_WITNESS_FLAG) == 2: # MSG_BLOCK
                 data = self.get(i.hash)
                 if data is not None:
-                    # Use msg_generic to avoid re-serialization
+                    if not i.type & MSG_WITNESS_FLAG:
+                        block = CBlock()
+                        block.deserialize(BytesIO(data))
+                        data = block.serialize()
                     responses.append(msg_generic(b"block", data))
         return responses
 
@@ -150,15 +160,19 @@ class TxStore(object):
     def add_transaction(self, tx):
         tx.calc_sha256()
         try:
-            self.txDB[repr(tx.sha256)] = bytes(tx.serialize())
+            self.txDB[repr(tx.sha256)] = bytes(tx.serialize_with_witness())
         except TypeError as e:
             print("Unexpected error: ", sys.exc_info()[0], e.args)
 
     def get_transactions(self, inv):
         responses = []
         for i in inv:
-            if (i.type == 1): # MSG_TX
+            if (i.type & ~MSG_WITNESS_FLAG) == 1: # MSG_TX
                 tx = self.get(i.hash)
                 if tx is not None:
+                    if not i.type & MSG_WITNESS_FLAG:
+                        stripped = CTransaction()
+                        stripped.deserialize(BytesIO(tx))
+                        tx = stripped.serialize()
                     responses.append(msg_generic(b"tx", tx))
         return responses

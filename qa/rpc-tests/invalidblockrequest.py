@@ -8,6 +8,8 @@ from test_framework.test_framework import ComparisonTestFramework
 from test_framework.util import *
 from test_framework.comptool import TestManager, TestInstance, RejectResult
 from test_framework.blocktools import *
+from test_framework.mininode import CTxInWitness
+from test_framework.script import CScript, OP_12
 import copy
 import time
 
@@ -19,6 +21,19 @@ In this test we connect to one node over p2p, and test block requests:
 3) Invalid block with bad coinbase value should be rejected and not
 re-requested.
 '''
+
+# An output a test can spend without a signature: a witness program of a version
+# no rule assigns (12 to 16) is anyone-can-spend by consensus (VerifyScript).
+# The spending input's one witness item begins 0x00, as every input's last item
+# or push must (CTransaction::HasDilithiumSignatures).
+ANYONE_CAN_SPEND = CScript([OP_12, b'\x00' * 32])
+
+def spend_anyone_can_spend(prevtx, value):
+    tx = create_transaction(prevtx, 0, b'', value, ANYONE_CAN_SPEND)
+    tx.wit.vtxinwit = [CTxInWitness()]
+    tx.wit.vtxinwit[0].scriptWitness.stack = [b'\x00']
+    tx.rehash()
+    return tx
 
 # Use the ComparisonTestFramework with 1 node: only use --testbinary.
 class InvalidBlockRequestTest(ComparisonTestFramework):
@@ -46,7 +61,10 @@ class InvalidBlockRequestTest(ComparisonTestFramework):
         Create a new block with an anyone-can-spend coinbase
         '''
         height = 1
-        block = create_block(self.tip, create_coinbase(height), self.block_time)
+        coinbase = create_coinbase(height)
+        coinbase.vout[0].scriptPubKey = ANYONE_CAN_SPEND
+        coinbase.rehash()
+        block = create_block(self.tip, coinbase, self.block_time)
         self.block_time += 1
         block.solve()
         # Save the coinbase for later
@@ -78,11 +96,11 @@ class InvalidBlockRequestTest(ComparisonTestFramework):
         block2 = create_block(self.tip, create_coinbase(height), self.block_time)
         self.block_time += 1
 
-        # b'0x51' is OP_TRUE
-        tx1 = create_transaction(self.block1.vtx[0], 0, b'\x51', 50 * COIN)
-        tx2 = create_transaction(tx1, 0, b'\x51', 50 * COIN)
+        tx1 = spend_anyone_can_spend(self.block1.vtx[0], 50 * COIN)
+        tx2 = spend_anyone_can_spend(tx1, 50 * COIN)
 
         block2.vtx.extend([tx1, tx2])
+        add_witness_commitment(block2)
         block2.hashMerkleRoot = block2.calc_merkle_root()
         block2.rehash()
         block2.solve()

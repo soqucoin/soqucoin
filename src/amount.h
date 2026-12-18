@@ -9,6 +9,8 @@
 
 #include "serialize.h"
 
+#include <algorithm>
+#include <limits>
 #include <stdlib.h>
 #include <string>
 
@@ -83,6 +85,43 @@ static_assert(MAX_MONEY <= 4611686018427387903LL,
               "the check read an already-overflowed total");
 
 inline bool MoneyRange(const CAmount& nValue) { return (nValue >= 0 && nValue <= MAX_MONEY); }
+
+/**
+ * Whether a + b is not representable as a CAmount. MoneyRange bounds one
+ * transaction; a sum across transactions has no bound but this one, since the
+ * supply is not capped. Evaluates no overflowing expression for any operands.
+ */
+inline bool AmountSumOverflows(const CAmount a, const CAmount b)
+{
+    return (b > 0 && a > std::numeric_limits<CAmount>::max() - b) ||
+           (b < 0 && a < std::numeric_limits<CAmount>::min() - b);
+}
+
+/**
+ * a + b for a sum that has no bound by MAX_MONEY, such as the fees of a
+ * package in the mempool. A sum that does not fit becomes the largest CAmount
+ * or its negation, and an end once reached is kept by every later add: the
+ * result is the exact sum or an end, never a figure in between. The lowest
+ * CAmount is never returned, so a result can be negated.
+ */
+inline CAmount AmountSumSaturated(const CAmount a, const CAmount b)
+{
+    const CAmount nEnd = std::numeric_limits<CAmount>::max();
+    if (a >= nEnd || a <= -nEnd)
+        return a > 0 ? nEnd : -nEnd;
+    if (b >= nEnd || b <= -nEnd)
+        return b > 0 ? nEnd : -nEnd;
+    if (AmountSumOverflows(a, b))
+        return b > 0 ? nEnd : -nEnd;
+    return std::max<CAmount>(a + b, -nEnd);
+}
+
+/** Whether n is an end AmountSumSaturated keeps, so not known to be exact. */
+inline bool AmountSumAtEnd(const CAmount n)
+{
+    const CAmount nEnd = std::numeric_limits<CAmount>::max();
+    return n >= nEnd || n <= -nEnd;
+}
 
 /**
  * Fee rate in satoshis per kilobyte: CAmount / kB

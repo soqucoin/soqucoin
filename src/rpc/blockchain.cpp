@@ -1151,6 +1151,7 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
             "  \"chain\": \"xxxx\",        (string) current network name as defined in BIP70 (main, test, regtest)\n"
             "  \"blocks\": xxxxxx,         (numeric) the current number of blocks processed in the server\n"
             "  \"headers\": xxxxxx,        (numeric) the current number of headers we have validated\n"
+            "  \"headers_declined\": xxxxxx, (numeric) the headers from peers not stored since the node started, because their chain work was below the tip's\n"
             "  \"bestblockhash\": \"...\", (string) the hash of the currently best block\n"
             "  \"difficulty\": xxxxxx,     (numeric) the current difficulty\n"
             "  \"mediantime\": xxxxxx,     (numeric) median time for the current best block\n"
@@ -1200,6 +1201,7 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
     obj.pushKV("chain", Params().NetworkIDString());
     obj.pushKV("blocks", (int)chainActive.Height());
     obj.pushKV("headers", pindexBestHeader ? pindexBestHeader->nHeight : -1);
+    obj.pushKV("headers_declined", GetHeadersDeclined());
     obj.pushKV("bestblockhash", chainActive.Tip()->GetBlockHash().GetHex());
     obj.pushKV("difficulty", (double)GetDifficulty());
     obj.pushKV("mediantime", (int64_t)chainActive.Tip()->GetMedianTimePast());
@@ -1232,9 +1234,9 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
     softforks.push_back(SoftForkDesc("bip34", 2, tip, consensusParams));
     softforks.push_back(SoftForkDesc("bip66", 3, tip, consensusParams));
     softforks.push_back(SoftForkDesc("bip65", 4, tip, consensusParams));
-    // Soqucoin BIP9 deployments — only features that use actual miner signaling.
-    // Genesis features (csv, segwit, checkpatagg, latticefold) are ALWAYS_ACTIVE
-    // and are NOT shown here since they never went through BIP9 signaling.
+    // Soqucoin BIP9 deployments, listed by name; one with nTimeout 0 is hidden
+    // (BIP9SoftForkDescPushBack). csv, segwit and checkpatagg are ALWAYS_ACTIVE
+    // and latticefold is retired, on every network; none of the four is listed.
     // SOQ-I002: DEPLOYMENT_CHECKBATCHSIG removed entirely (dead code).
     BIP9SoftForkDescPushBack(bip9_softforks, "latticebp", consensusParams, Consensus::DEPLOYMENT_SOQUOBSCURA);
     BIP9SoftForkDescPushBack(bip9_softforks, "usdsoq", consensusParams, Consensus::DEPLOYMENT_USDSOQ);
@@ -1644,7 +1646,8 @@ static UniValue getblockstats(const JSONRPCRequest& request)
             "  \"outs\": xxxxx,            (numeric) The number of outputs\n"
             "  \"subsidy\": xxxxx,         (numeric) The block subsidy\n"
             "  \"time\": xxxxx,            (numeric) The block time\n"
-            "  \"total_out\": xxxxx,       (numeric) Total amount in all outputs (excluding coinbase and thus reward [ie subsidy + totalfee])\n"
+            "  \"total_out\": xxxxx,       (numeric) Total amount in all outputs (excluding coinbase and thus reward [ie subsidy + totalfee]);\n"
+            "                              9223372036854775807 when the total is larger than that\n"
             "  \"total_size\": xxxxx,      (numeric) Total size of all non-coinbase transactions\n"
             "  \"total_weight\": xxxxx,    (numeric) Total weight of all non-coinbase transactions\n"
             "  \"totalfee\": xxxxx,        (numeric) The fee total\n"
@@ -1759,7 +1762,10 @@ static UniValue getblockstats(const JSONRPCRequest& request)
         }
 
         inputs += tx->vin.size();  // Don't count coinbase's fake input
-        total_out += tx_total_out; // Don't count coinbase reward
+        // Don't count coinbase reward. The outputs of a block have no bound
+        // by supply: the same coins count once for each transaction of a
+        // chain inside the block.
+        total_out = AmountSumSaturated(total_out, tx_total_out);
 
         int64_t tx_size = 0;
         if (do_calculate_size) {
@@ -1807,7 +1813,7 @@ static UniValue getblockstats(const JSONRPCRequest& request)
             }
             maxfee = std::max(maxfee, txfee);
             minfee = std::min(minfee, txfee);
-            totalfee += txfee;
+            totalfee = AmountSumSaturated(totalfee, txfee);
 
             CAmount feerate = tx_size ? txfee / tx_size : 0; // Unit: koinu/byte
             if (do_feerate_percentiles) {

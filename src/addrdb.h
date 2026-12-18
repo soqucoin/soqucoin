@@ -19,7 +19,7 @@ class CDataStream;
 typedef enum BanReason
 {
     BanReasonUnknown          = 0,
-    BanReasonNodeMisbehaving  = 1,
+    BanReasonNodeMisbehaving  = 1, // read from an older banlist.dat only; misbehaviour now discourages
     BanReasonManuallyAdded    = 2
 } BanReason;
 

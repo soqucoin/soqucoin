@@ -21,8 +21,9 @@ env:
   # does not become a path.
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
 
+# Build jobs run third-party build code, so they get a read-only token; only create-release writes.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ============================================
@@ -54,7 +55,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install build tools
         run: |
@@ -101,7 +104,7 @@ jobs:
           tar -czvf soqucoin-${{ env.VERSION }}-${{ matrix.asset }}.tar.gz -C dist .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: soqucoin-${{ matrix.asset }}
           path: soqucoin-*-${{ matrix.asset }}.tar.gz
@@ -114,17 +117,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Download the Linux archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: soqucoin-linux-*
           path: archives
           merge-multiple: true
 
       - name: Set up qemu for the arm64 containers
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           platforms: arm64
 
@@ -141,8 +146,9 @@ jobs:
   # ============================================
   # macOS Builds (Apple Silicon and Intel)
   # Each architecture builds on a runner of that architecture. The binaries
-  # link Homebrew's static archives and load only system libraries, so they
-  # run on a Mac without Homebrew from macOS version macos_min.
+  # link Homebrew's static archives and a Berkeley DB 5.3 built in the job,
+  # and load only system libraries, so they run on a Mac without Homebrew
+  # from macOS version macos_min.
   # ============================================
   build-macos:
     strategy:
@@ -160,11 +166,44 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
           brew install automake libtool boost miniupnpc openssl@3 pkg-config libevent zeromq libsodium
+
+      - name: Build Berkeley DB
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+        run: |
+          # The wallet needs Berkeley DB 5.3. Homebrew's berkeley-db@5 has no
+          # static archives, so the job builds the version and source of
+          # depends/packages/bdb.mk, which the Linux and Windows archives use,
+          # with its edits that apply outside Windows. Clang makes an implicit
+          # function declaration and an implicit int errors; configure's tests
+          # were written with both, and would fail.
+          recipe="$GITHUB_WORKSPACE/depends/packages/bdb.mk"
+          version=$(sed -n 's/^$(package)_version=//p' "$recipe")
+          hash=$(sed -n 's/^$(package)_sha256_hash=//p' "$recipe")
+          src="db-$version.NC"
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 5 -o "$src.tar.gz" "https://download.oracle.com/berkeley-db/$src.tar.gz" ||
+            curl --fail --location --retry 5 -o "$src.tar.gz" "https://bitcoincore.org/depends-sources/$src.tar.gz"
+          echo "$hash  $src.tar.gz" | shasum -a 256 -c
+          tar -xzf "$src.tar.gz"
+          cd "$src"
+          sed -i.old 's/__atomic_compare_exchange/__atomic_compare_exchange_db/' src/dbinc/atomic.h
+          sed -i.old 's/atomic_init/atomic_init_db/' src/dbinc/atomic.h src/mp/mp_region.c \
+            src/mp/mp_mvcc.c src/mp/mp_fget.c src/mutex/mut_method.c src/mutex/mut_tas.c
+          cp -f "$GITHUB_WORKSPACE/depends/config.guess" "$GITHUB_WORKSPACE/depends/config.sub" dist/
+          cd build_unix
+          ../dist/configure --prefix="$RUNNER_TEMP/bdb" --disable-shared --enable-cxx --disable-replication \
+            --with-pic CFLAGS="-O2 -Wno-error=implicit-function-declaration -Wno-error=implicit-int" \
+            CXXFLAGS="-O2 -std=c++11"
+          make libdb_cxx-5.3.a libdb-5.3.a
+          make install_lib install_include
 
       - name: Build
         env:
@@ -180,9 +219,11 @@ jobs:
           done
           ./autogen.sh
           # --disable-shared links the in-tree univalue into the binaries.
-          # libzmq.a calls libsodium, which nothing else names.
-          ./configure --without-gui --disable-tests --disable-bench --disable-wallet --disable-shared \
+          # libzmq.a calls libsodium, which nothing else names. The Berkeley DB
+          # prefix holds static archives only.
+          ./configure --without-gui --disable-tests --disable-bench --disable-shared \
             --with-boost="$(brew --prefix)" --with-boost-libdir="$static_libs" \
+            BDB_CFLAGS="-I$RUNNER_TEMP/bdb/include" BDB_LIBS="-L$RUNNER_TEMP/bdb/lib -ldb_cxx-5.3" \
             LDFLAGS="-L$static_libs" \
             CPPFLAGS="-I$(brew --prefix)/include -I$(brew --prefix openssl@3)/include" \
             LIBS="-lsodium"
@@ -199,8 +240,9 @@ jobs:
           .github/scripts/check-macos-release.sh ${{ matrix.arch }} ${{ matrix.macos_min }} \
             src/soqucoind src/soqucoin-cli
           # configure builds without UPnP, and gives no warning, when it
-          # cannot find miniupnpc; ZMQ is left out only by --disable-zmq.
-          for opt in -upnp -zmqpubhashblock; do
+          # cannot find miniupnpc; ZMQ is left out only by --disable-zmq and
+          # the wallet by --disable-wallet.
+          for opt in -upnp -zmqpubhashblock -disablewallet; do
             if ! src/soqucoind -help | grep -q -- "$opt"; then
               echo "soqucoind -help does not list $opt" >&2
               exit 1
@@ -234,7 +276,7 @@ jobs:
           tar -czvf soqucoin-${{ env.VERSION }}-${{ matrix.asset }}.tar.gz -C dist .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: soqucoin-${{ matrix.asset }}
           path: soqucoin-*-${{ matrix.asset }}.tar.gz
@@ -246,7 +288,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       
       - name: Install dependencies
         run: |
@@ -283,7 +327,7 @@ jobs:
           cd dist && zip -r ../soqucoin-${{ env.VERSION }}-windows-x64.zip .
       
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: soqucoin-windows-x64
           path: soqucoin-*-windows-x64.zip
@@ -295,6 +339,8 @@ jobs:
     # Only a tag publishes; a workflow_dispatch run from a branch publishes
     # nothing.
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
     needs:
       - build-linux
       - smoke-linux
@@ -308,13 +354,14 @@ jobs:
       # doc/release-notes; the repository tracks no archive, so the find below
       # sees nothing new.
       - name: Checkout the release notes
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           sparse-checkout: doc/release-notes
           path: tree
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       
       - name: Flatten artifacts
         run: |
@@ -341,7 +388,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1 (v0.1.15)
         with:
           body_path: release/NOTES.md
           files: |

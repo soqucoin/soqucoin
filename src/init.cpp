@@ -378,8 +378,8 @@ std::string HelpMessage(HelpMessageMode mode)
 
     strUsage += HelpMessageGroup(_("Connection options:"));
     strUsage += HelpMessageOpt("-addnode=<ip>", _("Add a node to connect to and attempt to keep the connection open"));
-    strUsage += HelpMessageOpt("-banscore=<n>", strprintf(_("Threshold for disconnecting misbehaving peers (default: %u)"), DEFAULT_BANSCORE_THRESHOLD));
-    strUsage += HelpMessageOpt("-bantime=<n>", strprintf(_("Number of seconds to keep misbehaving peers from reconnecting (default: %u)"), DEFAULT_MISBEHAVING_BANTIME));
+    strUsage += HelpMessageOpt("-banscore=<n>", strprintf(_("Threshold for disconnecting and discouraging misbehaving peers (default: %u)"), DEFAULT_BANSCORE_THRESHOLD));
+    strUsage += HelpMessageOpt("-bantime=<n>", strprintf(_("Default duration (in seconds) of manually configured bans (default: %u)"), DEFAULT_MISBEHAVING_BANTIME));
     strUsage += HelpMessageOpt("-bind=<addr>", _("Bind to given address and always listen on it. Use [host]:port notation for IPv6"));
     strUsage += HelpMessageOpt("-connect=<ip>", _("Connect only to the specified node(s); -noconnect or -connect=0 alone to disable automatic connections"));
     strUsage += HelpMessageOpt("-discover", _("Discover own IP addresses (default: 1 when listening and no -externalip or -proxy)"));
@@ -492,7 +492,11 @@ std::string HelpMessage(HelpMessageMode mode)
     }
     strUsage += HelpMessageOpt("-dustlimit=<amt>", strprintf(_("Amount under which a transaction output is considered dust, in %s (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_DUST_LIMIT)));
     strUsage += HelpMessageOpt("-harddustlimit=<amt>", strprintf(_("Amount under which a transaction output is considered non-standard and will not be accepted or relayed, in %s (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_HARD_DUST_LIMIT)));
-    strUsage += HelpMessageOpt("-bytespersigop", strprintf(_("Equivalent bytes per sigop in transactions for relay and mining (default: %u)"), DEFAULT_BYTES_PER_SIGOP));
+    strUsage += HelpMessageOpt("-bytespersigop", strprintf(_("Equivalent bytes per sigop in transactions for relay and mining (default: %u)."), DEFAULT_BYTES_PER_SIGOP)
+#ifdef ENABLE_WALLET
+        + " " + _("A node with its wallet enabled refuses a higher value at start. Run with -disablewallet to raise it.")
+#endif
+        );
     strUsage += HelpMessageOpt("-datacarrier", strprintf(_("Relay and mine data carrier transactions (default: %u)"), DEFAULT_ACCEPT_DATACARRIER));
     strUsage += HelpMessageOpt("-datacarriersize", strprintf(_("Maximum size of data in data carrier transactions we relay and mine (default: %u)"), MAX_OP_RETURN_RELAY));
     strUsage += HelpMessageOpt("-mempoolreplacement", strprintf(_("Enable transaction replacement in the memory pool (default: %u)"), DEFAULT_ENABLE_REPLACEMENT));
@@ -502,7 +506,11 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-blockmaxweight=<n>", strprintf(_("Set maximum BIP141 block weight (default: %d)"), DEFAULT_BLOCK_MAX_WEIGHT));
     strUsage += HelpMessageOpt("-blockmaxsize=<n>", strprintf(_("Set maximum block size in bytes (default: %d)"), DEFAULT_BLOCK_MAX_SIZE));
     strUsage += HelpMessageOpt("-blockprioritysize=<n>", strprintf(_("Set maximum size of high-priority/low-fee transactions in bytes (default: %d)"), DEFAULT_BLOCK_PRIORITY_SIZE));
-    strUsage += HelpMessageOpt("-blocklaneweight=<n>", strprintf(_("Set the weight of a block open to transactions that pay less than -blockbulktxfee, the standard lane (default: %d). A transaction heavier than the room left in the lane is included at -blockbulktxfee only. A value of -blockmaxweight or more leaves the whole block open at -blockmintxfee."), DEFAULT_BLOCK_LANE_WEIGHT));
+    strUsage += HelpMessageOpt("-blocklaneweight=<n>", strprintf(_("Set the weight of a block open to transactions that pay less than -blockbulktxfee, the standard lane (default: %d). A transaction heavier than the room left in the lane is included at -blockbulktxfee only. A value of -blockmaxweight or more leaves the whole block open at -blockmintxfee. The mempool refuses a transaction heavier than the lane that pays less than -blockbulktxfee."), DEFAULT_BLOCK_LANE_WEIGHT)
+#ifdef ENABLE_WALLET
+        + " " + strprintf(_("A node with its wallet enabled refuses a lane under %d at start. The wallet builds no heavier transaction. Run with -disablewallet for a narrower lane."), MAX_WALLET_TX_LANE_WEIGHT)
+#endif
+        );
     strUsage += HelpMessageOpt("-blockbulktxfee=<amt>", strprintf(_("Set the fee rate (in %s/kB) at which a transaction is included in block creation outside the standard lane, above zero and at least -blockmintxfee (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_BULK_TX_FEE)));
     strUsage += HelpMessageOpt("-blockmintxfee=<amt>", strprintf(_("Set lowest fee rate (in %s/kB) for transactions to be included in block creation, at most -blockbulktxfee (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)));
     if (showDebug)

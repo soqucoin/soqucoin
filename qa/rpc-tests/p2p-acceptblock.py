@@ -153,9 +153,13 @@ class AcceptBlockTest(BitcoinTestFramework):
         test_node = TestNode()   # connects to node0 (not whitelisted)
         white_node = TestNode()  # connects to node1 (whitelisted)
 
+        # SegWit is always active on regtest, and a node fetches blocks only
+        # from a peer that advertises NODE_WITNESS.
         connections = []
-        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node))
-        connections.append(NodeConn('127.0.0.1', p2p_port(1), self.nodes[1], white_node))
+        connections.append(NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node,
+                                    services=NODE_NETWORK | NODE_WITNESS))
+        connections.append(NodeConn('127.0.0.1', p2p_port(1), self.nodes[1], white_node,
+                                    services=NODE_NETWORK | NODE_WITNESS))
         test_node.add_connection(connections[0])
         white_node.add_connection(connections[1])
 
@@ -301,11 +305,14 @@ class AcceptBlockTest(BitcoinTestFramework):
         # current chain, but which has more blocks on top of that
         block_1441f = create_block(all_blocks[1436].sha256, create_coinbase(1441), all_blocks[1436].nTime+1)
         block_1441f.solve()
-        block_1442f = create_block(block_1441f.sha256, create_coinbase(1440), block_1441f.nTime+1)
+        block_1442f = create_block(block_1441f.sha256, create_coinbase(1442), block_1441f.nTime+1)
         block_1442f.solve()
-        block_1443 = create_block(block_1442f.sha256, create_coinbase(1441), block_1442f.nTime+1)
-        # block_1443 spends a coinbase below maturity!
-        block_1443.vtx.append(create_transaction(block_1442f.vtx[0], 0, b"42", 1))
+        block_1443 = create_block(block_1442f.sha256, create_coinbase(1443), block_1442f.nTime+1)
+        # block_1443's coinbase pays one satoshi more than the subsidy. The block
+        # passes CheckBlock and is stored; ConnectBlock refuses it with
+        # bad-cb-amount and a score of 100, so the sender is disconnected.
+        block_1443.vtx[0].vout[0].nValue += 1
+        block_1443.vtx[0].rehash()
         block_1443.hashMerkleRoot = block_1443.calc_merkle_root()
         block_1443.solve()
         block_1444 = create_block(block_1443.sha256, create_coinbase(1444), block_1443.nTime+1)
@@ -344,7 +351,8 @@ class AcceptBlockTest(BitcoinTestFramework):
 
         # recreate our malicious node
         test_node = TestNode()   # connects to node (not whitelisted)
-        connections[0] = NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node)
+        connections[0] = NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], test_node,
+                                  services=NODE_NETWORK | NODE_WITNESS)
         test_node.add_connection(connections[0])
         test_node.wait_for_verack()
 

@@ -120,11 +120,20 @@ static const unsigned int AVG_LOCAL_ADDRESS_BROADCAST_INTERVAL = 24 * 24 * 60;
 /** Average delay between peer address broadcasts in seconds. */
 static const unsigned int AVG_ADDRESS_BROADCAST_INTERVAL = 30;
 /** Average delay between trickled inventory transmissions in seconds.
- *  Blocks and whitelisted receivers bypass this, outbound peers get half this delay. */
+ *  Blocks and whitelisted receivers bypass this; outbound peers get a 2-second
+ *  delay (this value shifted right by one). */
 static const unsigned int INVENTORY_BROADCAST_INTERVAL = 5;
-/** Maximum number of inventory items to send per transmission.
+/** Rate of transaction inventory items to send per second to an inbound peer
+ *  while fewer than 1,000 are queued for it; outbound peers get two and a half
+ *  times this (a 2-second interval).
  *  Limits the impact of low-fee transaction floods. */
-static const unsigned int INVENTORY_BROADCAST_MAX = 7 * INVENTORY_BROADCAST_INTERVAL;
+static const unsigned int INVENTORY_BROADCAST_PER_SECOND = 7;
+/** Number of transaction inventory items to send per trickle while fewer than
+ *  1,000 are queued; from 1,000 queued, five more for each thousand queued. */
+static const unsigned int INVENTORY_BROADCAST_TARGET = INVENTORY_BROADCAST_PER_SECOND * INVENTORY_BROADCAST_INTERVAL;
+/** Maximum number of transaction inventory items to send per trickle from the
+ *  peer's queue. */
+static const unsigned int INVENTORY_BROADCAST_MAX = 1000;
 /** Average delay between feefilter broadcasts in seconds. */
 static const unsigned int AVG_FEEFILTER_BROADCAST_INTERVAL = 10 * 60;
 /** Maximum feefilter broadcast delay after significant change. */
@@ -275,8 +284,44 @@ bool ProcessNewBlock(const CChainParams& chainparams, const std::shared_ptr<cons
  * @param[out] state This may be set to an Error state if any error occurred processing them
  * @param[in]  chainparams The params for the chain we want to connect to
  * @param[out] ppindex If set, the pointer will be set to point to the last new block index object for the given headers
+ * @param[out] pnDeclined If set, the number of new headers when the batch is declined by DeclineHeadersBelowTipWork, else 0.
+ *             A declined batch returns false with a state that is invalid at a score of 0, and stores nothing.
  */
-bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& block, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex=NULL);
+bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& block, CValidationState& state, const CChainParams& chainparams, const CBlockIndex** ppindex=NULL, unsigned int* pnDeclined=NULL);
+
+/**
+ * The bound on headers a peer can have stored. Out of initial block download,
+ * headers new to the block index are stored only when the chain work at the
+ * last of them is at least the active tip's. On this chain the target moves
+ * at every block, so a branch below the tip reaches the minimum difficulty
+ * after a few blocks of work and its headers then cost almost nothing; a
+ * branch that carries the tip's work costs what the network spent.
+ *
+ * The batch is headers the index holds, then new headers each built on the
+ * one before. Its work is the chain work of the first new header's parent
+ * plus what each new header claims in nBits; no proof of work is checked
+ * here, so a declined batch costs a hash and a lookup for each header.
+ * ProcessNewBlockHeaders checks the proof of work of every new header of a
+ * batch that is not declined before it stores the first.
+ *
+ * Returns true when the batch is declined, and adds nNew to the count
+ * GetHeadersDeclined returns. A declined header is not invalid: no entry is
+ * made or marked, and the same header is stored later if a batch that
+ * carries it ends at the tip's work. Returns false in initial block
+ * download, for a batch with no new header, and for a batch whose first new
+ * header has no parent in the index, which AcceptBlockHeader refuses. A batch
+ * whose new headers are not one chain is declined.
+ *
+ * Requires cs_main.
+ *
+ * @param[in]  headers The batch.
+ * @param[out] nNew    The number of new headers in the batch, when the rule
+ *                     applies to it; else 0.
+ */
+bool DeclineHeadersBelowTipWork(const std::vector<CBlockHeader>& headers, unsigned int& nNew);
+
+/** The number of headers DeclineHeadersBelowTipWork has declined since the node started. */
+uint64_t GetHeadersDeclined();
 
 /** Check whether enough disk space is available for an incoming block */
 bool CheckDiskSpace(uint64_t nAdditionalBytes = 0);
@@ -573,6 +618,22 @@ bool TestBlockValidity(CValidationState& state, const CChainParams& chainparams,
 
 /** Check whether witness commitments are required for block. */
 bool IsWitnessEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params);
+
+/** Whether a block built on pindexPrev is judged by the witness commitment
+ *  rule: the condition ContextualCheckBlock reads before it looks for the
+ *  commitment. */
+bool IsWitnessCommitmentExpected(const CBlockIndex* pindexPrev);
+
+/** Whether the transactions of a block are other than the ones its header
+ *  commits to: the merkle root does not match or the tree repeats a pair, the
+ *  witnesses do not match the coinbase's witness commitment, or a block with
+ *  no coinbase holds a 64-byte transaction. Every block refused here is one
+ *  that CheckBlock or ContextualCheckBlock refuses, though they may name
+ *  another reason first, so a block those two accept is never mutated.
+ *  fExpectWitnessCommitment is
+ *  IsWitnessCommitmentExpected for the block's previous block. state takes
+ *  the reject reason. The proof of work and the AuxPoW proof are not read. */
+bool IsBlockMutated(const CBlock& block, bool fExpectWitnessCommitment, CValidationState& state);
 
 /** When there are blocks in the active chain with missing data, rewind the chainstate and remove them from the block index */
 bool RewindBlockIndex(const CChainParams& params);

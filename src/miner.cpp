@@ -75,8 +75,7 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
     return nNewTime - nOldTime;
 }
 
-//! -blockmintxfee, the floor of the standard lane.
-static CFeeRate BlockMinFeeRateFromArgs()
+CFeeRate GetBlockMinFeeRate()
 {
     if (IsArgSet("-blockmintxfee")) {
         CAmount n = 0;
@@ -84,23 +83,6 @@ static CFeeRate BlockMinFeeRateFromArgs()
         return CFeeRate(n);
     }
     return CFeeRate(DEFAULT_BLOCK_MIN_TX_FEE);
-}
-
-//! -blockbulktxfee, the rate outside the standard lane. It is read apart from
-//! -blockmintxfee, so a node that lowers its floor keeps the default bulk rate.
-static CFeeRate BlockBulkFeeRateFromArgs()
-{
-    if (IsArgSet("-blockbulktxfee")) {
-        CAmount n = 0;
-        if (ParseMoney(GetArg("-blockbulktxfee", ""), n))
-            return CFeeRate(n);
-    }
-    return CFeeRate(DEFAULT_BLOCK_BULK_TX_FEE);
-}
-
-static uint64_t BlockLaneWeightFromArgs()
-{
-    return (uint64_t)std::max<int64_t>(0, GetArg("-blocklaneweight", DEFAULT_BLOCK_LANE_WEIGHT));
 }
 
 BlockAssembler::BlockAssembler(const CChainParams& _chainparams)
@@ -124,9 +106,9 @@ BlockAssembler::BlockAssembler(const CChainParams& _chainparams)
             nBlockMaxWeight = nBlockMaxSize * WITNESS_SCALE_FACTOR;
         }
     }
-    blockMinFeeRate = BlockMinFeeRateFromArgs();
-    blockBulkFeeRate = BlockBulkFeeRateFromArgs();
-    nBlockLaneWeight = BlockLaneWeightFromArgs();
+    blockMinFeeRate = GetBlockMinFeeRate();
+    blockBulkFeeRate = GetBlockBulkFeeRate();
+    nBlockLaneWeight = GetBlockLaneWeight();
 
     // Limit weight to between 4K and MAX_BLOCK_WEIGHT-4K for sanity:
     nBlockMaxWeight = std::max((unsigned int)4000, std::min((unsigned int)(MAX_BLOCK_WEIGHT - 4000), nBlockMaxWeight));
@@ -151,6 +133,7 @@ void BlockAssembler::resetBlock()
     // These counters do not include coinbase tx
     nBlockTx = 0;
     nFees = 0;
+    nFeeCeiling = 0;
 
     lastFewTxs = 0;
     blockFinished = false;
@@ -214,6 +197,19 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         LogPrintf("CreateNewBlock: fIncludeWitness=%d (IsWitnessEnabled=%d, -prematurewitness=%d, fMineWitnessTx=%d)\n",
             fIncludeWitness, IsWitnessEnabled(pindexPrev, consensus), GetBoolArg("-prematurewitness", false), fMineWitnessTx);
 
+    // The coinbase pays the fees, the subsidy and, at the migration height,
+    // the committed outputs, and CheckTransaction holds the outputs of one
+    // transaction to MAX_MONEY in total. MAX_MONEY is not a cap on the supply,
+    // so the fees in a mempool can pass what is left under it: the selection
+    // stops short of that, or the template would fail its own validity check.
+    const CAmount nSubsidy = GetSoqucoinBlockSubsidy(nHeight, consensus, pindexPrev->GetBlockHash());
+    const bool fMigrationBlock = consensus.nMigrationHeight != 0 && nHeight == consensus.nMigrationHeight &&
+                                 !consensus.hashMigrationOutputs.IsNull();
+    const CAmount nMigrationTotal = fMigrationBlock ? consensus.nMigrationTotal : 0;
+    nFeeCeiling = MoneyRange(nSubsidy) && MoneyRange(nMigrationTotal) && MoneyRange(nSubsidy + nMigrationTotal) ?
+                      MAX_MONEY - nSubsidy - nMigrationTotal :
+                      -1;
+
     addPriorityTxs();
     int nPackagesSelected = 0;
     int nDescendantsUpdated = 0;
@@ -236,7 +232,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     coinbaseTx.vin[0].prevout.SetNull();
     coinbaseTx.vout.resize(1);
     coinbaseTx.vout[0].scriptPubKey = scriptPubKeyIn;
-    coinbaseTx.vout[0].nValue = nFees + GetSoqucoinBlockSubsidy(nHeight, consensus, pindexPrev->GetBlockHash());
+    coinbaseTx.vout[0].nValue = nFees + nSubsidy;
     coinbaseTx.vin[0].scriptSig = CScript() << nHeight << OP_0;
 
     // Genesis-migration one-shot allocation (DL-GENESIS-MIGRATION-IMPLEMENTATION §A3):
@@ -246,8 +242,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     // below appends the witness commitment AFTER them, which validation excludes from
     // the committed range. TestBlockValidity at the end of this function fails loudly
     // if the compiled-in vector does not match the armed constants.
-    if (consensus.nMigrationHeight != 0 && nHeight == consensus.nMigrationHeight &&
-        !consensus.hashMigrationOutputs.IsNull()) {
+    if (fMigrationBlock) {
         const std::vector<CTxOut>& vMigration = chainparams.MigrationOutputs();
         coinbaseTx.vout.insert(coinbaseTx.vout.end(), vMigration.begin(), vMigration.end());
     }
@@ -331,6 +326,23 @@ bool BlockAssembler::LaneRefuses(uint64_t nSize, CAmount nFees) const
     if (nFees >= blockBulkFeeRate.GetFee(nSize))
         return false;
     return nLaneWeight + WITNESS_SCALE_FACTOR * nSize > nBlockLaneWeight;
+}
+
+// The fees the coinbase would pay with the package added: the real fee of each
+// transaction, without any delta prioritisetransaction set. A package that
+// would carry them past the ceiling is passed over and the walk goes on. The
+// walk does not end there: a transaction whose fee alone is above the ceiling
+// is first in the order, and ending at it would empty every template for as
+// long as it stayed in the mempool.
+bool BlockAssembler::TestPackageFees(const CTxMemPool::setEntries& package) const
+{
+    CAmount nTotal = nFees;
+    BOOST_FOREACH (const CTxMemPool::txiter it, package) {
+        if (AmountSumOverflows(nTotal, it->GetFee()))
+            return false;
+        nTotal += it->GetFee();
+    }
+    return nTotal <= nFeeCeiling;
 }
 
 // Perform transaction-level checks before adding to block:
@@ -465,7 +477,7 @@ int BlockAssembler::UpdatePackagesForAdded(const CTxMemPool::setEntries& already
             if (mit == mapModifiedTx.end()) {
                 CTxMemPoolModifiedEntry modEntry(desc);
                 modEntry.nSizeWithAncestors -= it->GetTxSize();
-                modEntry.nModFeesWithAncestors -= it->GetModifiedFee();
+                modEntry.nModFeesWithAncestors = AmountSumSaturated(modEntry.nModFeesWithAncestors, -it->GetModifiedFee());
                 modEntry.nSigOpCostWithAncestors -= it->GetSigOpCost();
                 mapModifiedTx.insert(modEntry);
             } else {
@@ -643,6 +655,17 @@ void BlockAssembler::addPackageTxs(int& nPackagesSelected, int& nDescendantsUpda
             continue;
         }
 
+        if (!TestPackageFees(ancestors)) {
+            if (!fDryRun)
+                LogPrintf("addPackageTxs: the fees of the package of %s do not fit beside %ld under the coinbase bound %ld\n",
+                    iter->GetTx().GetHash().ToString(), nFees, nFeeCeiling);
+            if (fUsingModified) {
+                mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+            }
+            continue;
+        }
+
         // This transaction will make it in; reset the failed counter.
         nConsecutiveFailed = 0;
         if (fLanePackage)
@@ -725,6 +748,12 @@ void BlockAssembler::addPriorityTxs()
         // the lane has none for it.
         const bool fLaneTx = iter->GetModifiedFee() < blockBulkFeeRate.GetFee(iter->GetTxSize());
         if (LaneRefuses(iter->GetTxSize(), iter->GetModifiedFee()))
+            continue;
+
+        // The fee joins the coinbase from this space as from any other.
+        CTxMemPool::setEntries single;
+        single.insert(iter);
+        if (!TestPackageFees(single))
             continue;
 
         // If this tx fits in the block add it, otherwise keep looping

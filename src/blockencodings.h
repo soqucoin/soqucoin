@@ -206,7 +206,10 @@ public:
     // extra_txn is a list of extra transactions to look at, in <witness hash, reference> form
     ReadStatus InitData(const CBlockHeaderAndShortTxIDs& cmpctblock, const std::vector<std::pair<uint256, CTransactionRef>>& extra_txn);
     bool IsTxAvailable(size_t index) const;
-    ReadStatus FillBlock(CBlock& block, const std::vector<CTransactionRef>& vtx_missing);
+    // fExpectWitnessCommitment is IsWitnessCommitmentExpected for the block's
+    // previous block: the transactions must match the witness commitment as
+    // well as the merkle root before the block is reported as read.
+    ReadStatus FillBlock(CBlock& block, const std::vector<CTransactionRef>& vtx_missing, bool fExpectWitnessCommitment);
 };
 
 #endif

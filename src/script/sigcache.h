@@ -30,6 +30,36 @@ public:
     bool VerifySignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
 };
 
+/**
+ * A checker that records whether the script it ran checked a lock time: a
+ * call of CheckLockTime that passed with an operand above zero. An operand of
+ * zero passes for every height lock and is no time lock, so it is left
+ * unrecorded. The record is written after the check has passed and never
+ * before. It reads the signature cache and stores what it verifies, as the
+ * run before it did. One object serves one run of one input.
+ * AcceptToMemoryPoolWorker reads it for a spend of a witness v6 output that
+ * sets a lock time.
+ */
+class LockTimeRecordingSignatureChecker : public CachingTransactionSignatureChecker
+{
+private:
+    mutable bool fLockTimeChecked;
+
+public:
+    LockTimeRecordingSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amount, PrecomputedTransactionData& txdataIn) : CachingTransactionSignatureChecker(txToIn, nInIn, amount, true, txdataIn), fLockTimeChecked(false) {}
+
+    bool CheckLockTime(const CScriptNum& nLockTime) const
+    {
+        if (!CachingTransactionSignatureChecker::CheckLockTime(nLockTime))
+            return false;
+        if (nLockTime > 0)
+            fLockTimeChecked = true;
+        return true;
+    }
+
+    bool LockTimeChecked() const { return fLockTimeChecked; }
+};
+
 void InitSignatureCache();
 
 #endif // BITCOIN_SCRIPT_SIGCACHE_H
