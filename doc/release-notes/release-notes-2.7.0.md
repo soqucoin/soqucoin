@@ -115,8 +115,8 @@ Upgrading
 Stop the running daemon. Replace `soqucoind` and `soqucoin-cli`. Start it
 again.
 
-A pool that serves `getblocktemplate` and takes blocks through `submitblock`
-on one node upgrades that node now. An earlier release can deadlock it (see
+A pool that serves `getblocktemplate` and submits with `submitblock` on one
+node upgrades that node now. An earlier release can deadlock it (see
 "Fixes" below). Until it upgrades, the pool can poll templates from one node
 and submit blocks to another. A pool that mines through `getauxblock` or
 `createauxblock` and `submitauxblock` isn't affected.
