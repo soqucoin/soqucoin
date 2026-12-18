@@ -115,6 +115,12 @@ Upgrading
 Stop the running daemon. Replace `soqucoind` and `soqucoin-cli`. Start it
 again.
 
+A pool that serves `getblocktemplate` and takes blocks through `submitblock`
+on one node upgrades that node now. An earlier release can deadlock it (see
+"Fixes" below). Until it upgrades, the pool can poll templates from one node
+and submit blocks to another. A pool that mines through `getauxblock` or
+`createauxblock` and `submitauxblock` isn't affected.
+
 The data directory of a 2.6.x node carries over on every network. A mainnet
 node that last ran 2.5.0 or older still needs a fresh data directory.
 `doc/node-operators.md` describes the step. The peer-to-peer protocol
@@ -580,6 +586,16 @@ that holds a transaction whose sequence lock hasn't passed is now refused.
 
 ### Fixes
 
+- `submitblock` could deadlock the node while a `getblocktemplate` call ran.
+  Both calls then waited for good. The node stopped connecting and relaying
+  blocks. A block passed to `submitblock` could fail to reach the network.
+  Every later RPC call was refused with HTTP 500 `Work queue depth exceeded`.
+  Only killing the process ended it. Every earlier mainnet release has the
+  fault. It reaches a node that serves `getblocktemplate` and takes blocks
+  through `submitblock`. A pool on `getauxblock` or `createauxblock` and
+  `submitauxblock` wasn't exposed. Those calls take a lock of their own.
+  `submitblock` now runs one call at a time under a lock of its own too.
+  PowerPool found and fixed the fault in pull request 215.
 - Six functions computed a value through a step C++ leaves undefined. They
   include the SHA-256 and RIPEMD-160 write loops. Each now computes the same
   value without that step. No digest, verdict or address changes.
@@ -668,4 +684,5 @@ Known limitations
 Credits
 -------
 
+Thanks to PowerPool for finding and fixing the `submitblock` deadlock.
 Thanks to everyone who contributed to this release.
