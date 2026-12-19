@@ -799,7 +799,7 @@
     </message>
     <message>
         <source>Can vary +/- %1 shors per input.</source>
-        <translation>Може да варира +/- %1 коину на вход.</translation>
+        <translation>Може да варира +/- %1 shor на вход.</translation>
     </message>
 </context>
 <context>

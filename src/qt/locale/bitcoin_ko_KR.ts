@@ -772,7 +772,7 @@
     </message>
     <message>
         <source>Can vary +/- %1 shors per input.</source>
-        <translation>입력마다 +/- %1 코이누가 변할 수 있습니다.</translation>
+        <translation>입력마다 +/- %1 shor가 변할 수 있습니다.</translation>
     </message>
 </context>
 <context>
@@ -2763,7 +2763,7 @@ Use this functionality with extreme caution.</source>
     </message>
     <message>
         <source>If the custom fee is set to 1000 shors and the transaction is only 250 bytes, then &quot;per kilobyte&quot; only pays 250 shors in fee, while &quot;total at least&quot; pays 1000 shors. For transactions bigger than a kilobyte both pay by kilobyte.</source>
-        <translation>사용자 정의 수수료가 1000 코이누로 설정되고 트랜잭션이 250바이트에 불과한 경우 &quot;킬로바이트당&quot; 수수료로 250코이누만 지불하며 &quot;최소한 합계&quot; 는 1000코이누를 지불합니다. 1킬로바이트보다 큰 트랜잭션의 경우 둘 다 킬로바이트 단위로 지불합니다.</translation>
+        <translation>사용자 정의 수수료가 1000 shor로 설정되고 트랜잭션이 250바이트에 불과한 경우 &quot;킬로바이트당&quot; 수수료로 250 shor만 지불하며 &quot;최소한 합계&quot; 는 1000 shor를 지불합니다. 1킬로바이트보다 큰 트랜잭션의 경우 둘 다 킬로바이트 단위로 지불합니다.</translation>
     </message>
 </context>
 <context>
