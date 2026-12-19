@@ -760,7 +760,7 @@
         <translation>(ubah)</translation>
     </message>
     <message>
-        <source>Can vary +/- %1 koinu per input.</source>
+        <source>Can vary +/- %1 shors per input.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -2508,7 +2508,7 @@ Use this functionality with extreme caution.</source>
     </message>
     <message>
         <source>If the custom fee is set to 1000 satoshis and the transaction is only 250 bytes, then &quot;per kilobyte&quot; only pays 250 satoshis in fee, while &quot;total at least&quot; pays 1000 satoshis. For transactions bigger than a kilobyte both pay by kilobyte.</source>
-        <translation>Jika biaya khusus diatur menjadi 1000 koinu dan transaksi hanya 250 bytes, maka &quot;per kilobyte&quot; nya hanya bayar 250 koinu, dimana &quot;total sedikitnya&quot; membayar 1000 koinu. Untuk transaksi yang lebih besar dari satu kilobyte dihitung membayar per kilobyte.</translation>
+        <translation>Jika biaya khusus diatur menjadi 1000 shor dan transaksi hanya 250 bytes, maka &quot;per kilobyte&quot; nya hanya bayar 250 shor, dimana &quot;total sedikitnya&quot; membayar 1000 shor. Untuk transaksi yang lebih besar dari satu kilobyte dihitung membayar per kilobyte.</translation>
     </message>
     <message>
         <source>per kilobyte</source>
@@ -2703,7 +2703,7 @@ Use this functionality with extreme caution.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>If the custom fee is set to 1000 koinu and the transaction is only 250 bytes, then &quot;per kilobyte&quot; only pays 250 koinu in fee, while &quot;total at least&quot; pays 1000 koinu. For transactions bigger than a kilobyte both pay by kilobyte.</source>
+        <source>If the custom fee is set to 1000 shors and the transaction is only 250 bytes, then &quot;per kilobyte&quot; only pays 250 shors in fee, while &quot;total at least&quot; pays 1000 shors. For transactions bigger than a kilobyte both pay by kilobyte.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>

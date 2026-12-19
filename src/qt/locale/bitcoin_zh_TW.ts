@@ -756,8 +756,8 @@
         <translation>當任何一個收款金額小於目前的零散金額上限時，文字會變紅色。</translation>
     </message>
     <message>
-        <source>Can vary +/- %1 koinu(s) per input.</source>
-        <translation type="vanished">每組輸入可能有 +/- %1 個 koinu 的誤差。</translation>
+        <source>Can vary +/- %1 shor(s) per input.</source>
+        <translation type="vanished">每組輸入可能有 +/- %1 個 shor 的誤差。</translation>
     </message>
     <message>
         <source>(no label)</source>
@@ -772,7 +772,7 @@
         <translation>(找零)</translation>
     </message>
     <message>
-        <source>Can vary +/- %1 koinu per input.</source>
+        <source>Can vary +/- %1 shors per input.</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -2519,8 +2519,8 @@ Use this functionality with extreme caution.</source>
         <translation>每千位元組</translation>
     </message>
     <message>
-        <source>If the custom fee is set to 1000 koinu and the transaction is only 250 bytes, then &quot;per kilobyte&quot; only pays 250 koinu in fee, while &quot;total at least&quot; pays 1000 koinu. For transactions bigger than a kilobyte both pay by kilobyte.</source>
-        <translation>如果自訂手續費設定為 1000 koinu, 而交易資料大小只有 250 個位元組的話，那麽選擇「每千位元組」就只會付 250 koinu 的手續費，換做選「總共至少」就會付 1000 koinu. 但是如果交易資料大小超過一千個位元組，那麽兩者都是每千位元組的費用。</translation>
+        <source>If the custom fee is set to 1000 shors and the transaction is only 250 bytes, then &quot;per kilobyte&quot; only pays 250 shors in fee, while &quot;total at least&quot; pays 1000 shors. For transactions bigger than a kilobyte both pay by kilobyte.</source>
+        <translation>如果自訂手續費設定為 1000 shor, 而交易資料大小只有 250 個位元組的話，那麽選擇「每千位元組」就只會付 250 shor 的手續費，換做選「總共至少」就會付 1000 shor. 但是如果交易資料大小超過一千個位元組，那麽兩者都是每千位元組的費用。</translation>
     </message>
     <message>
         <source>Hide</source>

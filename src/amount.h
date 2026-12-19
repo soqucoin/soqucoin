@@ -74,7 +74,7 @@ static const CAmount MAX_MONEY = 20000000000 * COIN; // 20B SOQ, a per-TX ceilin
 //! MoneyRange, so twice MAX_MONEY has to remain representable.
 static_assert(MAX_MONEY > 0 && MAX_MONEY < 2049638230412172403LL,
               "MAX_MONEY must fit the CompressAmount codec: 2049638230412172403 "
-              "koinu is the FIRST amount whose compress/decompress round-trip "
+              "shor is the FIRST amount whose compress/decompress round-trip "
               "corrupts (uint64 overflow in the codec; driven exhaustively near "
               "the bound, 2026-08-29), so the bound is exclusive. Amounts past "
               "it silently corrupt in the chainstate. Raising this bound means "
@@ -137,11 +137,11 @@ public:
     /** Constructor for a fee rate in satoshis per kB. The size in bytes must not exceed (2^63 - 1)*/
     CFeeRate(const CAmount& nFeePaid, size_t nBytes);
     /**
-     * Return the wallet fee in koinus for the given size in bytes.
+     * Return the wallet fee in shors for the given size in bytes.
      */
     CAmount GetFee(size_t nBytes) const;
     /**
-     * Return the relay fee in koinus for the given size in bytes.
+     * Return the relay fee in shors for the given size in bytes.
      */
     CAmount GetRelayFee(size_t nBytes) const;
     /**
