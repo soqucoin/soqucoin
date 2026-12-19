@@ -291,9 +291,9 @@ BOOST_AUTO_TEST_CASE(the_template_takes_fees_up_to_the_coinbase_bound)
     BOOST_CHECK_EQUAL(mempool.size(), 0u);
 }
 
-// The first transaction leaves one koinu less room than the second pays, so
+// The first transaction leaves one shor less room than the second pays, so
 // the second is left out.
-BOOST_AUTO_TEST_CASE(the_template_leaves_out_one_koinu_past_the_bound)
+BOOST_AUTO_TEST_CASE(the_template_leaves_out_one_shor_past_the_bound)
 {
     const CAmount nCeiling = FeeCeiling();
     const CMutableTransaction a = Paying(nCeiling - 5 * COIN + 1);

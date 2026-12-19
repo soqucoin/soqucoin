@@ -1169,7 +1169,7 @@ BOOST_AUTO_TEST_CASE(the_lane_by_construction)
 // A full block. Six payers above the bulk rate, each heavier than a claim,
 // fill a block cut to their weight and 4 more, so the block has no room for
 // a claim while the lane is empty. The answer is one step above the lowest
-// payer's rate. The lowest payer's fee is set so that a claim at one koinu
+// payer's rate. The lowest payer's fee is set so that a claim at one shor
 // per kB above that rate pays less for its size than the payer does: that
 // claim is out, and a claim at the answer is in.
 BOOST_AUTO_TEST_CASE(a_full_block_answers_one_step_above_its_lowest_rate)
@@ -1244,7 +1244,7 @@ BOOST_AUTO_TEST_CASE(a_block_full_at_the_bulk_rate_answers_one_step_above_it)
 // Payers below the bulk rate fill the block through a lane as wide as the
 // block. The lane had room for a claim wherever the block had, so the answer
 // is one step above the payers' rate, not the bulk rate. The payers pay one
-// koinu over their rate: a claim at that rate, one step under the answer,
+// shor over their rate: a claim at that rate, one step under the answer,
 // sorts below them and is out, and a claim at the answer is in.
 BOOST_AUTO_TEST_CASE(a_full_block_through_a_wide_lane_answers_one_step_above_its_lowest_rate)
 {
@@ -1275,7 +1275,7 @@ BOOST_AUTO_TEST_CASE(a_full_block_through_a_wide_lane_answers_one_step_above_its
 }
 
 // The default lane. Five payers above the bulk rate, each heavier than a
-// claim, and four payments at twice the floor and one koinu fill a block cut
+// claim, and four payments at twice the floor and one shor fill a block cut
 // to them. The lane was empty when the walk reached the payments, and the
 // block had room for a claim at the first of them: the answer is one step
 // above the payments' rate. A claim at twice the floor is out, and a claim at
@@ -1322,7 +1322,7 @@ BOOST_AUTO_TEST_CASE(a_full_block_with_room_in_the_lane_answers_one_step_above_i
 // where the lane and the block had room, and is in; a claim at twice the
 // floor is out. With the lane cut to the payment and a claim's weight, the
 // lane had room at the spend, and the answer is one step above the spend's
-// rate. Both pay one koinu over their rate.
+// rate. Both pay one shor over their rate.
 BOOST_AUTO_TEST_CASE(a_full_block_reads_the_lane_room_at_the_step_it_answers_from)
 {
     const CFeeRate payRate(2 * DEFAULT_BLOCK_MIN_TX_FEE);
@@ -1525,7 +1525,7 @@ BOOST_AUTO_TEST_CASE(a_block_the_space_for_priority_fills_answers_the_bulk_rate)
 
 // A rate above a thousandth of the largest amount is read whole. Six payers
 // above the bulk rate fill the block, and a fee delta raises the first to
-// about 1.4e16 koinu per kB, which times 1000 overflows. The answer is one
+// about 1.4e16 shors per kB, which times 1000 overflows. The answer is one
 // step above the lowest payer's rate. With the delta on every payer, the
 // answer is one step above the lowest of the raised rates, and estimatefee
 // answers it.
