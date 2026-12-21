@@ -9,9 +9,10 @@
 > **Status**: SOQ is merge-mined on F2Pool, Litecoinpool.org, Mining-Dutch and LuxxPool.
 > Questions about a pool integration go to dev@soqu.org.
 
-> **Upgrade**: the current public release is v2.6.1. Release 2.7.0 activates
-> witness version 6 on mainnet at block 131,000 (about 12 to 13 January 2027).
-> Upgrade pool nodes to 2.7.0 before that height once it is tagged.
+> **Upgrade**: the current release is v2.7.0, published 18 December 2026. It
+> activates witness version 6 on mainnet at block 131,000, about 13 January 2027.
+> Run 2.7.0 on pool nodes before block 120,000, about 5 January 2027, so their blocks
+> count when the 2.7.0 signal is read at block 121,000.
 
 ---
 
