@@ -157,6 +157,7 @@ BITCOIN_TESTS =\
   test/scriptnum_tests.cpp \
   test/scrypt_tests.cpp \
   test/serialize_tests.cpp \
+  test/sigcache_tests.cpp \
   test/sigopcount_tests.cpp \
   test/skiplist_tests.cpp \
   test/streams_tests.cpp \
