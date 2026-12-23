@@ -121,7 +121,6 @@ docker-compose up -d
 
 This starts:
 - `soqucoind`: Testnet node
-- `stratum_bridge`: Mining stratum proxy
 
 ---
 
