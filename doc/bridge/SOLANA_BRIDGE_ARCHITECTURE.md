@@ -267,10 +267,10 @@ At mainnet genesis, there is 0 SOQ in circulation until miners produce blocks. T
 | No pSOQ liquidity | No Solana DeFi integration |
 | Miners need incentive | Early adoption requires rewards |
 
-### Model A: Pre-Mine Pool (Treasury-Backed)
+### Model A: Treasury Pool (Treasury-Backed)
 
 ```
-Foundation pre-mines pSOQ supply → available at Solana launch
+Foundation issues pSOQ supply → available at Solana launch
 SOQ backing comes from early mining treasury
 ```
 
