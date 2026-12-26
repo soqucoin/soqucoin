@@ -279,10 +279,10 @@ SOQ backing comes from early mining treasury
 | **Liquidity** | ✅ Immediate (pSOQ available day 1) |
 | **Complexity** | ✅ Simple, with no oracle dependency |
 | **Trust** | ❌ Centralized, requiring users to trust foundation backing |
-| **Alignment** | ❌ Conflicts with "0% premine" philosophy |
+| **Alignment** | ❌ Conflicts with distribution by mining |
 
 > [!WARNING]
-> **Expert Assessment**: This model contradicts Soqucoin's fair-launch principles.
+> **Expert Assessment**: This model contradicts Soqucoin's distribution by mining.
 > While operationally simple, it introduces counter-party risk and undermines
 > the project's core value proposition. **Not recommended.**
 
@@ -297,7 +297,7 @@ No pSOQ until mainnet miners produce SOQ
 |--------|------------|
 | **Liquidity** | ❌ Delayed (must wait for mining circulation) |
 | **Trust** | ✅ Fully trustless with 1:1 provable backing |
-| **Alignment** | ✅ Perfect, with no premine or treasury |
+| **Alignment** | ✅ Perfect, with no treasury |
 | **DeFi Timeline** | ❌ Weeks/months delay for Solana integration |
 
 > [!TIP]
@@ -339,7 +339,7 @@ Based on the analysis above, the path recommended in June 2026 was:
 | **Mature Gateway** | Q3+ 2026 | Model B | Full liquidity from mining circulation |
 
 **Key Principle**: Wait for natural mining circulation rather than compromising
-on the "0% premine" commitment. Early Solana integration is not worth
+on distribution by mining. Early Solana integration is not worth
 sacrificing long-term credibility.
 
 ---
