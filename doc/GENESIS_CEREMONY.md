@@ -20,8 +20,8 @@ candidate's soak.
 ## Why a dated headline
 
 A genesis containing a same-day wire-service headline provably was not mined
-before that date. On a chain whose fair-launch claim is load-bearing and whose
-merge mining opens at height 0, this is the one artifact that mathematically
+before that date. On a chain whose merge mining opens at height 0, this is the
+one artifact that mathematically
 forecloses "they secretly mined early". It also removes a permanent optics
 liability: after genesis the block is immutable, and every decoder would
 otherwise display another chain's 2013 message and an ECDSA key on an
@@ -120,7 +120,7 @@ commentary is what would cheapen it.
 A recent Bitcoin block hash is a stronger timestamp than a newspaper. It is
 verifiable forever from any node, does not depend on a publisher's archive, and
 cannot be produced before that block existed. Kaspa uses this approach. Appending
-one closes the premine gap to zero even when the headline is older:
+one closes the early-mining gap to zero even when the headline is older:
 
 ```
 CoinDesk 27/Aug/2026 Bitcoin researchers propose quantum fix BTC 921456 9f3ac1d2

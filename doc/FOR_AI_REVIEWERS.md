@@ -132,9 +132,9 @@ it carries no key of any kind.
 
 ## 5. Emission and launch
 
-The subsidy code has no premine, ICO, founder allocation, or treasury
-output: `GetSoqucoinBlockSubsidy` (src/soqucoin.cpp, the schedule block
-near lines 152-161) pays 100,000 SOQ per block from height 1, halving
+The subsidy code has no founder allocation and no treasury output, and
+there was no ICO: `GetSoqucoinBlockSubsidy` (src/soqucoin.cpp, the
+schedule block near lines 152-161) pays 100,000 SOQ per block from height 1, halving
 every 250,000 blocks through 4 halvings (head supply about 46.875B: 25B +
 12.5B + 6.25B + 3.125B), then a perpetual 2,500 SOQ tail.
 
