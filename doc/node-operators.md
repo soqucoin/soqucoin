@@ -132,7 +132,7 @@ Give it a few seconds to close. Start it again without the `-connect` options:
 
 From then on it finds peers on its own. Use this second command every day.
 
-With `-connect` the node opens connections to those hosts and doesn't look for others. It takes no incoming connections either. Some lines in `soqucoin.conf` still apply during the sync. Take these out until the node is synced:
+With `-connect` the node opens connections to those hosts and doesn't look for others. By default it takes no incoming connections either. Some lines in `soqucoin.conf` add other peers or turn incoming connections back on. Take these out until the node is synced:
 
 - `addnode=` and `connect=`
 - `listen=1`
