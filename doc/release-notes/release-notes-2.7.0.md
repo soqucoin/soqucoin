@@ -129,6 +129,17 @@ node that last ran 2.5.0 or older still needs a fresh data directory.
 version is unchanged. The wallet format and every on-disk format are unchanged.
 The upgrade is a binary replacement. It needs no reindex and no migration.
 
+A new mainnet node syncs from hosts its operator knows. So does a node that
+was off for more than a day. Use a synced node of your own or the four seed
+hosts the project publishes:
+
+    soqucoind -connect=seed1.soqu.org -connect=seed2.soqu.org \
+        -connect=seed3.soqu.org -connect=seed4.soqu.org
+
+The node is synced when `getblockchaininfo` shows `initialblockdownload` as
+false and `blocks` equal to `headers`. Then restart it without the `-connect`
+options. Step 2 of `doc/node-operators.md` covers both starts.
+
 The node now refuses to start on some block assembly settings (see "Block
 assembly" below). Check `-blocklaneweight`, `-blockbulktxfee` and `-blockmintxfee` in
 `soqucoin.conf` before the restart.

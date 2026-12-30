@@ -10,7 +10,7 @@ New chains attract scammers. Most of what goes wrong for new operators is somebo
 
 - Check the signature and the checksum of what you download (step 1 shows how). Download only from the [GitHub releases page](https://github.com/soqucoin/soqucoin/releases).
 - Our team never DMs you a download link, a config file or a peer list. If someone does, it's a scam.
-- Don't add `addnode=` or `connect=` lines that anyone gives you. Your node finds the network on its own through the seeds built into it. A stranger's peer list is the easiest way to get you onto a fake chain.
+- Don't add `addnode=` or `connect=` lines that anyone gives you. Your node finds the network on its own through the seeds built into it. A stranger's peer list is the easiest way to get you onto a fake chain. Step 2 connects to those same seeds by name, or to a node you run yourself.
 - Never share a seed phrase or a `wallet.dat` file with anyone, for any reason.
 
 Our official channels are X [@soqucoin](https://x.com/soqucoin), Telegram [t.me/officialsoqucoin](https://t.me/officialsoqucoin) and this page.
@@ -100,15 +100,17 @@ Get-FileHash .\soqucoin-v2.7.0-windows-x64.zip
 Select-String windows SHA256SUMS
 ```
 
-`gpg` must print `Good signature` and the fingerprint shown under Linux. The two long hashes have to match. PowerShell prints its hash in capitals. The case doesn't matter. Unzip the archive to a folder such as `C:\soqucoin`. In the steps below, run `.\soqucoind.exe` and `.\soqucoin-cli.exe` from that folder. They take the place of `./soqucoind` and `./soqucoin-cli`. Run the node in its own window without `-daemon`.
+`gpg` must print `Good signature` and the fingerprint shown under Linux. The two long hashes have to match. PowerShell prints its hash in capitals. The case doesn't matter. Unzip the archive to a folder such as `C:\soqucoin`. In the steps below, run `.\soqucoind.exe` and `.\soqucoin-cli.exe` from that folder. They take the place of `./soqucoind` and `./soqucoin-cli`. Run the node in its own window without `-daemon`. The `-connect` options stay the same.
 
 ## Step 2: Start it
 
-No config file is needed. From the folder with the programs:
+No config file is needed. A new node syncs from hosts you know. So does a node that was off for more than a day. From the folder with the programs:
 
 ```bash
-./soqucoind -daemon
+./soqucoind -daemon -connect=seed1.soqu.org -connect=seed2.soqu.org -connect=seed3.soqu.org -connect=seed4.soqu.org
 ```
+
+The project publishes those four mainnet seeds. If you already run a synced node, you can use its address instead: `-connect=<address>`. Its port 33388 has to be reachable.
 
 Give it about ten seconds, then:
 
@@ -116,7 +118,25 @@ Give it about ten seconds, then:
 ./soqucoin-cli getblockchaininfo
 ```
 
-To stop it later: `./soqucoin-cli stop`.
+The node is synced when `initialblockdownload` is `false` and `blocks` equals `headers`. Then stop it:
+
+```bash
+./soqucoin-cli stop
+```
+
+Give it a few seconds to close. Start it again without the `-connect` options:
+
+```bash
+./soqucoind -daemon
+```
+
+From then on it finds peers on its own. Use this second command every day.
+
+With `-connect` the node opens connections to those hosts and doesn't look for others. It takes no incoming connections either. Some lines in `soqucoin.conf` still apply during the sync. Take these out until the node is synced:
+
+- `addnode=` and `connect=`
+- `listen=1`
+- `bind=` and `whitebind=`
 
 Check you're running the right release:
 
@@ -199,7 +219,7 @@ cd soqucoin
 make -j"$(nproc)"
 ```
 
-The build took under three minutes on 8 cores in our test. A smaller machine takes longer, and if it has less than 4 GB of memory, use `make -j1` so the build doesn't run out of memory. The programs end up in `src/`, so run `src/soqucoind -daemon` and `src/soqucoin-cli ...` from the `soqucoin` folder, then carry on from step 2.
+The build took under three minutes on 8 cores in our test. A smaller machine takes longer, and if it has less than 4 GB of memory, use `make -j1` so the build doesn't run out of memory. The programs end up in `src/`, so carry on from step 2 in the `soqucoin` folder with `src/soqucoind` and `src/soqucoin-cli`.
 
 ## Mining
 
@@ -251,7 +271,7 @@ Stagenet is the live test network our own nodes run today. It's a good place to 
 stagenet=1
 ```
 
-Stagenet keeps its data in a `stagenet` folder inside the data folder, and finds peers through `stagenet.soqu.org`. A fresh node syncs in a few minutes on a fast connection. Stagenet addresses start with `ssq1p` and mainnet addresses start with `sq1p`. When you're done practicing, take the `stagenet=1` line back out.
+Stagenet keeps its data in a `stagenet` folder inside the data folder, and finds peers through `stagenet.soqu.org`. Start it without the `-connect` options of step 2. Those hosts are for mainnet. A fresh node syncs in a few minutes on a fast connection. Stagenet addresses start with `ssq1p` and mainnet addresses start with `sq1p`. When you're done practicing, take the `stagenet=1` line back out.
 
 ## Getting help
 
