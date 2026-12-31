@@ -77,11 +77,13 @@ nothing about validity.
 
 Authority transactions do carry real Dilithium signatures (M-of-N ML-DSA,
 verified whole-transaction in `ConnectBlock`). Excluding them means those
-signatures are not attested and their witness data is not prunable in phase 5.
-This exclusion is a deliberate scope decision, recorded with its costs:
+signatures are not attested. Witness pruning still removes their witness data,
+because it strips every witness in an eligible block
+(`doc/PAT_WITNESS_PRUNING.md` §1). This exclusion is a deliberate scope
+decision, recorded with its costs:
 
 - Authority events (mint, burn, freeze, rotate) are administrative and rare, so
-  the storage cost of retaining their witnesses is negligible.
+  attesting them would cover little witness data.
 - Their verification model is whole-transaction over a custom digest, so they do
   not fit the per-input `(sig, pk, sighash)` tuple shape without a second,
   parallel tuple definition. A second tuple shape doubles the divergence
@@ -102,9 +104,10 @@ their inputs are known only by executing the script. Including v6 would require
 the attestation to re-execute scripts during commitment computation, which is a
 substantially larger consensus surface and the place where an ordering
 ambiguity would be hardest to detect. v6 witness data is therefore not
-attested and not prunable. If v6 volume becomes material (L2SOQ channel
-transactions are the expected source), extending the attestation to v6 is
-future work with its own specification, not an amendment to this one.
+attested. Witness pruning still removes it with the other witnesses of an
+eligible block (`doc/PAT_WITNESS_PRUNING.md` §1). If v6 volume becomes
+material (L2SOQ channel transactions are the expected source), extending the
+attestation to v6 is future work and needs its own specification.
 
 ---
 
