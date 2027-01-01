@@ -6,7 +6,7 @@
 > **Signatures**: ML-DSA-44 (FIPS 204, "Dilithium"), transparent to pool operators  
 > **Last updated**: December 2026
 
-> **Status**: SOQ is merge-mined on F2Pool, Litecoinpool.org, Mining-Dutch and LuxxPool.
+> **Status**: SOQ is merge-mined on F2Pool, Litecoinpool.org, Mining-Dutch, LuxxPool and AUSMiningPool.
 > Questions about a pool integration go to dev@soqu.org.
 
 > **Upgrade**: the current release is v2.7.0, published 18 December 2026. It
